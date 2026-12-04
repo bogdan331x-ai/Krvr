@@ -102,6 +102,36 @@ void main() {
     expect(grouped.single.sector, 'Ischgl');
   });
 
+  test('sorts numbered pistes naturally before named pistes and lifts', () {
+    final sorted = sortSkiMapFeatures([
+      _mapFeature(id: 'lift-2', ref: 'L2', isLift: true, name: 'Lift 2'),
+      _mapFeature(id: 'piste-10', ref: '10'),
+      _mapFeature(id: 'piste-alpha', name: 'Alpine route'),
+      _mapFeature(id: 'piste-run-10', name: 'Run 10'),
+      _mapFeature(id: 'piste-run-2', name: 'Run 2'),
+      _mapFeature(id: 'piste-2', ref: '2'),
+      _mapFeature(id: 'piste-25', ref: '25'),
+      _mapFeature(id: 'lift-1', ref: 'L1', isLift: true, name: 'Lift 1'),
+      _mapFeature(id: 'piste-1', ref: '1'),
+      _mapFeature(id: 'piste-7', ref: '7'),
+      _mapFeature(id: 'piste-4', ref: '4'),
+    ]);
+
+    expect(sorted.map((feature) => feature.id), [
+      'piste-1',
+      'piste-2',
+      'piste-4',
+      'piste-7',
+      'piste-10',
+      'piste-25',
+      'piste-alpha',
+      'piste-run-2',
+      'piste-run-10',
+      'lift-1',
+      'lift-2',
+    ]);
+  });
+
   test(
     'uses a numeric name to join an otherwise unreferenced piste fragment',
     () {
@@ -170,6 +200,28 @@ void main() {
     expect(lift.ref, 'D1');
     expect(lift.sector, 'Samnaun');
   });
+}
+
+SkiMapFeature _mapFeature({
+  required String id,
+  String? ref,
+  String? name,
+  bool isLift = false,
+}) {
+  return SkiMapFeature(
+    id: id,
+    name: name,
+    ref: ref,
+    pisteRef: null,
+    pisteType: isLift ? null : 'downhill',
+    difficulty: null,
+    segmentDifficulties: const [],
+    aerialway: isLift ? 'chair_lift' : null,
+    status: 'open',
+    isLift: isLift,
+    sector: 'Ischgl',
+    segments: const [],
+  );
 }
 
 SkiMapFragment _fragment({

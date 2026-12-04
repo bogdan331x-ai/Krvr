@@ -25,6 +25,27 @@ class SkiMapDataset {
   final List<SkiMapFeature> features;
 }
 
+String? _mapFeatureNumberRef({
+  required bool isLift,
+  required String? ref,
+  required String? pisteRef,
+  required String? name,
+}) {
+  final candidates = isLift ? [ref] : [pisteRef, ref];
+  for (final candidate in candidates) {
+    final normalized = candidate?.trim();
+    if (normalized != null && normalized.isNotEmpty) return normalized;
+  }
+  if (!isLift) {
+    final namedNumber = name?.trim();
+    if (namedNumber != null &&
+        RegExp(r'^\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?$').hasMatch(namedNumber)) {
+      return namedNumber;
+    }
+  }
+  return null;
+}
+
 SkiMapDataset parseSkiMapGeoJson(String raw) {
   final decoded = jsonDecode(raw) as Map<String, dynamic>;
   final rawFeatures = decoded['features'];
@@ -167,21 +188,12 @@ class SkiMapFragment {
   final bool isLift;
   final List<List<LatLng>> segments;
 
-  String? get numberRef {
-    final candidates = isLift ? [ref] : [pisteRef, ref];
-    for (final candidate in candidates) {
-      final normalized = candidate?.trim();
-      if (normalized != null && normalized.isNotEmpty) return normalized;
-    }
-    if (!isLift) {
-      final namedNumber = name?.trim();
-      if (namedNumber != null &&
-          RegExp(r'^\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?$').hasMatch(namedNumber)) {
-        return namedNumber;
-      }
-    }
-    return null;
-  }
+  String? get numberRef => _mapFeatureNumberRef(
+    isLift: isLift,
+    ref: ref,
+    pisteRef: pisteRef,
+    name: name,
+  );
 }
 
 class SkiMapFeature {
@@ -212,6 +224,78 @@ class SkiMapFeature {
   final bool isLift;
   final String sector;
   final List<List<LatLng>> segments;
+
+  String? get numberRef => _mapFeatureNumberRef(
+    isLift: isLift,
+    ref: ref,
+    pisteRef: pisteRef,
+    name: name,
+  );
+}
+
+List<SkiMapFeature> sortSkiMapFeatures(Iterable<SkiMapFeature> features) {
+  final sorted = List<SkiMapFeature>.of(features);
+  sorted.sort(_compareSkiMapFeatures);
+  return sorted;
+}
+
+int _compareSkiMapFeatures(SkiMapFeature first, SkiMapFeature second) {
+  if (first.isLift != second.isLift) return first.isLift ? 1 : -1;
+
+  final firstNumber = first.numberRef;
+  final secondNumber = second.numberRef;
+  if (!first.isLift) {
+    final firstIsNumbered = firstNumber != null && RegExp(r'^\d').hasMatch(firstNumber);
+    final secondIsNumbered =
+        secondNumber != null && RegExp(r'^\d').hasMatch(secondNumber);
+    if (firstIsNumbered != secondIsNumbered) return firstIsNumbered ? -1 : 1;
+    if (firstIsNumbered && secondIsNumbered) {
+      final numberOrder = _compareNatural(firstNumber, secondNumber);
+      if (numberOrder != 0) return numberOrder;
+    }
+  } else if (firstNumber != null && secondNumber != null) {
+    final numberOrder = _compareNatural(firstNumber, secondNumber);
+    if (numberOrder != 0) return numberOrder;
+  } else if (firstNumber != null || secondNumber != null) {
+    return firstNumber != null ? -1 : 1;
+  }
+
+  final firstLabel = first.name?.trim().isNotEmpty == true
+      ? first.name!
+      : firstNumber ?? first.id;
+  final secondLabel = second.name?.trim().isNotEmpty == true
+      ? second.name!
+      : secondNumber ?? second.id;
+  final nameOrder = _compareNatural(firstLabel, secondLabel);
+  return nameOrder != 0 ? nameOrder : first.id.compareTo(second.id);
+}
+
+int _compareNatural(String first, String second) {
+  final tokenPattern = RegExp(r'\d+|\D+');
+  final firstTokens = tokenPattern.allMatches(first.toLowerCase()).toList();
+  final secondTokens = tokenPattern.allMatches(second.toLowerCase()).toList();
+  final commonLength = firstTokens.length < secondTokens.length
+      ? firstTokens.length
+      : secondTokens.length;
+
+  for (var index = 0; index < commonLength; index++) {
+    final firstToken = firstTokens[index].group(0)!;
+    final secondToken = secondTokens[index].group(0)!;
+    final firstIsNumber = RegExp(r'^\d+$').hasMatch(firstToken);
+    final secondIsNumber = RegExp(r'^\d+$').hasMatch(secondToken);
+    if (firstIsNumber && secondIsNumber) {
+      final numericOrder = BigInt.parse(firstToken).compareTo(
+        BigInt.parse(secondToken),
+      );
+      if (numericOrder != 0) return numericOrder;
+      final lengthOrder = firstToken.length.compareTo(secondToken.length);
+      if (lengthOrder != 0) return lengthOrder;
+    } else {
+      final tokenOrder = firstToken.compareTo(secondToken);
+      if (tokenOrder != 0) return tokenOrder;
+    }
+  }
+  return firstTokens.length.compareTo(secondTokens.length);
 }
 
 List<SkiMapFeature> groupSkiMapFragments(List<SkiMapFragment> fragments) {

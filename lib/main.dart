@@ -86,38 +86,6 @@ const _skiZones = [
   ),
 ];
 
-const List<LatLng> _simulatedSkiRoute = [
-  LatLng(47.0088, 10.3158),
-  LatLng(47.0083, 10.3152),
-  LatLng(47.0078, 10.3146),
-  LatLng(47.0073, 10.3140),
-  LatLng(47.0068, 10.3134),
-  LatLng(47.0063, 10.3128),
-  LatLng(47.0058, 10.3122),
-  LatLng(47.0053, 10.3116),
-  LatLng(47.0048, 10.3110),
-  LatLng(47.0043, 10.3104),
-  LatLng(47.0038, 10.3098),
-  LatLng(47.0033, 10.3092),
-  LatLng(47.0028, 10.3086),
-  LatLng(47.0023, 10.3080),
-  LatLng(47.0018, 10.3074),
-  LatLng(47.0013, 10.3068),
-  LatLng(47.0008, 10.3062),
-  LatLng(47.0003, 10.3056),
-  LatLng(46.9998, 10.3050),
-  LatLng(46.9993, 10.3044),
-];
-
-const List<LatLng> _simulatedSinaiaRoute = [
-  LatLng(45.359663, 25.494093),
-  LatLng(45.359364, 25.492924),
-  LatLng(45.358581, 25.492797),
-  LatLng(45.357330, 25.489251),
-  LatLng(45.356412, 25.486240),
-  LatLng(45.356192, 25.485344),
-];
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
@@ -464,7 +432,6 @@ class _LiveMapSnapshot {
   final List<LatLng> trackPoints;
   final String locationStatus;
   final bool hasRealGpsFix;
-  final bool usingSimulatedGps;
 
   const _LiveMapSnapshot({
     required this.position,
@@ -472,7 +439,6 @@ class _LiveMapSnapshot {
     required this.trackPoints,
     required this.locationStatus,
     required this.hasRealGpsFix,
-    required this.usingSimulatedGps,
   });
 }
 
@@ -696,7 +662,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       trackPoints: <LatLng>[],
       locationStatus: 'GPS waiting',
       hasRealGpsFix: false,
-      usingSimulatedGps: false,
     ),
   );
   final ValueNotifier<_NavigationPlan?> _navigationPlanNotifier =
@@ -706,7 +671,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   _SkiZone? _recordingZone;
   Timer? _sessionTimer;
   Timer? _gpsFallbackTimer;
-  Timer? _simulatedGpsTimer;
   Timer? _mapLibreLoadTimeout;
   Timer? _mapLibreLiveUpdateTimer;
   StreamSubscription<User?>? _authStateSubscription;
@@ -717,8 +681,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _locationRequestStarted = false;
   bool? _locationRequestHighAccuracy;
   int _locationRequestGeneration = 0;
-  bool _forceSimulatedGps = false;
-  bool _usingSimulatedGps = false;
   bool _hasRealGpsFix = false;
   bool _isAppInForeground = true;
   bool _isFollowingGps = false;
@@ -731,8 +693,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   DateTime? _lastAcceptedGpsTimestamp;
   double? _lastAcceptedGpsAccuracyM;
   int _publishedTrackPointCount = 0;
-  int _simulatedRouteIndex = 0;
-  int _simulationDirection = 1;
   double? _lastAltitudeM;
 
   bool _showReliefContours = true;
@@ -1343,19 +1303,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _selectedMapFeature = null;
       _selectedMapPolylines = [];
       _isFollowingGps = zone.id == 'bucharest_test';
-      _forceSimulatedGps = false;
       _recordingZone = null;
       _currentPosition = null;
       _currentTrackPoints.clear();
       _lastAcceptedGpsTimestamp = null;
       _lastAcceptedGpsAccuracyM = null;
       _hasRealGpsFix = false;
-      _usingSimulatedGps = false;
-      _locationStatus = zone.id == 'bucharest_test'
-          ? 'GPS waiting'
-          : 'GPS waiting';
+      _locationStatus = 'GPS waiting';
     });
-    _simulatedGpsTimer?.cancel();
     _lastMapFollowAt = null;
     await _loadZoneGeoJson(zone);
     _publishLiveMapSnapshot();
@@ -1461,6 +1416,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
           ],
           'tileSize': 256,
+          'maxzoom': 23,
           'attribution': 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community',
         },
       },
@@ -1915,10 +1871,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _stopLocationTracking();
       return;
     }
-    if (_forceSimulatedGps) {
-      _startSimulatedGps();
-      return;
-    }
 
     final highAccuracy = _isRecording || _selectedZone.id == 'bucharest_test';
     if (_locationRequestStarted &&
@@ -1943,7 +1895,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (!serviceEnabled) {
         _locationRequestStarted = false;
         _locationRequestHighAccuracy = null;
-        _startSimulatedGps();
+        _updateLocationState(() => _locationStatus = 'GPS unavailable');
+        debugPrint('Location setup stopped: device location services are off.');
         return;
       }
 
@@ -1959,7 +1912,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           permission == LocationPermission.deniedForever) {
         _locationRequestStarted = false;
         _locationRequestHighAccuracy = null;
-        _startSimulatedGps();
+        _updateLocationState(
+          () => _locationStatus = permission == LocationPermission.deniedForever
+              ? 'GPS permission required'
+              : 'GPS permission denied',
+        );
+        debugPrint('Location setup stopped: permission is $permission.');
         return;
       }
 
@@ -1983,18 +1941,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             },
           );
       _gpsFallbackTimer = Timer(const Duration(seconds: 15), () {
-        if (!_hasRealGpsFix &&
-            _shouldTrackLocation &&
-            _selectedZone.id != 'bucharest_test') {
-          _startSimulatedGps();
+        if (!_hasRealGpsFix && _shouldTrackLocation) {
+          _updateLocationState(() => _locationStatus = 'GPS unavailable');
         }
       });
     } catch (error) {
       if (!mounted || generation != _locationRequestGeneration) return;
       _locationRequestStarted = false;
       _locationRequestHighAccuracy = null;
-      debugPrint('Location setup failed; using simulated GPS: $error');
-      _startSimulatedGps();
+      debugPrint('Location setup failed: $error');
+      _updateLocationState(() => _locationStatus = 'GPS unavailable');
     }
   }
 
@@ -2027,7 +1983,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _locationRequestStarted = false;
     _locationRequestHighAccuracy = null;
     _gpsFallbackTimer?.cancel();
-    _simulatedGpsTimer?.cancel();
     final subscription = _positionSubscription;
     _positionSubscription = null;
     if (subscription != null) unawaited(subscription.cancel());
@@ -2071,7 +2026,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
 
     _gpsFallbackTimer?.cancel();
-    _simulatedGpsTimer?.cancel();
     final reportedSpeedKmh = position.speed.isFinite && position.speed >= 0
         ? position.speed * 3.6
         : 0.0;
@@ -2080,11 +2034,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         : 0.0;
     _lastAcceptedGpsTimestamp = position.timestamp;
     _lastAcceptedGpsAccuracyM = position.accuracy;
-    _applyLocationSample(
+    _applyLiveLocationSample(
       point: point,
       speedKmh: speedKmh,
       altitudeM: position.altitude.isFinite ? position.altitude : null,
-      simulated: false,
     );
     if (_isRecording) {
       unawaited(
@@ -2106,91 +2059,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _locationRequestStarted = false;
     _locationRequestHighAccuracy = null;
     _gpsFallbackTimer?.cancel();
-    debugPrint('Location stream failed; using simulated GPS: $error');
-    if (_shouldTrackLocation && _selectedZone.id != 'bucharest_test') {
-      _startSimulatedGps();
-    } else {
-      _updateLocationState(() => _locationStatus = 'GPS unavailable');
-    }
-  }
-
-  void _startSimulatedGps() {
-    if (!mounted || !_shouldTrackLocation) return;
-    if (_selectedZone.id == 'bucharest_test') {
-      _updateLocationState(() => _locationStatus = 'GPS unavailable');
-      return;
-    }
-    if (_simulatedGpsTimer?.isActive ?? false) return;
-    if (_isRecording) unawaited(_clearCloudLocation());
-    _gpsFallbackTimer?.cancel();
-    _usingSimulatedGps = true;
-    _hasRealGpsFix = false;
-    _locationStatus = 'SIM GPS';
-    final route = _simulatedRoute;
-    _simulatedRouteIndex = 0;
-    _simulationDirection = 1;
-    _applyLocationSample(
-      point: route.first,
-      speedKmh: 30,
-      altitudeM: _simulationAltitudeM,
-      simulated: true,
-    );
-    _scheduleSimulatedGpsStep();
-  }
-
-  void _scheduleSimulatedGpsStep() {
-    if (!_usingSimulatedGps) return;
-    final route = _simulatedRoute;
-    final isUphill = _simulationDirection < 0;
-    _simulatedGpsTimer = Timer(Duration(seconds: isUphill ? 12 : 8), () {
-      if (!_usingSimulatedGps) return;
-      if (_simulatedRouteIndex == route.length - 1) {
-        _simulationDirection = -1;
-      } else if (_simulatedRouteIndex == 0) {
-        _simulationDirection = 1;
-      }
-      _simulatedRouteIndex += _simulationDirection;
-      _applyLocationSample(
-        point: route[_simulatedRouteIndex],
-        speedKmh: _simulationDirection > 0 ? 30 : 20,
-        altitudeM: _simulationAltitudeM - (_simulatedRouteIndex * 6),
-        simulated: true,
-      );
-      _scheduleSimulatedGpsStep();
+    debugPrint('Location stream failed: $error');
+    _updateLocationState(() {
+      _hasRealGpsFix = false;
+      _locationStatus = 'GPS unavailable';
     });
   }
 
-  List<LatLng> get _simulatedRoute =>
-      _selectedZone.id == 'sinaia' ? _simulatedSinaiaRoute : _simulatedSkiRoute;
-
-  double get _simulationAltitudeM => _selectedZone.id == 'sinaia' ? 2000 : 3000;
-
-  void _toggleGpsSource() {
-    if (_selectedZone.id == 'bucharest_test') {
-      _forceSimulatedGps = false;
-      _stopLocationTracking();
-      unawaited(_ensureLocationTracking());
-      return;
-    }
-    if (_usingSimulatedGps) {
-      _forceSimulatedGps = false;
-      _simulatedGpsTimer?.cancel();
-      _usingSimulatedGps = false;
-      _stopLocationTracking();
-      unawaited(_ensureLocationTracking());
-      return;
-    }
-
-    _forceSimulatedGps = true;
+  void _retryLiveGps() {
     _stopLocationTracking();
-    _startSimulatedGps();
+    unawaited(_ensureLocationTracking());
   }
 
-  void _applyLocationSample({
+  void _applyLiveLocationSample({
     required LatLng point,
     required double speedKmh,
     required double? altitudeM,
-    required bool simulated,
   }) {
     if (!mounted) return;
     final previousPosition = _currentPosition;
@@ -2201,9 +2085,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
     _updateLocationState(() {
       _currentPosition = point;
-      _usingSimulatedGps = simulated;
-      _hasRealGpsFix = !simulated;
-      _locationStatus = simulated ? 'SIM GPS' : 'LIVE GPS';
+      _hasRealGpsFix = true;
+      _locationStatus = 'LIVE GPS';
       if (altitudeM != null) _altitudeM = altitudeM.round();
 
       if (_isRecording) {
@@ -2245,7 +2128,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double speedKmh,
     required int altitudeM,
   }) async {
-    if (!_isRecording || _usingSimulatedGps || !_hasRealGpsFix) return;
+    if (!_isRecording || !_hasRealGpsFix) return;
     final now = DateTime.now();
     final lastPublishedAt = _lastPresencePublishedAt;
     final lastPosition = _lastPresencePublishedPosition;
@@ -2343,7 +2226,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         previous.accuracyM == accuracyM &&
         previous.locationStatus == _locationStatus &&
         previous.hasRealGpsFix == _hasRealGpsFix &&
-        previous.usingSimulatedGps == _usingSimulatedGps &&
         _publishedTrackPointCount == trackPointCount) {
       return;
     }
@@ -2354,7 +2236,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       trackPoints: _currentTrackPoints,
       locationStatus: _locationStatus,
       hasRealGpsFix: _hasRealGpsFix,
-      usingSimulatedGps: _usingSimulatedGps,
     );
   }
 
@@ -3489,6 +3370,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         tilt: 0,
                       ),
                       styleString: _mapLibreStyleString,
+                      minMaxZoomPreference: const maplibre.MinMaxZoomPreference(
+                        4,
+                        23,
+                      ),
                       rotateGesturesEnabled: true,
                       tiltGesturesEnabled: false,
                       onMapCreated: _handleMapLibreCreated,
@@ -3682,8 +3567,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ? Icons.gps_fixed
                     : Icons.gps_not_fixed,
                 label: live.locationStatus,
-                active: live.hasRealGpsFix || live.usingSimulatedGps,
-                onTap: _toggleGpsSource,
+                active: live.hasRealGpsFix,
+                onTap: _retryLiveGps,
               ),
             ),
           ),
@@ -4821,8 +4706,9 @@ class _PisteLiftStatusSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final pistes = features.where((feature) => !feature.isLift).length;
-    final lifts = features.length - pistes;
+    final orderedFeatures = sortSkiMapFeatures(features);
+    final pistes = orderedFeatures.where((feature) => !feature.isLift).length;
+    final lifts = orderedFeatures.length - pistes;
     return SafeArea(
       top: false,
       child: Container(
@@ -4880,7 +4766,7 @@ class _PisteLiftStatusSheet extends StatelessWidget {
                 child: Text(
                   isLoading
                       ? 'Loading piste and lift data…'
-                      : '${features.any((feature) => feature.sector.contains('Samnaun')) ? 'Ischgl + Samnaun' : 'Ischgl'}  ·  $pistes piste routes  ·  $lifts lifts  ·  Status is not live',
+                      : '${orderedFeatures.any((feature) => feature.sector.contains('Samnaun')) ? 'Ischgl + Samnaun' : 'Ischgl'}  ·  $pistes piste routes  ·  $lifts lifts  ·  Status is not live',
                   style: const TextStyle(
                     color: _alpineBlue,
                     fontSize: 11,
@@ -4896,7 +4782,7 @@ class _PisteLiftStatusSheet extends StatelessWidget {
                   ? const Center(
                       child: CircularProgressIndicator(color: _champagne),
                     )
-                  : features.isEmpty
+                  : orderedFeatures.isEmpty
                   ? const Center(
                       child: Text(
                         'No piste or lift features were found.',
@@ -4905,9 +4791,9 @@ class _PisteLiftStatusSheet extends StatelessWidget {
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.all(12),
-                      itemCount: features.length,
+                      itemCount: orderedFeatures.length,
                       itemBuilder: (context, index) {
-                        final feature = features[index];
+                        final feature = orderedFeatures[index];
                         return Container(
                           margin: const EdgeInsets.only(bottom: 8),
                           padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
