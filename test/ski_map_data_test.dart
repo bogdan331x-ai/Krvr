@@ -24,19 +24,63 @@ void main() {
     expect(lifts.any((feature) => feature.sector.contains('Samnaun')), isTrue);
   });
 
-  test('loads the bundled Sinaia fallback pistes and lift', () async {
-    final raw = await rootBundle.loadString(
-      'assets/data/sinaia_slopes.geojson',
-    );
-    final dataset = await parseSkiMapGeoJsonInIsolate(raw);
+  test(
+    'loads mapped Sinaia pistes and lifts with correct coordinates',
+    () async {
+      final raw = await rootBundle.loadString(
+        'assets/data/sinaia_slopes.geojson',
+      );
+      final dataset = await parseSkiMapGeoJsonInIsolate(raw);
+      final pistes = dataset.features.where((feature) => !feature.isLift);
+      final lifts = dataset.features.where((feature) => feature.isLift);
+      final pisteNames = pistes.map((feature) => feature.name).toSet();
+      final liftNames = lifts.map((feature) => feature.name).toSet();
+      final allPoints = dataset.features.expand(
+        (feature) => feature.segments.expand((segment) => segment),
+      );
 
-    expect(dataset.pisteCount, 3);
-    expect(dataset.liftCount, 1);
-    expect(
-      dataset.features.every((feature) => feature.segments.isNotEmpty),
-      isTrue,
-    );
-  });
+      expect(dataset.pisteCount, greaterThanOrEqualTo(20));
+      expect(dataset.liftCount, greaterThanOrEqualTo(8));
+      expect(
+        dataset.features.every((feature) => feature.segments.isNotEmpty),
+        isTrue,
+      );
+      expect(
+        [
+          'Valea Dorului 1',
+          'Valea Dorului 2',
+          'Valea Soarelui 1',
+          'Valea Soarelui 2',
+          'Carp',
+          'Drumul de Vară',
+        ].every(pisteNames.contains),
+        isTrue,
+      );
+      expect(
+        [
+          'Telecabina Sinaia - Cota 1400',
+          'Telegondola Sinaia',
+          'Telescaun Valea Soarelui',
+          'Telescaun Dorului',
+        ].every(liftNames.contains),
+        isTrue,
+      );
+      expect(
+        dataset.features.every((feature) => feature.sector == 'Sinaia'),
+        isTrue,
+      );
+      expect(
+        allPoints.every((point) => point.latitude > 45 && point.latitude < 46),
+        isTrue,
+      );
+      expect(
+        allPoints.every(
+          (point) => point.longitude > 25 && point.longitude < 26,
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test('groups piste fragments with the same official reference', () {
     final grouped = groupSkiMapFragments([

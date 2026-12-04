@@ -63,6 +63,7 @@ SkiMapDataset parseSkiMapGeoJson(String raw) {
         difficulty: stringProperty('piste:difficulty'),
         aerialway: stringProperty('aerialway'),
         status: stringProperty('status'),
+        sector: stringProperty('sector'),
         isLift: hasLift,
         segments: segments,
       ),
@@ -128,9 +129,11 @@ List<List<LatLng>> _extractLineSegments(Map<String, dynamic>? geometry) {
 List<LatLng> _decimateSegment(List<LatLng> points) {
   if (points.length <= _segmentDecimationThreshold) return points;
   final simplified = <LatLng>[];
-  for (var index = 0;
-      index < points.length - 1;
-      index += _segmentDecimationInterval) {
+  for (
+    var index = 0;
+    index < points.length - 1;
+    index += _segmentDecimationInterval
+  ) {
     simplified.add(points[index]);
   }
   simplified.add(points.last);
@@ -147,6 +150,7 @@ class SkiMapFragment {
     required this.difficulty,
     required this.aerialway,
     required this.status,
+    this.sector,
     required this.isLift,
     required this.segments,
   });
@@ -159,6 +163,7 @@ class SkiMapFragment {
   final String? difficulty;
   final String? aerialway;
   final String? status;
+  final String? sector;
   final bool isLift;
   final List<List<LatLng>> segments;
 
@@ -171,8 +176,7 @@ class SkiMapFragment {
     if (!isLift) {
       final namedNumber = name?.trim();
       if (namedNumber != null &&
-          RegExp(r'^\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?$')
-              .hasMatch(namedNumber)) {
+          RegExp(r'^\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?$').hasMatch(namedNumber)) {
         return namedNumber;
       }
     }
@@ -389,11 +393,13 @@ class _SkiMapFeatureBuilder {
         eastOfIschgl = true;
       }
     }
-    final sector = switch ((westOfSamnaun, eastOfIschgl)) {
-      (true, true) => 'Ischgl–Samnaun',
-      (false, true) => 'Samnaun',
-      _ => 'Ischgl',
-    };
+    final sector =
+        _firstValue(fragments.map((fragment) => fragment.sector)) ??
+        switch ((westOfSamnaun, eastOfIschgl)) {
+          (true, true) => 'Ischgl–Samnaun',
+          (false, true) => 'Samnaun',
+          _ => 'Ischgl',
+        };
 
     return SkiMapFeature(
       id: id,

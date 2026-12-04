@@ -71,9 +71,9 @@ const _skiZones = [
     id: 'sinaia',
     name: 'Sinaia // Bucegi',
     region: 'Romania',
-    description: 'Sinaia ski sector · local fallback piste and lift data',
-    center: LatLng(45.358, 25.535),
-    zoom: 12.5,
+    description: 'Mapped Valea Dorului and Valea Soarelui ski sector',
+    center: LatLng(45.359, 25.495),
+    zoom: 12.4,
     geoJsonAsset: 'assets/data/sinaia_slopes.geojson',
   ),
   _SkiZone(
@@ -110,12 +110,12 @@ const List<LatLng> _simulatedSkiRoute = [
 ];
 
 const List<LatLng> _simulatedSinaiaRoute = [
-  LatLng(25.5352, 45.3562),
-  LatLng(25.5361, 45.3548),
-  LatLng(25.5374, 45.3533),
-  LatLng(25.5384, 45.3518),
-  LatLng(25.5376, 45.3526),
-  LatLng(25.5362, 45.3509),
+  LatLng(45.359663, 25.494093),
+  LatLng(45.359364, 25.492924),
+  LatLng(45.358581, 25.492797),
+  LatLng(45.357330, 25.489251),
+  LatLng(45.356412, 25.486240),
+  LatLng(45.356192, 25.485344),
 ];
 
 Future<void> main() async {
@@ -737,6 +737,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool _showReliefContours = true;
   bool _useMapLibre = true;
+  bool _useSatelliteMap = true;
   final MapController _mapController = MapController();
   maplibre.MapLibreMapController? _mapLibreController;
   DateTime? _lastMapFollowAt;
@@ -1358,11 +1359,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _lastMapFollowAt = null;
     await _loadZoneGeoJson(zone);
     _publishLiveMapSnapshot();
-    _moveMapLibreCamera(
-      zone.center,
-      zone.zoom,
-      tilt: zone.id == 'bucharest_test' ? 45 : 35,
-    );
+    _moveMapLibreCamera(zone.center, zone.zoom);
     if (_selectedTab == 1 && (!_useMapLibre || _mapLibreFailed)) {
       _mapController.move(zone.center, zone.zoom);
     }
@@ -1449,6 +1446,64 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       ),
     );
     if (selectedZone != null) await _selectSkiZone(selectedZone);
+  }
+
+  String get _mapLibreStyleString {
+    if (!_useSatelliteMap) {
+      return 'https://tiles.openfreemap.org/styles/dark';
+    }
+    return jsonEncode(<String, Object>{
+      'version': 8,
+      'sources': <String, Object>{
+        'esri-world-imagery': <String, Object>{
+          'type': 'raster',
+          'tiles': <String>[
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+          ],
+          'tileSize': 256,
+          'attribution': 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+        },
+      },
+      'layers': <Map<String, Object>>[
+        <String, Object>{
+          'id': 'esri-world-imagery-layer',
+          'type': 'raster',
+          'source': 'esri-world-imagery',
+        },
+      ],
+    });
+  }
+
+  void _toggleMapStyle() {
+    if (_mapLibreFailed || !_useMapLibre) {
+      setState(() {
+        _mapLibreFailed = false;
+        _useMapLibre = true;
+        _mapLibreStyleReady = false;
+        _mapLibreController = null;
+      });
+      return;
+    }
+
+    setState(() => _useSatelliteMap = !_useSatelliteMap);
+    _mapLibreStyleReady = false;
+    _mapLibreLayersInstalling = false;
+    _mapLibreLoadTimeout?.cancel();
+    _mapLibreLiveUpdateTimer?.cancel();
+    _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
+      if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
+    });
+  }
+
+  void _centerOnActiveZone() {
+    final target = _selectedZone.id == 'bucharest_test' && _hasRealGpsFix
+        ? _currentPosition ?? _selectedZone.center
+        : _selectedZone.center;
+    if (_useMapLibre && !_mapLibreFailed) {
+      _moveMapLibreCamera(target, _selectedZone.zoom);
+    } else {
+      _mapController.move(target, _selectedZone.zoom);
+    }
   }
 
   Map<String, dynamic> _geoJsonFeatureCollection(
@@ -1690,34 +1745,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: false,
       );
-      try {
-        await controller.addFillExtrusionLayer(
-          'openmaptiles',
-          '3d-buildings',
-          const maplibre.FillExtrusionLayerProperties(
-            fillExtrusionColor: '#263440',
-            fillExtrusionOpacity: 0.72,
-            fillExtrusionHeight: [
-              'coalesce',
-              ['get', 'render_height'],
-              ['get', 'height'],
-              0,
-            ],
-            fillExtrusionBase: [
-              'coalesce',
-              ['get', 'render_min_height'],
-              ['get', 'min_height'],
-              0,
-            ],
-          ),
-          sourceLayer: 'building',
-          minzoom: 14,
-          belowLayerId: 'highway_major_casing',
-          enableInteraction: false,
-        );
-      } on Object catch (error) {
-        debugPrint('3D building layer unavailable in style: $error');
-      }
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
       _mapLibreFailed = false;
@@ -1728,7 +1755,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             ? _currentPosition!
             : _selectedZone.center,
         _selectedZone.zoom,
-        tilt: _selectedZone.id == 'bucharest_test' ? 45 : 35,
       );
     } on Object catch (error, stackTrace) {
       debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
@@ -1776,7 +1802,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             movedMeters > 25) {
           _lastMapFollowAt = now;
           _lastMapFollowPosition = live.position;
-          _moveMapLibreCamera(live.position!, 15.5, tilt: 50);
+          _moveMapLibreCamera(live.position!, 15.5);
         }
       }
     } on Object catch (error, stackTrace) {
@@ -1785,7 +1811,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  void _moveMapLibreCamera(LatLng target, double zoom, {double tilt = 35}) {
+  void _moveMapLibreCamera(LatLng target, double zoom) {
     final controller = _mapLibreController;
     if (!_mapLibreStyleReady || controller == null) return;
     unawaited(
@@ -1794,7 +1820,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           maplibre.CameraPosition(
             target: maplibre.LatLng(target.latitude, target.longitude),
             zoom: zoom,
-            tilt: tilt,
+            tilt: 0,
           ),
         ),
         duration: const Duration(milliseconds: 450),
@@ -3460,11 +3486,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                           _selectedZone.center.longitude,
                         ),
                         zoom: _selectedZone.zoom,
-                        tilt: _selectedZone.id == 'bucharest_test' ? 45 : 35,
+                        tilt: 0,
                       ),
-                      styleString: 'https://tiles.openfreemap.org/styles/dark',
+                      styleString: _mapLibreStyleString,
                       rotateGesturesEnabled: true,
-                      tiltGesturesEnabled: true,
+                      tiltGesturesEnabled: false,
                       onMapCreated: _handleMapLibreCreated,
                       onStyleLoadedCallback: _handleMapLibreStyleLoaded,
                       trackCameraPosition: true,
@@ -3630,32 +3656,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   ),
                 ),
                 _MapActionChip(
-                  icon: _useMapLibre && !_mapLibreFailed
-                      ? Icons.public
-                      : Icons.offline_pin,
-                  label: _useMapLibre && !_mapLibreFailed
-                      ? '3D Map'
-                      : 'Offline Relief',
-                  active: !_useMapLibre || _mapLibreFailed,
-                  onTap: () {
-                    if (_mapLibreFailed) {
-                      setState(() {
-                        _mapLibreFailed = false;
-                        _useMapLibre = true;
-                        _mapLibreStyleReady = false;
-                        _mapLibreController = null;
-                      });
-                    } else {
-                      final useMapLibre = !_useMapLibre;
-                      setState(() => _useMapLibre = useMapLibre);
-                      if (!useMapLibre) {
-                        _mapLibreLoadTimeout?.cancel();
-                        _mapLibreLiveUpdateTimer?.cancel();
-                        _mapLibreStyleReady = false;
-                        _mapLibreController = null;
-                      }
-                    }
-                  },
+                  icon: _mapLibreFailed
+                      ? Icons.refresh
+                      : _useSatelliteMap
+                      ? Icons.satellite_alt
+                      : Icons.nightlight_round,
+                  label: _mapLibreFailed
+                      ? 'Retry map'
+                      : _useSatelliteMap
+                      ? 'Satellite'
+                      : 'Dark',
+                  active: _useSatelliteMap && !_mapLibreFailed,
+                  onTap: _toggleMapStyle,
                 ),
               ],
             ),
@@ -3680,9 +3692,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             right: 16,
             child: _MapActionChip(
               icon: Icons.my_location,
-              label: 'Center on Ischgl',
+              label: _selectedZone.id == 'ischgl'
+                  ? 'Center Ischgl'
+                  : _selectedZone.id == 'sinaia'
+                  ? 'Center Sinaia'
+                  : 'Center Bucharest',
               active: false,
-              onTap: () => _mapController.move(_ischglCenter, 13.2),
+              onTap: _centerOnActiveZone,
             ),
           ),
           Positioned(
@@ -3732,6 +3748,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   _LegendItem(color: _ivory, label: 'Hard'),
                   _LegendItem(color: _champagne, label: 'Lifts'),
                 ],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            bottom: 78,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: _obsidian.withValues(alpha: 0.78),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                child: Text(
+                  '© OpenStreetMap contributors · ${_useSatelliteMap ? 'imagery © Esri' : 'map © OpenFreeMap'}',
+                  style: const TextStyle(color: _ivory, fontSize: 9),
+                ),
               ),
             ),
           ),
