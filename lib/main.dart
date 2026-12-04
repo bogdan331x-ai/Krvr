@@ -646,6 +646,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int _profileAvatarIndex = 0;
   Uint8List? _profilePhotoBytes;
   late final String _activeAccountKey = widget.user.uid;
+  String get _liveLocationOptInPreferenceKey =>
+      'live_location_opt_in_$_activeAccountKey';
+  String get _backgroundLocationPromptPreferenceKey =>
+      'background_location_prompted_$_activeAccountKey';
   late Future<void> _accountLoadFuture;
   Future<void> _storageWriteQueue = Future<void>.value();
   Future<void> _cloudAccountSaveQueue = Future<void>.value();
@@ -710,6 +714,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int _locationRequestGeneration = 0;
   bool _hasRealGpsFix = false;
   bool _isAppInForeground = true;
+  bool _hasBackgroundLocationPermission = false;
+  bool _backgroundLocationPermissionPrompted = false;
   bool _isFollowingGps = false;
   bool _mapLibreFailed = false;
   bool _mapLibreStyleReady = false;
@@ -733,6 +739,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   LatLng? _pendingFriendFocus;
 
   double _currentSpeedKmh = 0.0;
+  double _currentHeadingDegrees = 0.0;
   double _maxSpeedKmh = 0.0;
   int _altitudeM = 2320;
   int _verticalDropM = 0;
@@ -855,6 +862,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _restoreActiveAccount() async {
     final prefs = await _openPreferences();
+    _backgroundLocationPermissionPrompted =
+        prefs?.getBool(_backgroundLocationPromptPreferenceKey) ?? false;
+    final sharingWasOptedIn =
+        prefs?.getBool(_liveLocationOptInPreferenceKey) ?? false;
+    if (sharingWasOptedIn &&
+        FirebaseAuth.instance.currentUser?.uid == widget.user.uid &&
+        mounted) {
+      setState(() {
+        _shareLiveLocationEnabled = true;
+        _liveLocationSyncError = false;
+      });
+      _startLiveLocationHeartbeat();
+      unawaited(_ensureLocationTracking());
+    }
+
     var accountData = await _readAccountData(
       _activeAccountKey,
       preferences: prefs,
@@ -1026,8 +1048,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             );
             setState(() {
               _pendingFriendInvitesLoading = false;
-              _pendingFriendInvitesError =
-                  'Pending invites could not be loaded. Check your connection and retry.';
+              _pendingFriendInvitesError = 'Pending invites could not be loaded. Check your connection and retry.';
             });
           },
         );
@@ -1124,10 +1145,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final sharingValue = presence?['isSharingLive'];
     final isSharing = sharingValue is bool ? sharingValue : presence != null;
     final position = isRecent && isSharing
-        ? _decodeLatLng({
-            'latitude': latitude,
-            'longitude': longitude,
-          })
+        ? _decodeLatLng({'latitude': latitude, 'longitude': longitude})
         : null;
     final rawUsername = publicData?['username'];
     final username = rawUsername is String && rawUsername.trim().isNotEmpty
@@ -1247,25 +1265,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool get _shouldTrackLocation =>
       _isRecording ||
-      (_isAppInForeground &&
-          (_selectedTab == 1 ||
-              _selectedTab == 3 ||
-              _shareLiveLocationEnabled));
+      _shareLiveLocationEnabled ||
+      (_isAppInForeground && (_selectedTab == 1 || _selectedTab == 3));
 
   bool get _hasRecentGpsFix {
     final timestamp = _lastAcceptedGpsTimestamp;
     if (!_hasRealGpsFix || timestamp == null) return false;
-    final ageMilliseconds = DateTime.now()
-        .difference(timestamp)
-        .inMilliseconds;
-    return ageMilliseconds <=
-            _friendPresenceFreshDuration.inMilliseconds &&
+    final ageMilliseconds = DateTime.now().difference(timestamp).inMilliseconds;
+    return ageMilliseconds <= _friendPresenceFreshDuration.inMilliseconds &&
         ageMilliseconds >= -_friendPresenceFreshDuration.inMilliseconds;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_refreshBackgroundLocationPermission());
+    }
     if (_shouldTrackLocation) {
       unawaited(_ensureLocationTracking());
     } else {
@@ -1807,8 +1823,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         filter: const [
           'all',
-          ['==', ['geometry-type'], 'Point'],
-          ['==', ['get', 'kind'], 'user'],
+          [
+            '==',
+            ['geometry-type'],
+            'Point',
+          ],
+          [
+            '==',
+            ['get', 'kind'],
+            'user',
+          ],
         ],
         enableInteraction: false,
       );
@@ -1823,8 +1847,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         filter: const [
           'all',
-          ['==', ['geometry-type'], 'Point'],
-          ['==', ['get', 'kind'], 'friend'],
+          [
+            '==',
+            ['geometry-type'],
+            'Point',
+          ],
+          [
+            '==',
+            ['get', 'kind'],
+            'friend',
+          ],
         ],
         enableInteraction: true,
       );
@@ -1844,8 +1876,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         filter: const [
           'all',
-          ['==', ['geometry-type'], 'Point'],
-          ['==', ['get', 'kind'], 'friend'],
+          [
+            '==',
+            ['geometry-type'],
+            'Point',
+          ],
+          [
+            '==',
+            ['get', 'kind'],
+            'friend',
+          ],
         ],
         enableInteraction: true,
       );
@@ -2019,6 +2059,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _setLiveLocationSharingEnabled(bool enabled) async {
     if (!mounted || _shareLiveLocationEnabled == enabled) return;
+    if (enabled && FirebaseAuth.instance.currentUser?.uid != widget.user.uid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Sign in again to share live location.')),
+      );
+      return;
+    }
+    final preferenceSaved = await _saveLiveLocationOptIn(enabled);
+    if (!mounted) return;
+    if (enabled && !preferenceSaved) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not save your sharing preference. Location sharing was not enabled.',
+          ),
+        ),
+      );
+      return;
+    }
     setState(() {
       _shareLiveLocationEnabled = enabled;
       if (enabled) {
@@ -2038,6 +2096,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             point: position,
             speedKmh: _currentSpeedKmh,
             altitudeM: _altitudeM,
+            headingDegrees: _currentHeadingDegrees,
           ),
         );
       }
@@ -2046,10 +2105,43 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
     _liveLocationHeartbeatTimer?.cancel();
     await _clearCloudLocation();
+    if (!preferenceSaved && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Sharing is off for now, but your preference could not be saved.',
+          ),
+        ),
+      );
+    }
     if (_shouldTrackLocation) {
       unawaited(_ensureLocationTracking());
     } else {
       _stopLocationTracking();
+    }
+  }
+
+  Future<bool> _saveLiveLocationOptIn(bool enabled) async {
+    final preferences = await _openPreferences();
+    if (preferences == null) return false;
+    try {
+      return await preferences.setBool(
+        _liveLocationOptInPreferenceKey,
+        enabled,
+      );
+    } on PlatformException catch (error) {
+      debugPrint('Could not save live location preference: $error');
+      return false;
+    }
+  }
+
+  Future<void> _saveBackgroundLocationPrompted() async {
+    final preferences = await _openPreferences();
+    if (preferences == null) return;
+    try {
+      await preferences.setBool(_backgroundLocationPromptPreferenceKey, true);
+    } on PlatformException catch (error) {
+      debugPrint('Could not save background permission prompt state: $error');
     }
   }
 
@@ -2075,6 +2167,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             point: position,
             speedKmh: _currentSpeedKmh,
             altitudeM: _altitudeM,
+            headingDegrees: _currentHeadingDegrees,
           ),
         );
       },
@@ -2098,8 +2191,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _isRecording ||
         _shareLiveLocationEnabled ||
         _selectedZone.id == 'bucharest_test';
+    final shouldRequestBackgroundPermission =
+        defaultTargetPlatform == TargetPlatform.android &&
+        _shareLiveLocationEnabled &&
+        !_hasBackgroundLocationPermission &&
+        !_backgroundLocationPermissionPrompted;
     if (_locationRequestStarted &&
-        _locationRequestHighAccuracy == highAccuracy) {
+        _locationRequestHighAccuracy == highAccuracy &&
+        !shouldRequestBackgroundPermission) {
       return;
     }
 
@@ -2128,10 +2227,31 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       var permission = await Geolocator.checkPermission();
       if (!mounted || generation != _locationRequestGeneration) return;
       if (permission == LocationPermission.denied ||
-          permission == LocationPermission.unableToDetermine) {
+          permission == LocationPermission.unableToDetermine ||
+          (defaultTargetPlatform == TargetPlatform.android &&
+              _shareLiveLocationEnabled &&
+              permission == LocationPermission.whileInUse &&
+              !_backgroundLocationPermissionPrompted)) {
+        if (defaultTargetPlatform == TargetPlatform.android &&
+            _shareLiveLocationEnabled &&
+            permission == LocationPermission.whileInUse) {
+          _backgroundLocationPermissionPrompted = true;
+          await _saveBackgroundLocationPrompted();
+          if (!mounted || generation != _locationRequestGeneration) return;
+        }
         permission = await Geolocator.requestPermission();
       }
       if (!mounted || generation != _locationRequestGeneration) return;
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        _hasBackgroundLocationPermission =
+            permission == LocationPermission.always;
+        if (_shareLiveLocationEnabled &&
+            permission == LocationPermission.whileInUse) {
+          _backgroundLocationPermissionPrompted = true;
+          await _saveBackgroundLocationPrompted();
+          if (!mounted || generation != _locationRequestGeneration) return;
+        }
+      }
 
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
@@ -2195,9 +2315,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return AndroidSettings(
         accuracy: accuracy,
         distanceFilter: distanceFilter,
-        intervalDuration: Duration(seconds: highAccuracy ? 1 : 20),
+        intervalDuration: Duration(
+          seconds: _shareLiveLocationEnabled ? 5 : (highAccuracy ? 1 : 20),
+        ),
+        foregroundNotificationConfig: _shareLiveLocationEnabled || _isRecording
+            ? const ForegroundNotificationConfig(
+                notificationTitle: 'Ski location tracking active',
+                notificationText:
+                    'Location updates continue while the screen is locked.',
+                notificationChannelName: 'Live Location Sharing',
+                enableWakeLock: true,
+                setOngoing: true,
+                color: _champagne,
+              )
+            : null,
       );
     }
+
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       return AppleSettings(
         accuracy: accuracy,
@@ -2207,6 +2341,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
     }
     return LocationSettings(accuracy: accuracy, distanceFilter: distanceFilter);
+  }
+
+  Future<void> _refreshBackgroundLocationPermission() async {
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (!mounted) return;
+      final hasPermission = permission == LocationPermission.always;
+      if (_hasBackgroundLocationPermission != hasPermission) {
+        setState(() => _hasBackgroundLocationPermission = hasPermission);
+      }
+    } catch (error) {
+      debugPrint('Background location permission check failed: $error');
+    }
+  }
+
+  Future<void> _openBackgroundLocationSettings() async {
+    try {
+      final opened = await Geolocator.openAppSettings();
+      if (!opened) debugPrint('Could not open location permission settings.');
+    } catch (error) {
+      debugPrint('Could not open location permission settings: $error');
+    }
   }
 
   void _stopLocationTracking() {
@@ -2258,6 +2414,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
     _gpsFallbackTimer?.cancel();
     final altitudeM = position.altitude.isFinite ? position.altitude : null;
+    final headingDegrees = position.heading.isFinite
+        ? position.heading
+        : _currentHeadingDegrees;
     if (previousPosition != null && movementMeters < 2) {
       _lastAcceptedGpsTimestamp = position.timestamp;
       _lastAcceptedGpsAccuracyM = position.accuracy;
@@ -2265,6 +2424,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         point: previousPosition,
         speedKmh: 0,
         altitudeM: altitudeM,
+        headingDegrees: headingDegrees,
       );
       if (_shareLiveLocationEnabled) {
         unawaited(
@@ -2272,6 +2432,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             point: previousPosition,
             speedKmh: 0,
             altitudeM: altitudeM?.round() ?? _altitudeM,
+            headingDegrees: headingDegrees,
           ),
         );
       }
@@ -2290,6 +2451,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       point: point,
       speedKmh: speedKmh,
       altitudeM: altitudeM,
+      headingDegrees: headingDegrees,
     );
     if (_shareLiveLocationEnabled) {
       unawaited(
@@ -2297,6 +2459,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           point: point,
           speedKmh: speedKmh,
           altitudeM: altitudeM?.round() ?? _altitudeM,
+          headingDegrees: headingDegrees,
         ),
       );
     }
@@ -2325,6 +2488,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required LatLng point,
     required double speedKmh,
     required double? altitudeM,
+    required double headingDegrees,
   }) {
     if (!mounted) return;
     final previousPosition = _currentPosition;
@@ -2338,6 +2502,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _hasRealGpsFix = true;
       _locationStatus = 'LIVE GPS';
       _currentSpeedKmh = speedKmh;
+      _currentHeadingDegrees = headingDegrees;
       if (altitudeM != null) _altitudeM = altitudeM.round();
 
       if (_isRecording) {
@@ -2377,6 +2542,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required LatLng point,
     required double speedKmh,
     required int altitudeM,
+    required double headingDegrees,
   }) async {
     if (!_shareLiveLocationEnabled || !_hasRecentGpsFix) return;
     final now = DateTime.now();
@@ -2413,6 +2579,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           longitude: point.longitude,
           speedKmh: speedKmh,
           altitudeM: altitudeM,
+          headingDegrees: headingDegrees,
           todayStats: currentStats,
         );
         if (mounted && _liveLocationSyncError) {
@@ -3078,15 +3245,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         senderEmail: widget.user.email,
       );
       if (!mounted) return false;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Friend invite sent.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Friend invite sent.')));
       return true;
     } on StateError catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(error.message)));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
       }
       return false;
     } on FirebaseException catch (error) {
@@ -3136,9 +3301,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
     } on StateError catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(error.message)));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
       }
     } finally {
       if (mounted) setState(() => _friendInviteActionIds.remove(senderUid));
@@ -3630,16 +3794,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 ),
               ),
               Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 9,
-                  vertical: 4,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
                   color: _champagne.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(20),
-                  border: Border.all(
-                    color: _champagne.withValues(alpha: 0.35),
-                  ),
+                  border: Border.all(color: _champagne.withValues(alpha: 0.35)),
                 ),
                 child: Text(
                   '${_pendingFriendInvites.length}',
@@ -3712,8 +3871,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ),
                   ),
                   TextButton(
-                    onPressed: () =>
-                        _watchIncomingFriendInvites(retry: true),
+                    onPressed: () => _watchIncomingFriendInvites(retry: true),
                     child: const Text(
                       'Retry',
                       style: TextStyle(color: _champagne, fontSize: 11),
@@ -3737,67 +3895,109 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         : !_shareLiveLocationEnabled
         ? 'Off · Mutual friends cannot see your location'
         : _hasRecentGpsFix
-        ? 'On · Sharing with mutual friends'
+        ? defaultTargetPlatform == TargetPlatform.android &&
+                  !_hasBackgroundLocationPermission
+              ? 'On · Background location service active'
+              : 'On · Sharing with mutual friends'
         : 'On · Waiting for an accurate GPS fix';
     return _LuxurySurface(
       borderRadius: BorderRadius.circular(18),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _shareLiveLocationEnabled
-                  ? _champagne.withValues(alpha: 0.14)
-                  : Colors.white.withValues(alpha: 0.06),
-            ),
-            child: Icon(
-              _shareLiveLocationEnabled
-                  ? Icons.location_on_outlined
-                  : Icons.location_off_outlined,
-              color: _shareLiveLocationEnabled ? _champagne : _mutedSlate,
-              size: 19,
-            ),
-          ),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Share Live Location',
-                  style: TextStyle(
-                    color: _ivory,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _shareLiveLocationEnabled
+                      ? _champagne.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.06),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  status,
+                child: Icon(
+                  _shareLiveLocationEnabled
+                      ? Icons.location_on_outlined
+                      : Icons.location_off_outlined,
+                  color: _shareLiveLocationEnabled ? _champagne : _mutedSlate,
+                  size: 19,
+                ),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Share Live Location',
+                      style: TextStyle(
+                        color: _ivory,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      status,
+                      style: TextStyle(
+                        color: _shareLiveLocationEnabled && _hasRecentGpsFix
+                            ? _liveLocationSyncError
+                                  ? _warmAmber
+                                  : _alpineBlue
+                            : _mutedSlate,
+                        fontSize: 10,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Switch.adaptive(
+                value: _shareLiveLocationEnabled,
+                activeThumbColor: _champagne,
+                activeTrackColor: _warmAmber.withValues(alpha: 0.55),
+                onChanged: (enabled) {
+                  unawaited(_setLiveLocationSharingEnabled(enabled));
+                },
+              ),
+            ],
+          ),
+          if (_shareLiveLocationEnabled)
+            const Padding(
+              padding: EdgeInsets.only(left: 49, right: 8, top: 2),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Saved for this account; resumes in background when Android permits location access.',
                   style: TextStyle(
-                    color: _shareLiveLocationEnabled && _hasRecentGpsFix
-                          ? _liveLocationSyncError
-                                ? _warmAmber
-                                : _alpineBlue
-                        : _mutedSlate,
-                    fontSize: 10,
+                    color: _mutedSlate,
+                    fontSize: 9,
                     height: 1.3,
                   ),
                 ),
-              ],
+              ),
             ),
-          ),
-          Switch.adaptive(
-            value: _shareLiveLocationEnabled,
-            activeThumbColor: _champagne,
-            activeTrackColor: _warmAmber.withValues(alpha: 0.55),
-            onChanged: (enabled) {
-              unawaited(_setLiveLocationSharingEnabled(enabled));
-            },
-          ),
+          if (_shareLiveLocationEnabled &&
+              defaultTargetPlatform == TargetPlatform.android &&
+              !_hasBackgroundLocationPermission)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () => unawaited(_openBackgroundLocationSettings()),
+                icon: const Icon(Icons.settings_outlined, size: 14),
+                label: const Text(
+                  'Allow all the time in Android settings',
+                  style: TextStyle(fontSize: 10),
+                ),
+                style: TextButton.styleFrom(
+                  foregroundColor: _champagne,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -3806,8 +4006,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Widget _buildPendingFriendInviteCard(FriendInvite invite) {
     final isWorking = _friendInviteActionIds.contains(invite.senderUid);
     final name = invite.displayName;
-    final detail = invite.senderEmail != null &&
-            invite.senderEmail != name
+    final detail = invite.senderEmail != null && invite.senderEmail != name
         ? invite.senderEmail!
         : 'UID ${invite.senderUid}';
 
@@ -3891,9 +4090,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             onPressed: isWorking
                 ? null
                 : () {
-                    unawaited(
-                      _respondToFriendInvite(invite, accept: false),
-                    );
+                    unawaited(_respondToFriendInvite(invite, accept: false));
                   },
             style: TextButton.styleFrom(
               foregroundColor: _mutedSlate,
@@ -3907,9 +4104,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             onPressed: isWorking
                 ? null
                 : () {
-                    unawaited(
-                      _respondToFriendInvite(invite, accept: true),
-                    );
+                    unawaited(_respondToFriendInvite(invite, accept: true));
                   },
             style: FilledButton.styleFrom(
               backgroundColor: _champagne,
@@ -3928,10 +4123,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   )
                 : const Text(
                     'Accept',
-                    style: TextStyle(
-                      fontSize: 9,
-                      fontWeight: FontWeight.w700,
-                    ),
+                    style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700),
                   ),
           ),
         ],
@@ -5699,7 +5891,7 @@ class _AddFriendDialogState extends State<_AddFriendDialog> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-                : const Text('Send invite'),
+              : const Text('Send invite'),
         ),
       ],
     );
