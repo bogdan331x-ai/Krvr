@@ -16,11 +16,14 @@ import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
+import 'package:open_filex/open_filex.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'auth_screen.dart';
 import 'firebase_options.dart';
 import 'firebase_ski_repository.dart';
+import 'github_update_service.dart';
 import 'ski_map_data.dart';
 
 const _obsidian = Color(0xFF090B0F);
@@ -39,6 +42,8 @@ const _intermediateCoral = Color(0xFFF87171);
 const _friendPresenceFreshDuration = Duration(seconds: 30);
 const _friendPresenceRetentionDuration = Duration(minutes: 2);
 const _liveLocationHeartbeatInterval = Duration(seconds: 10);
+const _updateCheckCooldown = Duration(hours: 12);
+const _updateCheckRetryCooldown = Duration(minutes: 10);
 
 class _SkiZone {
   final String id;
@@ -716,6 +721,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _isAppInForeground = true;
   bool _hasBackgroundLocationPermission = false;
   bool _backgroundLocationPermissionPrompted = false;
+  final GitHubUpdateService _githubUpdateService = GitHubUpdateService();
+  DateTime? _lastUpdateCheckAt;
+  DateTime? _lastUpdateAttemptAt;
+  bool _isCheckingForUpdates = false;
+  bool _isUpdateDialogShowing = false;
   bool _isFollowingGps = false;
   bool _mapLibreFailed = false;
   bool _mapLibreStyleReady = false;
@@ -794,6 +804,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _startCloudSubscriptions();
     _accountLoadFuture = _restoreActiveAccount();
     _loadZoneGeoJson(_selectedZone);
+    unawaited(_checkForUpdates());
   }
 
   Future<SharedPreferences?> _openPreferences() async {
@@ -1279,6 +1290,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground) unawaited(_checkForUpdates());
     if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_refreshBackgroundLocationPermission());
     }
@@ -2773,6 +2785,174 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  Future<void> _checkForUpdates({bool manual = false}) async {
+    if (!mounted) return;
+    if (_isCheckingForUpdates) {
+      if (manual) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('An update check is already running.')),
+        );
+      }
+      return;
+    }
+    _isCheckingForUpdates = true;
+    try {
+      final preferences = await _openPreferences();
+      if (!mounted) return;
+
+      final now = DateTime.now();
+      final storedCheckMillis = preferences?.getInt(
+        'github_update_last_check_ms',
+      );
+      final storedCheckAt = storedCheckMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(storedCheckMillis);
+      final storedAttemptMillis = preferences?.getInt(
+        'github_update_last_attempt_ms',
+      );
+      final storedAttemptAt = storedAttemptMillis == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(storedAttemptMillis);
+      final lastCheckAt = _lastUpdateCheckAt == null
+          ? storedCheckAt
+          : storedCheckAt == null || _lastUpdateCheckAt!.isAfter(storedCheckAt)
+          ? _lastUpdateCheckAt
+          : storedCheckAt;
+      final lastAttemptAt = _lastUpdateAttemptAt == null
+          ? storedAttemptAt
+          : storedAttemptAt == null ||
+                _lastUpdateAttemptAt!.isAfter(storedAttemptAt)
+          ? _lastUpdateAttemptAt
+          : storedAttemptAt;
+      if (!manual &&
+          lastCheckAt != null &&
+          now.difference(lastCheckAt) < _updateCheckCooldown) {
+        return;
+      }
+
+      if (!manual &&
+          lastAttemptAt != null &&
+          now.difference(lastAttemptAt) < _updateCheckRetryCooldown) {
+        return;
+      }
+
+      _lastUpdateAttemptAt = now;
+      try {
+        await preferences?.setInt(
+          'github_update_last_attempt_ms',
+          now.millisecondsSinceEpoch,
+        );
+      } on PlatformException catch (error) {
+        debugPrint('Could not persist update-check attempt: $error');
+      }
+
+      final packageInfo = await PackageInfo.fromPlatform();
+      final release = await _githubUpdateService.fetchLatestRelease();
+      if (!mounted) return;
+      _lastUpdateCheckAt = DateTime.now();
+      try {
+        await preferences?.setInt(
+          'github_update_last_check_ms',
+          _lastUpdateCheckAt!.millisecondsSinceEpoch,
+        );
+      } on PlatformException catch (error) {
+        debugPrint('Could not persist update-check time: $error');
+      }
+      if (!mounted) return;
+      if (release == null) {
+        if (manual) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No published GitHub release found.')),
+          );
+        }
+        return;
+      }
+      if (!GitHubUpdateService.isNewerVersion(
+        release.tagName,
+        packageInfo.version,
+      )) {
+        if (manual) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('You are up to date (v${packageInfo.version}).'),
+            ),
+          );
+        }
+        return;
+      }
+
+      final lastPromptedTag = preferences?.getString(
+        'github_update_last_prompted_tag',
+      );
+      if (!manual && lastPromptedTag == release.tagName) return;
+      if (!manual) {
+        try {
+          await preferences?.setString(
+            'github_update_last_prompted_tag',
+            release.tagName,
+          );
+        } on PlatformException catch (error) {
+          debugPrint('Could not persist update prompt state: $error');
+        }
+      }
+      await _showUpdateDialog(release, packageInfo.version);
+    } on Object catch (error, stackTrace) {
+      debugPrint('GitHub update check failed: $error\n$stackTrace');
+      if (manual && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Update check failed: $error')));
+      }
+    } finally {
+      _isCheckingForUpdates = false;
+    }
+  }
+
+  Future<void> _showUpdateDialog(
+    GitHubRelease release,
+    String currentVersion,
+  ) async {
+    if (!mounted || _isUpdateDialogShowing) return;
+    _isUpdateDialogShowing = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => _GitHubUpdateDialog(
+          release: release,
+          currentVersion: currentVersion,
+          onInstall: (onProgress) =>
+              _downloadAndInstallRelease(release, onProgress: onProgress),
+        ),
+      );
+    } finally {
+      _isUpdateDialogShowing = false;
+    }
+  }
+
+  Future<void> _downloadAndInstallRelease(
+    GitHubRelease release, {
+    required void Function(int receivedBytes, int totalBytes) onProgress,
+  }) async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      throw const GitHubUpdateException(
+        'APK updates can only be installed on Android.',
+      );
+    }
+
+    final apk = await _githubUpdateService.downloadApk(
+      release,
+      onProgress: onProgress,
+    );
+    final result = await OpenFilex.open(apk.path);
+    if (result.type != ResultType.done) {
+      throw GitHubUpdateException(
+        'Could not open the Android installer: ${result.message}. '
+        'Allow this app to install unknown apps in Android settings, then retry.',
+      );
+    }
+  }
+
   void _showMyAccount() {
     Navigator.of(context).push(
       PageRouteBuilder<void>(
@@ -2787,6 +2967,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
           cloudSyncStatus: _cloudSyncStatusNotifier,
           onEditProfile: _editAccountProfile,
+          onCheckForUpdates: () => _checkForUpdates(manual: true),
           onSignOut: _signOut,
         ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) =>
@@ -5903,6 +6084,7 @@ class _MyAccountScreen extends StatefulWidget {
   final _AccountProfile profile;
   final ValueListenable<_CloudSyncStatus> cloudSyncStatus;
   final Future<_AccountProfile> Function() onEditProfile;
+  final Future<void> Function() onCheckForUpdates;
   final Future<void> Function() onSignOut;
 
   const _MyAccountScreen({
@@ -5910,6 +6092,7 @@ class _MyAccountScreen extends StatefulWidget {
     required this.profile,
     required this.cloudSyncStatus,
     required this.onEditProfile,
+    required this.onCheckForUpdates,
     required this.onSignOut,
   });
 
@@ -6160,6 +6343,55 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                     ),
                   ),
                 ),
+                const SizedBox(height: 12),
+                _LuxuryScaleButton(
+                  onTap: () => unawaited(widget.onCheckForUpdates()),
+                  child: _LuxurySurface(
+                    borderRadius: BorderRadius.circular(16),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 15,
+                      vertical: 14,
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.system_update_alt_rounded,
+                          color: _champagne,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 11),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'CHECK FOR UPDATES',
+                                style: TextStyle(
+                                  color: _ivory,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.6,
+                                ),
+                              ),
+                              SizedBox(height: 4),
+                              Text(
+                                'Check GitHub Releases for a newer APK',
+                                style: TextStyle(
+                                  color: _mutedSlate,
+                                  fontSize: 10,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          color: _champagne.withValues(alpha: 0.75),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 26),
                 _LuxuryScaleButton(
                   onTap: () => unawaited(_confirmSignOut()),
@@ -6202,6 +6434,204 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _GitHubUpdateDialog extends StatefulWidget {
+  const _GitHubUpdateDialog({
+    required this.release,
+    required this.currentVersion,
+    required this.onInstall,
+  });
+
+  final GitHubRelease release;
+  final String currentVersion;
+  final Future<void> Function(
+    void Function(int receivedBytes, int totalBytes) onProgress,
+  )
+  onInstall;
+
+  @override
+  State<_GitHubUpdateDialog> createState() => _GitHubUpdateDialogState();
+}
+
+class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
+  bool _isDownloading = false;
+  int _receivedBytes = 0;
+  int _totalBytes = -1;
+  String? _errorMessage;
+
+  Future<void> _startUpdate() async {
+    setState(() {
+      _isDownloading = true;
+      _receivedBytes = 0;
+      _totalBytes = -1;
+      _errorMessage = null;
+    });
+    try {
+      await widget.onInstall((receivedBytes, totalBytes) {
+        if (!mounted) return;
+        setState(() {
+          _receivedBytes = receivedBytes;
+          _totalBytes = totalBytes;
+        });
+      });
+      if (mounted) Navigator.of(context).pop();
+    } on Object catch (error) {
+      if (mounted) setState(() => _errorMessage = error.toString());
+    } finally {
+      if (mounted) setState(() => _isDownloading = false);
+    }
+  }
+
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final notes = widget.release.body.isEmpty
+        ? 'No release notes were provided.'
+        : widget.release.body.length <= 3200
+        ? widget.release.body
+        : '${widget.release.body.substring(0, 3200)}\n\n[Release notes trimmed]';
+    final progress = _totalBytes > 0
+        ? (_receivedBytes / _totalBytes).clamp(0.0, 1.0).toDouble()
+        : null;
+
+    return PopScope<void>(
+      canPop: !_isDownloading,
+      child: AlertDialog(
+        backgroundColor: _slatePanel,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: _champagne.withValues(alpha: 0.42)),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.system_update_alt_rounded, color: _champagne),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Update available',
+                style: TextStyle(color: _ivory, fontSize: 17),
+              ),
+            ),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 430),
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${widget.currentVersion}  →  ${widget.release.tagName}',
+                  style: const TextStyle(
+                    color: _champagne,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (widget.release.name != widget.release.tagName) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    widget.release.name,
+                    style: const TextStyle(color: _ivory, fontSize: 12),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                const Text(
+                  'RELEASE NOTES',
+                  style: TextStyle(
+                    color: _mutedSlate,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SelectableText(
+                  notes,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 11,
+                    height: 1.45,
+                  ),
+                ),
+                if (!widget.release.hasApk) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'This release does not include an APK asset yet.',
+                    style: TextStyle(color: _warmAmber, fontSize: 11),
+                  ),
+                ],
+                if (_isDownloading) ...[
+                  const SizedBox(height: 18),
+                  LinearProgressIndicator(
+                    value: progress,
+                    color: _champagne,
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                  ),
+                  const SizedBox(height: 7),
+                  Text(
+                    _totalBytes > 0
+                        ? '${_formatSize(_receivedBytes)} / ${_formatSize(_totalBytes)}'
+                        : '${_formatSize(_receivedBytes)} downloaded',
+                    style: const TextStyle(color: _mutedSlate, fontSize: 10),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Android will ask you to confirm installation.',
+                    style: TextStyle(color: _mutedSlate, fontSize: 10),
+                  ),
+                ],
+                if (_errorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _errorMessage!,
+                    style: const TextStyle(
+                      color: _intermediateCoral,
+                      fontSize: 11,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: _isDownloading
+                ? null
+                : () => Navigator.of(context).pop(),
+            child: const Text('Later', style: TextStyle(color: _mutedSlate)),
+          ),
+          FilledButton(
+            onPressed: !_isDownloading && widget.release.hasApk
+                ? _startUpdate
+                : null,
+            style: FilledButton.styleFrom(
+              backgroundColor: _champagne,
+              foregroundColor: _obsidian,
+              disabledBackgroundColor: _mutedSlate.withValues(alpha: 0.2),
+            ),
+            child: Text(
+              _isDownloading
+                  ? 'Downloading…'
+                  : widget.release.hasApk
+                  ? 'Update Now'
+                  : 'APK unavailable',
+            ),
+          ),
+        ],
       ),
     );
   }
