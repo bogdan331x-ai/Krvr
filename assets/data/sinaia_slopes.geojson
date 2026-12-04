@@ -1,0 +1,80 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "sinaia-piste-1",
+      "properties": {
+        "piste:type": "downhill",
+        "piste:ref": "1",
+        "piste:difficulty": "easy",
+        "name": "Valea Dorului · fallback"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [25.5352, 45.3562],
+          [25.5361, 45.3548],
+          [25.5374, 45.3533],
+          [25.5384, 45.3518]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "sinaia-piste-2",
+      "properties": {
+        "piste:type": "downhill",
+        "piste:ref": "2",
+        "piste:difficulty": "intermediate",
+        "name": "Carp · fallback"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [25.5326, 45.3571],
+          [25.5338, 45.3555],
+          [25.5354, 45.3537],
+          [25.5369, 45.3521]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "sinaia-piste-3",
+      "properties": {
+        "piste:type": "downhill",
+        "piste:ref": "3",
+        "piste:difficulty": "advanced",
+        "name": "Drumul de Vara · fallback"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [25.5392, 45.3557],
+          [25.5385, 45.3542],
+          [25.5376, 45.3526],
+          [25.5362, 45.3509]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "sinaia-lift-1",
+      "properties": {
+        "aerialway": "gondola",
+        "ref": "Gondola",
+        "name": "Sinaia Gondola · fallback"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [25.5459, 45.3505],
+          [25.5428, 45.3521],
+          [25.5394, 45.3540],
+          [25.5358, 45.3563]
+        ]
+      }
+    }
+  ]
+}

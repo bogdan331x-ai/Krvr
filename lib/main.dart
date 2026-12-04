@@ -1,0 +1,6492 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueListenable, defaultTargetPlatform;
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart'
+    show HapticFeedback, MissingPluginException, PlatformException, rootBundle;
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'auth_screen.dart';
+import 'firebase_options.dart';
+import 'firebase_ski_repository.dart';
+import 'ski_map_data.dart';
+
+const _obsidian = Color(0xFF090B0F);
+const _charcoal = Color(0xFF101520);
+const _slatePanel = Color(0xFF161D2B);
+const _midnight = Color(0xFF0E131D);
+const _deepNight = Color(0xFF07090E);
+const _ivory = Color(0xFFF6F8FB);
+const _mutedSlate = Color(0xFF9AA6B8);
+const _champagne = Color(0xFFE2C792);
+const _warmAmber = Color(0xFFC89D54);
+const _glacierCyan = Color(0xFF5CE1E6);
+const _alpineBlue = Color(0xFF7DD3FC);
+const _easyBlue = Color(0xFF60A5FA);
+const _intermediateCoral = Color(0xFFF87171);
+
+class _SkiZone {
+  final String id;
+  final String name;
+  final String region;
+  final String description;
+  final LatLng center;
+  final double zoom;
+  final String? geoJsonAsset;
+
+  const _SkiZone({
+    required this.id,
+    required this.name,
+    required this.region,
+    required this.description,
+    required this.center,
+    required this.zoom,
+    this.geoJsonAsset,
+  });
+}
+
+const _skiZones = [
+  _SkiZone(
+    id: 'ischgl',
+    name: 'Ischgl // Silvretta',
+    region: 'Austria / Switzerland',
+    description: 'Silvretta Arena piste and lift network',
+    center: LatLng(46.974, 10.279),
+    zoom: 11.5,
+    geoJsonAsset: 'assets/data/ischgl_slopes.geojson',
+  ),
+  _SkiZone(
+    id: 'sinaia',
+    name: 'Sinaia // Bucegi',
+    region: 'Romania',
+    description: 'Sinaia ski sector · local fallback piste and lift data',
+    center: LatLng(45.358, 25.535),
+    zoom: 12.5,
+    geoJsonAsset: 'assets/data/sinaia_slopes.geojson',
+  ),
+  _SkiZone(
+    id: 'bucharest_test',
+    name: 'Bucharest // Live Test',
+    region: 'Romania · GPS test',
+    description: 'Use real device GPS or the emulator location',
+    center: LatLng(44.4268, 26.1025),
+    zoom: 12.5,
+  ),
+];
+
+const List<LatLng> _simulatedSkiRoute = [
+  LatLng(47.0088, 10.3158),
+  LatLng(47.0083, 10.3152),
+  LatLng(47.0078, 10.3146),
+  LatLng(47.0073, 10.3140),
+  LatLng(47.0068, 10.3134),
+  LatLng(47.0063, 10.3128),
+  LatLng(47.0058, 10.3122),
+  LatLng(47.0053, 10.3116),
+  LatLng(47.0048, 10.3110),
+  LatLng(47.0043, 10.3104),
+  LatLng(47.0038, 10.3098),
+  LatLng(47.0033, 10.3092),
+  LatLng(47.0028, 10.3086),
+  LatLng(47.0023, 10.3080),
+  LatLng(47.0018, 10.3074),
+  LatLng(47.0013, 10.3068),
+  LatLng(47.0008, 10.3062),
+  LatLng(47.0003, 10.3056),
+  LatLng(46.9998, 10.3050),
+  LatLng(46.9993, 10.3044),
+];
+
+const List<LatLng> _simulatedSinaiaRoute = [
+  LatLng(25.5352, 45.3562),
+  LatLng(25.5361, 45.3548),
+  LatLng(25.5374, 45.3533),
+  LatLng(25.5384, 45.3518),
+  LatLng(25.5376, 45.3526),
+  LatLng(25.5362, 45.3509),
+];
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  runApp(const SkiTrackerApp());
+}
+
+class SkiTrackerApp extends StatelessWidget {
+  const SkiTrackerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Ischgl Ski Tracker',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: _obsidian,
+        colorScheme: const ColorScheme.dark(
+          primary: _alpineBlue,
+          secondary: _champagne,
+          surface: _slatePanel,
+        ),
+      ),
+      home: StreamBuilder<User?>(
+        stream: FirebaseAuth.instance.authStateChanges(),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return const _FirebaseStartupErrorScreen();
+          }
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Scaffold(
+              backgroundColor: _obsidian,
+              body: Center(child: CircularProgressIndicator(color: _champagne)),
+            );
+          }
+          final user = snapshot.data;
+          return user == null
+              ? const AuthScreen()
+              : LiveDashboardScreen(user: user);
+        },
+      ),
+    );
+  }
+}
+
+class _FirebaseStartupErrorScreen extends StatelessWidget {
+  const _FirebaseStartupErrorScreen();
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(
+    backgroundColor: _obsidian,
+    body: Center(
+      child: Padding(
+        padding: EdgeInsets.all(24),
+        child: Text(
+          'Could not connect to Firebase. Check your connection and restart the app.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: _ivory),
+        ),
+      ),
+    ),
+  );
+}
+
+class _SkiSession {
+  final DateTime completedAt;
+  final String resortId;
+  final String zoneName;
+  final int durationSeconds;
+  final double averageSpeedKmh;
+  final double maxSpeedKmh;
+  final int verticalDropM;
+  final int liftsTaken;
+  final double downhillDistanceKm;
+  final List<LatLng> trackPoints;
+
+  const _SkiSession({
+    required this.completedAt,
+    required this.resortId,
+    required this.zoneName,
+    required this.durationSeconds,
+    required this.averageSpeedKmh,
+    required this.maxSpeedKmh,
+    required this.verticalDropM,
+    required this.liftsTaken,
+    required this.downhillDistanceKm,
+    required this.trackPoints,
+  });
+
+  Map<String, Object?> toJson() => {
+    'completedAt': completedAt.toIso8601String(),
+    'resortId': resortId,
+    'zoneName': zoneName,
+    'durationSeconds': durationSeconds,
+    'averageSpeedKmh': averageSpeedKmh,
+    'maxSpeedKmh': maxSpeedKmh,
+    'verticalDropM': verticalDropM,
+    'liftsTaken': liftsTaken,
+    'downhillDistanceKm': downhillDistanceKm,
+    'trackPoints': trackPoints
+        .map((point) => {'lat': point.latitude, 'lng': point.longitude})
+        .toList(growable: false),
+  };
+
+  static _SkiSession? fromJson(Object? value) {
+    if (value is! Map<String, dynamic>) return null;
+    final timestamp = value['completedAt'];
+    if (timestamp is! String) return null;
+    final completedAt = DateTime.tryParse(timestamp);
+    if (completedAt == null) return null;
+    return _SkiSession(
+      completedAt: completedAt,
+      resortId: value['resortId'] is String
+          ? value['resortId'] as String
+          : 'ischgl',
+      zoneName: value['zoneName'] is String
+          ? value['zoneName'] as String
+          : 'Ischgl // Silvretta',
+      durationSeconds: _jsonInt(value['durationSeconds']),
+      averageSpeedKmh: _jsonDouble(value['averageSpeedKmh']),
+      maxSpeedKmh: _jsonDouble(value['maxSpeedKmh']),
+      verticalDropM: _jsonInt(value['verticalDropM']),
+      liftsTaken: _jsonInt(value['liftsTaken']),
+      downhillDistanceKm: _jsonDouble(value['downhillDistanceKm']),
+      trackPoints: _decodeTrackPoints(value['trackPoints']),
+    );
+  }
+}
+
+class _Friend {
+  final String uid;
+  final String username;
+  final int avatarIndex;
+  final Uint8List? photoBytes;
+  final LatLng position;
+  final double speedKmh;
+  final String piste;
+  final int altitudeM;
+  final double downhillDistanceKm;
+  final int verticalDropM;
+  final double maxSpeedKmh;
+
+  const _Friend({
+    required this.uid,
+    required this.username,
+    required this.avatarIndex,
+    required this.photoBytes,
+    required this.position,
+    required this.speedKmh,
+    required this.piste,
+    required this.altitudeM,
+    required this.downhillDistanceKm,
+    required this.verticalDropM,
+    required this.maxSpeedKmh,
+  });
+}
+
+class _AccountProfile {
+  final String username;
+  final int avatarIndex;
+  final Uint8List? photoBytes;
+
+  const _AccountProfile({
+    required this.username,
+    required this.avatarIndex,
+    required this.photoBytes,
+  });
+}
+
+enum _CloudSyncStatus { checking, syncing, synced, issue }
+
+class _DailyStats {
+  final String dateKey;
+  final double downhillDistanceKm;
+  final int verticalDropM;
+  final double maxSpeedKmh;
+
+  const _DailyStats({
+    required this.dateKey,
+    required this.downhillDistanceKm,
+    required this.verticalDropM,
+    required this.maxSpeedKmh,
+  });
+
+  static _DailyStats emptyFor(DateTime date) => _DailyStats(
+    dateKey: _dateKey(date),
+    downhillDistanceKm: 0,
+    verticalDropM: 0,
+    maxSpeedKmh: 0,
+  );
+
+  Map<String, Object?> toJson() => {
+    'dateKey': dateKey,
+    'downhillDistanceKm': downhillDistanceKm,
+    'verticalDropM': verticalDropM,
+    'maxSpeedKmh': maxSpeedKmh,
+  };
+
+  static _DailyStats? fromJson(Object? value) {
+    if (value is! Map<String, dynamic> || value['dateKey'] is! String) {
+      return null;
+    }
+    return _DailyStats(
+      dateKey: value['dateKey'] as String,
+      downhillDistanceKm: _jsonDouble(value['downhillDistanceKm']),
+      verticalDropM: _jsonInt(value['verticalDropM']),
+      maxSpeedKmh: _jsonDouble(value['maxSpeedKmh']),
+    );
+  }
+}
+
+class _PersonalRecords {
+  final double bestAverageSpeedKmh;
+  final double bestMaxSpeedKmh;
+  final int greatestVerticalDropM;
+  final int mostLiftsTaken;
+  final double longestDownhillDistanceKm;
+
+  const _PersonalRecords({
+    required this.bestAverageSpeedKmh,
+    required this.bestMaxSpeedKmh,
+    required this.greatestVerticalDropM,
+    required this.mostLiftsTaken,
+    required this.longestDownhillDistanceKm,
+  });
+
+  static const empty = _PersonalRecords(
+    bestAverageSpeedKmh: 0,
+    bestMaxSpeedKmh: 0,
+    greatestVerticalDropM: 0,
+    mostLiftsTaken: 0,
+    longestDownhillDistanceKm: 0,
+  );
+
+  _PersonalRecords include(_SkiSession session) => _PersonalRecords(
+    bestAverageSpeedKmh: math
+        .max(bestAverageSpeedKmh, session.averageSpeedKmh)
+        .toDouble(),
+    bestMaxSpeedKmh: math.max(bestMaxSpeedKmh, session.maxSpeedKmh).toDouble(),
+    greatestVerticalDropM: math.max(
+      greatestVerticalDropM,
+      session.verticalDropM,
+    ),
+    mostLiftsTaken: math.max(mostLiftsTaken, session.liftsTaken),
+    longestDownhillDistanceKm: math
+        .max(longestDownhillDistanceKm, session.downhillDistanceKm)
+        .toDouble(),
+  );
+
+  Map<String, Object?> toJson() => {
+    'bestAverageSpeedKmh': bestAverageSpeedKmh,
+    'bestMaxSpeedKmh': bestMaxSpeedKmh,
+    'greatestVerticalDropM': greatestVerticalDropM,
+    'mostLiftsTaken': mostLiftsTaken,
+    'longestDownhillDistanceKm': longestDownhillDistanceKm,
+  };
+
+  static _PersonalRecords fromJson(Object? value) {
+    if (value is! Map<String, dynamic>) return empty;
+    return _PersonalRecords(
+      bestAverageSpeedKmh: _jsonDouble(value['bestAverageSpeedKmh']),
+      bestMaxSpeedKmh: _jsonDouble(value['bestMaxSpeedKmh']),
+      greatestVerticalDropM: _jsonInt(value['greatestVerticalDropM']),
+      mostLiftsTaken: _jsonInt(value['mostLiftsTaken']),
+      longestDownhillDistanceKm: _jsonDouble(
+        value['longestDownhillDistanceKm'],
+      ),
+    );
+  }
+}
+
+String _dateKey(DateTime date) =>
+    '${date.year.toString().padLeft(4, '0')}-'
+    '${date.month.toString().padLeft(2, '0')}-'
+    '${date.day.toString().padLeft(2, '0')}';
+
+double _jsonDouble(Object? value) =>
+    value is num && value.toDouble().isFinite ? value.toDouble() : 0;
+
+int _jsonInt(Object? value) => value is num ? value.toInt() : 0;
+
+LatLng? _decodeLatLng(Object? value) {
+  final Object? latitude;
+  final Object? longitude;
+  if (value is Map) {
+    latitude = value['lat'] ?? value['latitude'];
+    longitude = value['lng'] ?? value['longitude'];
+  } else if (value is List && value.length >= 2) {
+    latitude = value[0];
+    longitude = value[1];
+  } else {
+    return null;
+  }
+  if (latitude is! num || longitude is! num) return null;
+  final lat = latitude.toDouble();
+  final lon = longitude.toDouble();
+  if (!lat.isFinite ||
+      !lon.isFinite ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180) {
+    return null;
+  }
+  return LatLng(lat, lon);
+}
+
+List<LatLng> _decodeTrackPoints(Object? value) {
+  if (value is! List) return const [];
+  return value.map(_decodeLatLng).whereType<LatLng>().toList(growable: false);
+}
+
+Uint8List? _decodePhotoBytes(Object? value) {
+  if (value is! String || value.isEmpty) return null;
+  try {
+    return Uint8List.fromList(base64Decode(value));
+  } on FormatException {
+    return null;
+  }
+}
+
+class _LeaderboardEntry {
+  final String username;
+  final int avatarIndex;
+  final Uint8List? photoBytes;
+  final bool isCurrentUser;
+  final double downhillDistanceKm;
+  final int verticalDropM;
+  final double maxSpeedKmh;
+
+  const _LeaderboardEntry({
+    required this.username,
+    required this.avatarIndex,
+    required this.photoBytes,
+    required this.isCurrentUser,
+    required this.downhillDistanceKm,
+    required this.verticalDropM,
+    required this.maxSpeedKmh,
+  });
+}
+
+class _LiveMapSnapshot {
+  final LatLng? position;
+  final double? accuracyM;
+  final List<LatLng> trackPoints;
+  final String locationStatus;
+  final bool hasRealGpsFix;
+  final bool usingSimulatedGps;
+
+  const _LiveMapSnapshot({
+    required this.position,
+    required this.accuracyM,
+    required this.trackPoints,
+    required this.locationStatus,
+    required this.hasRealGpsFix,
+    required this.usingSimulatedGps,
+  });
+}
+
+typedef _MapFeature = SkiMapFeature;
+
+extension _MapFeaturePresentation on SkiMapFeature {
+  String get number {
+    final candidates = isLift ? [ref] : [pisteRef, ref];
+    for (final candidate in candidates) {
+      if (candidate != null && candidate.trim().isNotEmpty) {
+        return candidate.trim();
+      }
+    }
+    final namedNumber = name?.trim();
+    if (namedNumber != null &&
+        RegExp(r'^\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?$').hasMatch(namedNumber)) {
+      return namedNumber;
+    }
+    return '${isLift ? 'L' : 'P'}-${id.padLeft(3, '0')}';
+  }
+
+  String get displayName {
+    final taggedName = name?.trim();
+    if (taggedName != null && taggedName.isNotEmpty && taggedName != number) {
+      return taggedName;
+    }
+    return '${isLift ? _liftTypeLabel(aerialway) : _pisteTypeLabel(pisteType)} $number';
+  }
+
+  String get typeLabel => isLift
+      ? _liftTypeLabel(aerialway)
+      : '${_difficultyLabel(difficulty)} · ${_pisteTypeLabel(pisteType)}';
+
+  String get statusLabel => _featureStatusLabel(status);
+}
+
+class _FeatureApproach {
+  final _MapFeature feature;
+  final LatLng point;
+  final double distanceMeters;
+
+  const _FeatureApproach({
+    required this.feature,
+    required this.point,
+    required this.distanceMeters,
+  });
+}
+
+class _NavigationStep {
+  final String title;
+  final String detail;
+  final IconData icon;
+
+  const _NavigationStep({
+    required this.title,
+    required this.detail,
+    required this.icon,
+  });
+}
+
+class _NavigationPlan {
+  final String destinationName;
+  final double distanceMeters;
+  final List<_NavigationStep> steps;
+  final List<Polyline> polylines;
+  final List<Marker> markers;
+
+  const _NavigationPlan({
+    required this.destinationName,
+    required this.distanceMeters,
+    required this.steps,
+    required this.polylines,
+    required this.markers,
+  });
+}
+
+String _liftTypeLabel(String? aerialway) {
+  final normalized = aerialway?.toLowerCase();
+  switch (normalized) {
+    case 'gondola':
+      return 'Gondola';
+    case 'cable_car':
+    case 'cablecar':
+      return 'Cable car';
+    case 'chair_lift':
+    case 'chairlift':
+      return 'Chairlift';
+    case 'mixed_lift':
+      return 'Mixed lift';
+    case 'drag_lift':
+    case 't-bar':
+    case 'platter':
+    case 'rope_tow':
+      return 'Drag lift${normalized == 'platter' ? ' · platter' : ''}';
+    default:
+      final label = normalized?.replaceAll('_', ' ').trim();
+      return label == null || label.isEmpty ? 'Lift' : label;
+  }
+}
+
+String _pisteTypeLabel(String? pisteType) {
+  final normalized = pisteType?.replaceAll('_', ' ').trim();
+  if (normalized == null || normalized.isEmpty) return 'Piste';
+  return normalized[0].toUpperCase() + normalized.substring(1);
+}
+
+String _difficultyLabel(String? difficulty) {
+  final normalized = difficulty?.toLowerCase();
+  switch (normalized) {
+    case 'novice':
+    case 'easy':
+      return 'Easy';
+    case 'intermediate':
+      return 'Intermediate';
+    case 'advanced':
+      return 'Advanced';
+    case 'expert':
+      return 'Expert';
+    case 'freeride':
+      return 'Freeride';
+    default:
+      return 'Difficulty unknown';
+  }
+}
+
+String _featureStatusLabel(String? status) {
+  final normalized = status?.trim().toLowerCase();
+  if (normalized == 'open') return 'Open';
+  if (normalized == 'closed' ||
+      normalized == 'disused' ||
+      normalized == 'abandoned') {
+    return 'Closed';
+  }
+  return 'Not reported';
+}
+
+Color _colorForDifficulty(String? diff) {
+  switch (diff?.toLowerCase()) {
+    case 'easy':
+    case 'novice':
+      return _easyBlue;
+    case 'intermediate':
+      return _intermediateCoral;
+    case 'advanced':
+    case 'expert':
+    case 'freeride':
+      return _ivory;
+    default:
+      return _alpineBlue;
+  }
+}
+
+String _formatNavigationDistance(double distanceMeters) =>
+    distanceMeters >= 1000
+    ? '${(distanceMeters / 1000).toStringAsFixed(1)} km'
+    : '${distanceMeters.round()} m';
+
+String _bearingLabel(LatLng from, LatLng to) {
+  final latitude1 = from.latitude * math.pi / 180;
+  final latitude2 = to.latitude * math.pi / 180;
+  final longitudeDifference = (to.longitude - from.longitude) * math.pi / 180;
+  final y = math.sin(longitudeDifference) * math.cos(latitude2);
+  final x =
+      math.cos(latitude1) * math.sin(latitude2) -
+      math.sin(latitude1) * math.cos(latitude2) * math.cos(longitudeDifference);
+  final degrees = (math.atan2(y, x) * 180 / math.pi + 360) % 360;
+  const directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return directions[((degrees + 22.5) ~/ 45) % directions.length];
+}
+
+class LiveDashboardScreen extends StatefulWidget {
+  final User user;
+
+  const LiveDashboardScreen({required this.user, super.key});
+
+  @override
+  State<LiveDashboardScreen> createState() => _LiveDashboardScreenState();
+}
+
+class _LiveDashboardScreenState extends State<LiveDashboardScreen>
+    with WidgetsBindingObserver {
+  static const LatLng _ischglCenter = LatLng(46.975, 10.290);
+  final FirebaseSkiRepository _repository = FirebaseSkiRepository();
+
+  int _selectedTab = 0;
+  String _profileUsername = 'AlpineSkier';
+  int _profileAvatarIndex = 0;
+  Uint8List? _profilePhotoBytes;
+  late final String _activeAccountKey = widget.user.uid;
+  late Future<void> _accountLoadFuture;
+  Future<void> _storageWriteQueue = Future<void>.value();
+  Future<void> _cloudAccountSaveQueue = Future<void>.value();
+  final Map<String, String> _memoryAccountStore = {};
+  final List<Map<String, dynamic>> _cloudLeaderboard = [];
+  final Set<String> _friendIds = {};
+  final Map<String, Map<String, dynamic>?> _friendProfiles = {};
+  final Map<String, Map<String, dynamic>?> _friendPresences = {};
+  final Map<String, StreamSubscription<Map<String, dynamic>?>>
+  _friendProfileSubscriptions = {};
+  final Map<String, StreamSubscription<bool>> _friendGrantSubscriptions = {};
+  final Map<String, StreamSubscription<Map<String, dynamic>?>>
+  _friendPresenceSubscriptions = {};
+  StreamSubscription<List<Map<String, dynamic>>>? _leaderboardSubscription;
+  StreamSubscription<List<String>>? _friendLinksSubscription;
+  Timer? _friendPresenceExpiryTimer;
+  Future<void> _presenceWriteQueue = Future<void>.value();
+  DateTime? _lastPresencePublishedAt;
+  LatLng? _lastPresencePublishedPosition;
+  _PersonalRecords _personalRecords = _PersonalRecords.empty;
+  late _DailyStats _todayStats = _DailyStats.emptyFor(DateTime.now());
+  final List<_Friend> _friends = [];
+  final ValueNotifier<List<Marker>> _friendMarkersNotifier = ValueNotifier(
+    const <Marker>[],
+  );
+  final ValueNotifier<_CloudSyncStatus> _cloudSyncStatusNotifier =
+      ValueNotifier(_CloudSyncStatus.checking);
+  final ValueNotifier<_LiveMapSnapshot> _liveMapSnapshot = ValueNotifier(
+    const _LiveMapSnapshot(
+      position: null,
+      accuracyM: null,
+      trackPoints: <LatLng>[],
+      locationStatus: 'GPS waiting',
+      hasRealGpsFix: false,
+      usingSimulatedGps: false,
+    ),
+  );
+  final ValueNotifier<_NavigationPlan?> _navigationPlanNotifier =
+      ValueNotifier<_NavigationPlan?>(null);
+  bool _isRecording = false;
+  _SkiZone _selectedZone = _skiZones.first;
+  _SkiZone? _recordingZone;
+  Timer? _sessionTimer;
+  Timer? _gpsFallbackTimer;
+  Timer? _simulatedGpsTimer;
+  Timer? _mapLibreLoadTimeout;
+  Timer? _mapLibreLiveUpdateTimer;
+  StreamSubscription<User?>? _authStateSubscription;
+  StreamSubscription<Position>? _positionSubscription;
+  bool _explicitSignOutInProgress = false;
+  int _activeCloudAccountSaves = 0;
+  DateTime? _lastCloudAccountSaveAt;
+  bool _locationRequestStarted = false;
+  bool? _locationRequestHighAccuracy;
+  int _locationRequestGeneration = 0;
+  bool _forceSimulatedGps = false;
+  bool _usingSimulatedGps = false;
+  bool _hasRealGpsFix = false;
+  bool _isAppInForeground = true;
+  bool _isFollowingGps = false;
+  bool _mapLibreFailed = false;
+  bool _mapLibreStyleReady = false;
+  bool _mapLibreLayersInstalling = false;
+  String _locationStatus = 'GPS waiting';
+  LatLng? _currentPosition;
+  final List<LatLng> _currentTrackPoints = [];
+  DateTime? _lastAcceptedGpsTimestamp;
+  double? _lastAcceptedGpsAccuracyM;
+  int _publishedTrackPointCount = 0;
+  int _simulatedRouteIndex = 0;
+  int _simulationDirection = 1;
+  double? _lastAltitudeM;
+
+  bool _showReliefContours = true;
+  bool _useMapLibre = true;
+  final MapController _mapController = MapController();
+  maplibre.MapLibreMapController? _mapLibreController;
+  DateTime? _lastMapFollowAt;
+  LatLng? _lastMapFollowPosition;
+  LatLng _mapViewCenter = _ischglCenter;
+
+  double _currentSpeedKmh = 0.0;
+  double _maxSpeedKmh = 0.0;
+  int _altitudeM = 2320;
+  int _verticalDropM = 0;
+  final ValueNotifier<int> _batteryPercentNotifier = ValueNotifier(94);
+  int _elapsedSeconds = 0;
+  double _totalDistanceKm = 0;
+  double _downhillDistanceKm = 0;
+  int _liftsTaken = 0;
+  int _uphillSegmentMeters = 0;
+  bool _isUphill = false;
+
+  String _osmStatus = 'Loading Ischgl GeoJSON...';
+  int _pisteCount = 0;
+  int _liftCount = 0;
+  List<Polyline> _mapGlowPolylines = [];
+  List<Polyline<_MapFeature>> _mapPolylines = [];
+  List<Polyline<_MapFeature>> _selectedMapPolylines = [];
+  List<_MapFeature> _mapFeatures = [];
+  final LayerHitNotifier<_MapFeature> _mapFeatureHitNotifier = ValueNotifier(
+    null,
+  );
+  _MapFeature? _selectedMapFeature;
+  final List<_SkiSession> _sessions = [];
+
+  double get _averageSpeedKmh =>
+      _elapsedSeconds == 0 ? 0 : _totalDistanceKm * 3600 / _elapsedSeconds;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _authStateSubscription = FirebaseAuth.instance.authStateChanges().listen(
+      (user) {
+        final lastSaveAt = _lastCloudAccountSaveAt;
+        final rightAfterSave =
+            lastSaveAt != null &&
+            DateTime.now().difference(lastSaveAt) <= const Duration(seconds: 5);
+        debugPrint(
+          'Firebase auth state changed: signedIn=${user != null}, '
+          'matchesDashboardUser=${user?.uid == widget.user.uid}, '
+          'duringCloudSave=${_activeCloudAccountSaves > 0}, '
+          'rightAfterCloudSave=$rightAfterSave, '
+          'explicitSignOut=$_explicitSignOutInProgress.',
+        );
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('Firebase auth state stream failed: $error\n$stackTrace');
+      },
+    );
+    _refreshAccountAggregates();
+    _friendMarkersNotifier.value = _createFriendMarkers();
+    _startCloudSubscriptions();
+    _accountLoadFuture = _restoreActiveAccount();
+    _loadZoneGeoJson(_selectedZone);
+  }
+
+  Future<SharedPreferences?> _openPreferences() async {
+    try {
+      return await SharedPreferences.getInstance().timeout(
+        const Duration(seconds: 3),
+      );
+    } on MissingPluginException catch (error) {
+      debugPrint('Account storage unavailable: $error');
+    } on PlatformException catch (error) {
+      debugPrint('Account storage could not be opened: $error');
+    } on TimeoutException catch (error) {
+      debugPrint('Account storage did not respond: $error');
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> _readAccountData(
+    String accountKey, {
+    SharedPreferences? preferences,
+  }) async {
+    final prefs = preferences ?? await _openPreferences();
+    final raw =
+        prefs?.getString('account_$accountKey') ??
+        _memoryAccountStore[accountKey];
+    if (raw == null) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      debugPrint('Ignoring malformed account data for "$accountKey".');
+    } on FormatException catch (error) {
+      debugPrint('Ignoring invalid account data for "$accountKey": $error');
+    }
+    return null;
+  }
+
+  List<_SkiSession> _decodeSessions(Object? raw) {
+    if (raw is! List) return [];
+    return raw.map(_SkiSession.fromJson).whereType<_SkiSession>().toList();
+  }
+
+  void _applySavedAccount(Map<String, dynamic> data) {
+    final profile = data['profile'];
+    if (profile is Map<String, dynamic>) {
+      final username = profile['username'];
+      _profileUsername = username is String && username.trim().isNotEmpty
+          ? username
+          : _usernameFromEmail();
+      _profileAvatarIndex = _jsonInt(profile['avatarIndex']);
+      _profilePhotoBytes = _decodePhotoBytes(profile['photoBytes']);
+    } else {
+      _profileUsername = _usernameFromEmail();
+    }
+    _sessions
+      ..clear()
+      ..addAll(_decodeSessions(data['sessions']));
+    _personalRecords = _PersonalRecords.fromJson(data['personalRecords']);
+    final loadedTodayStats = _DailyStats.fromJson(data['todayStats']);
+    _todayStats =
+        loadedTodayStats != null &&
+            loadedTodayStats.dateKey == _dateKey(DateTime.now())
+        ? loadedTodayStats
+        : _calculateDailyStats(DateTime.now());
+    _refreshAccountAggregates();
+  }
+
+  Future<void> _restoreActiveAccount() async {
+    final prefs = await _openPreferences();
+    var accountData = await _readAccountData(
+      _activeAccountKey,
+      preferences: prefs,
+    );
+    try {
+      final cloudData = await _repository.loadAccount(widget.user.uid);
+      if (cloudData != null) {
+        final cloudProfile = cloudData['profile'];
+        final cachedProfile = accountData?['profile'];
+        if (cloudProfile is Map<String, dynamic> &&
+            cachedProfile is Map<String, dynamic> &&
+            cloudProfile['photoBytes'] == null) {
+          cloudProfile['photoBytes'] = cachedProfile['photoBytes'];
+        }
+        accountData = cloudData;
+      }
+    } on FirebaseException catch (error) {
+      _reportCloudError('load account', error);
+    }
+
+    if (!mounted) return;
+    setState(() {
+      if (accountData != null) {
+        _applySavedAccount(accountData);
+      } else {
+        _profileUsername = _usernameFromEmail();
+        _personalRecords = _PersonalRecords.empty;
+        _refreshAccountAggregates();
+      }
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
+    await _persistCurrentAccount();
+  }
+
+  _DailyStats _calculateDailyStats(DateTime date) {
+    final todaySessions = _sessions.where((session) {
+      final completedAt = session.completedAt.toLocal();
+      return completedAt.year == date.year &&
+          completedAt.month == date.month &&
+          completedAt.day == date.day;
+    });
+    var distance = 0.0;
+    var verticalDrop = 0;
+    var maxSpeed = 0.0;
+    for (final session in todaySessions) {
+      distance += session.downhillDistanceKm;
+      verticalDrop += session.verticalDropM;
+      maxSpeed = math.max(maxSpeed, session.maxSpeedKmh).toDouble();
+    }
+    return _DailyStats(
+      dateKey: _dateKey(date),
+      downhillDistanceKm: distance,
+      verticalDropM: verticalDrop,
+      maxSpeedKmh: maxSpeed,
+    );
+  }
+
+  void _refreshAccountAggregates() {
+    final now = DateTime.now();
+    _todayStats = _calculateDailyStats(now);
+    for (final session in _sessions) {
+      _personalRecords = _personalRecords.include(session);
+    }
+  }
+
+  Map<String, Object?> _accountDataToJson() => {
+    'profile': {
+      'username': _profileUsername,
+      'avatarIndex': _profileAvatarIndex,
+      'photoBytes': _profilePhotoBytes == null
+          ? null
+          : base64Encode(_profilePhotoBytes!),
+    },
+    'sessions': _sessions.map((session) => session.toJson()).toList(),
+    'todayStats': _todayStats.toJson(),
+    'personalRecords': _personalRecords.toJson(),
+  };
+
+  String _usernameFromEmail() {
+    final email = widget.user.email?.trim() ?? '';
+    final localPart = email.split('@').first.trim();
+    return localPart.isEmpty ? 'AlpineSkier' : localPart;
+  }
+
+  void _reportCloudError(
+    String operation,
+    Object error, [
+    StackTrace? stackTrace,
+  ]) {
+    final diagnostic = error is FirebaseException
+        ? '${error.code}: ${error.message ?? error.toString()}'
+        : error.toString();
+    debugPrint(
+      'Firebase $operation failed: $error'
+      '${stackTrace == null ? '' : '\n$stackTrace'}',
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Cloud $operation failed: $diagnostic')),
+    );
+  }
+
+  void _reportStreamError(String operation, Object error) {
+    if (error is FirebaseException) {
+      _reportCloudError(operation, error);
+    } else {
+      debugPrint('Firebase $operation failed: $error');
+    }
+  }
+
+  void _startCloudSubscriptions() {
+    _friendPresenceExpiryTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _refreshAllFriendsFromCloud(),
+    );
+    _leaderboardSubscription = _repository.watchLeaderboard().listen(
+      (users) {
+        if (!mounted) return;
+        setState(() {
+          _cloudLeaderboard
+            ..clear()
+            ..addAll(users);
+        });
+      },
+      onError: (Object error) =>
+          _reportStreamError('leaderboard update', error),
+    );
+    _friendLinksSubscription = _repository
+        .watchFriendIds(widget.user.uid)
+        .listen(
+          _syncFriendSubscriptions,
+          onError: (Object error) =>
+              _reportStreamError('friend list update', error),
+        );
+  }
+
+  void _syncFriendSubscriptions(List<String> friendIds) {
+    final nextIds = friendIds.toSet();
+    final removedIds = _friendIds.difference(nextIds);
+    for (final uid in removedIds) {
+      unawaited(_friendProfileSubscriptions.remove(uid)?.cancel());
+      unawaited(_friendGrantSubscriptions.remove(uid)?.cancel());
+      unawaited(_friendPresenceSubscriptions.remove(uid)?.cancel());
+      _friendProfiles.remove(uid);
+      _friendPresences.remove(uid);
+    }
+    if (removedIds.isNotEmpty && mounted) {
+      setState(() {
+        _friends.removeWhere((friend) => removedIds.contains(friend.uid));
+        _friendMarkersNotifier.value = _createFriendMarkers();
+      });
+    }
+    _friendIds
+      ..clear()
+      ..addAll(nextIds);
+
+    for (final uid in nextIds) {
+      if (!_friendProfileSubscriptions.containsKey(uid)) {
+        _friendProfileSubscriptions[uid] = _repository
+            .watchPublicUser(uid)
+            .listen(
+              (profile) {
+                _friendProfiles[uid] = profile;
+                _refreshFriendFromCloud(uid);
+              },
+              onError: (Object error) {
+                _reportStreamError('friend profile update', error);
+              },
+            );
+        _friendGrantSubscriptions[uid] = _repository
+            .watchFriendGrant(uid, widget.user.uid)
+            .listen(
+              (sharingEnabled) {
+                if (!sharingEnabled) {
+                  unawaited(_friendPresenceSubscriptions.remove(uid)?.cancel());
+                  _friendPresences[uid] = null;
+                  _refreshFriendFromCloud(uid);
+                  return;
+                }
+                if (_friendPresenceSubscriptions.containsKey(uid)) return;
+                _friendPresenceSubscriptions[uid] = _repository
+                    .watchPresence(uid)
+                    .listen(
+                      (presence) {
+                        _friendPresences[uid] = presence;
+                        _refreshFriendFromCloud(uid);
+                      },
+                      onError: (Object error) {
+                        _reportStreamError('friend location update', error);
+                      },
+                    );
+              },
+              onError: (Object error) {
+                _reportStreamError('friend location sharing update', error);
+              },
+            );
+      }
+    }
+    _refreshAllFriendsFromCloud();
+  }
+
+  void _refreshAllFriendsFromCloud() {
+    for (final uid in _friendIds) {
+      _refreshFriendFromCloud(uid);
+    }
+  }
+
+  void _refreshFriendFromCloud(String uid) {
+    if (!mounted) return;
+    final publicData = _friendProfiles[uid];
+    final presence = _friendPresences[uid];
+    final latitude = presence?['latitude'];
+    final longitude = presence?['longitude'];
+    final updatedAtMillis = presence?['updatedAtMillis'];
+    final isRecent =
+        updatedAtMillis is int &&
+        DateTime.now().difference(
+              DateTime.fromMillisecondsSinceEpoch(updatedAtMillis),
+            ) <=
+            const Duration(seconds: 30);
+    final position = latitude is num && longitude is num && isRecent
+        ? _decodeLatLng([latitude, longitude])
+        : null;
+    final username = publicData?['username'];
+
+    setState(() {
+      _friends.removeWhere((friend) => friend.uid == uid);
+      if (position != null && username is String && username.isNotEmpty) {
+        final stats = publicData?['todayStats'];
+        final statsMap = stats is Map<String, dynamic> ? stats : null;
+        _friends.add(
+          _Friend(
+            uid: uid,
+            username: username,
+            avatarIndex: _jsonInt(publicData?['avatarIndex']),
+            photoBytes: null,
+            position: position,
+            speedKmh: _jsonDouble(presence?['speedKmh']),
+            piste: '',
+            altitudeM: _jsonInt(presence?['altitudeM']),
+            downhillDistanceKm: _jsonDouble(statsMap?['downhillDistanceKm']),
+            verticalDropM: _jsonInt(statsMap?['verticalDropM']),
+            maxSpeedKmh: _jsonDouble(statsMap?['maxSpeedKmh']),
+          ),
+        );
+      }
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
+  }
+
+  Future<void> _persistCurrentAccount() async {
+    final accountKey = _activeAccountKey;
+    late final Map<String, dynamic> accountData;
+    late final String encoded;
+    try {
+      accountData = sanitizeAccountData(_accountDataToJson());
+      encoded = jsonEncode(accountData);
+    } on Object catch (error, stackTrace) {
+      _setCloudSyncStatus(_CloudSyncStatus.issue);
+      _reportCloudError('save account', error, stackTrace);
+      return;
+    }
+    _memoryAccountStore[accountKey] = encoded;
+    _storageWriteQueue = _storageWriteQueue
+        .then((_) async {
+          final prefs = await _openPreferences();
+          if (prefs == null) return;
+          final accountSaved = await prefs
+              .setString('account_$accountKey', encoded)
+              .timeout(const Duration(seconds: 3));
+          if (!accountSaved) {
+            debugPrint('Account storage did not confirm saving "$accountKey".');
+          }
+        })
+        .catchError((Object error) {
+          if (error is MissingPluginException ||
+              error is PlatformException ||
+              error is TimeoutException) {
+            debugPrint('Could not persist account "$accountKey": $error');
+            return;
+          }
+          Error.throwWithStackTrace(error, StackTrace.current);
+        });
+    final pendingLocalWrite = _storageWriteQueue;
+    final cloudSave = _cloudAccountSaveQueue.then((_) async {
+      try {
+        await pendingLocalWrite;
+      } on Object catch (error, stackTrace) {
+        _setCloudSyncStatus(_CloudSyncStatus.issue);
+        _reportCloudError('save account', error, stackTrace);
+        return;
+      }
+      await _saveAccountToCloud(accountData);
+    });
+    _cloudAccountSaveQueue = cloudSave;
+    await cloudSave;
+  }
+
+  Future<void> _saveAccountToCloud(Map<String, Object?> accountData) async {
+    _activeCloudAccountSaves++;
+    _setCloudSyncStatus(_CloudSyncStatus.syncing);
+    debugPrint(
+      'Cloud account save starting: signedIn='
+      '${FirebaseAuth.instance.currentUser != null}, '
+      'matchesDashboardUser='
+      '${FirebaseAuth.instance.currentUser?.uid == widget.user.uid}.',
+    );
+    try {
+      final savedUid = await _repository.saveAccount(
+        accountData,
+        expectedUid: widget.user.uid,
+      );
+      _setCloudSyncStatus(_CloudSyncStatus.synced);
+      debugPrint(
+        'Cloud account save completed: savedUidMatchesDashboardUser='
+        '${savedUid == widget.user.uid}, '
+        'authUidUnchanged='
+        '${FirebaseAuth.instance.currentUser?.uid == savedUid}.',
+      );
+    } on Object catch (error, stackTrace) {
+      _setCloudSyncStatus(_CloudSyncStatus.issue);
+      _reportCloudError('save account', error, stackTrace);
+    } finally {
+      _activeCloudAccountSaves--;
+      _lastCloudAccountSaveAt = DateTime.now();
+    }
+  }
+
+  void _setCloudSyncStatus(_CloudSyncStatus status) {
+    if (mounted) _cloudSyncStatusNotifier.value = status;
+  }
+
+  bool get _shouldTrackLocation =>
+      _isRecording || (_selectedTab == 1 && _isAppInForeground);
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_shouldTrackLocation) {
+      unawaited(_ensureLocationTracking());
+    } else {
+      _stopLocationTracking();
+    }
+  }
+
+  List<Marker> _createFriendMarkers() => _friends
+      .map(
+        (friend) => Marker(
+          point: friend.position,
+          width: 152,
+          height: 108,
+          alignment: Alignment.bottomCenter,
+          child: _FriendMapMarker(
+            friend: friend,
+            onTap: () => _showFriendDetails(friend),
+          ),
+        ),
+      )
+      .toList(growable: false);
+
+  List<_LeaderboardEntry> _buildDailyLeaderboard() {
+    final now = DateTime.now();
+    final entries = _cloudLeaderboard
+        .where((user) => _friendIds.contains(user['uid']))
+        .map((user) {
+          final statsValue = user['todayStats'];
+          final stats = statsValue is Map<String, dynamic> ? statsValue : null;
+          final statsAreForToday = stats?['dateKey'] == _dateKey(now);
+          return _LeaderboardEntry(
+            username: user['username'] as String,
+            avatarIndex: _jsonInt(user['avatarIndex']),
+            photoBytes: null,
+            isCurrentUser: false,
+            downhillDistanceKm: statsAreForToday
+                ? _jsonDouble(stats?['downhillDistanceKm'])
+                : 0,
+            verticalDropM: statsAreForToday
+                ? _jsonInt(stats?['verticalDropM'])
+                : 0,
+            maxSpeedKmh: statsAreForToday
+                ? _jsonDouble(stats?['maxSpeedKmh'])
+                : 0,
+          );
+        })
+        .toList();
+    entries.sort(
+      (first, second) =>
+          second.downhillDistanceKm.compareTo(first.downhillDistanceKm),
+    );
+    return entries;
+  }
+
+  Future<void> _loadZoneGeoJson(_SkiZone zone) async {
+    try {
+      final asset = zone.geoJsonAsset;
+      if (asset == null) {
+        if (!mounted) return;
+        setState(() {
+          _pisteCount = 0;
+          _liftCount = 0;
+          _mapFeatures = [];
+          _mapGlowPolylines = [];
+          _mapPolylines = [];
+          _selectedMapFeature = null;
+          _selectedMapPolylines = [];
+          _osmStatus = '${zone.name} · GPS test zone';
+        });
+        unawaited(_refreshMapLibreSources());
+        return;
+      }
+      final raw = await rootBundle.loadString(asset);
+      final parsed = await parseSkiMapGeoJsonInIsolate(raw);
+      final mapFeatures = parsed.features;
+      final glowPolylines = <Polyline>[];
+      final pistePolylines = <Polyline<_MapFeature>>[];
+      for (final feature in mapFeatures) {
+        for (var index = 0; index < feature.segments.length; index++) {
+          final segment = feature.segments[index];
+          final difficulty = feature.segmentDifficulties[index];
+          final color = feature.isLift
+              ? _champagne
+              : _colorForDifficulty(difficulty ?? feature.difficulty);
+          final strokeWidth = feature.isLift ? 2.5 : 3.6;
+          glowPolylines.add(
+            Polyline(
+              points: segment,
+              color: color.withValues(alpha: 0.22),
+              strokeWidth: strokeWidth + 4,
+            ),
+          );
+          pistePolylines.add(
+            Polyline<_MapFeature>(
+              points: segment,
+              color: color,
+              strokeWidth: strokeWidth,
+              borderStrokeWidth: 0.8,
+              borderColor: _obsidian,
+              hitValue: feature,
+            ),
+          );
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _pisteCount = parsed.pisteCount;
+        _liftCount = parsed.liftCount;
+        _mapFeatures = mapFeatures;
+        _mapGlowPolylines = glowPolylines;
+        _mapPolylines = pistePolylines;
+        _selectedMapFeature = null;
+        _selectedMapPolylines = [];
+        final hasSamnaunFeatures = mapFeatures.any(
+          (feature) => feature.sector.contains('Samnaun'),
+        );
+        _osmStatus =
+            '${zone.id == 'ischgl' && hasSamnaunFeatures ? 'Ischgl + Samnaun' : zone.name} map loaded: '
+            '${parsed.pisteCount} piste routes · ${parsed.liftCount} lifts';
+      });
+      unawaited(_refreshMapLibreSources());
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _osmStatus = 'GeoJSON check: $e';
+      });
+    }
+  }
+
+  Future<void> _selectSkiZone(_SkiZone zone) async {
+    if (_isRecording || zone.id == _selectedZone.id) return;
+    setState(() {
+      _selectedZone = zone;
+      _mapViewCenter = zone.center;
+      _selectedMapFeature = null;
+      _selectedMapPolylines = [];
+      _isFollowingGps = zone.id == 'bucharest_test';
+      _forceSimulatedGps = false;
+      _recordingZone = null;
+      _currentPosition = null;
+      _currentTrackPoints.clear();
+      _lastAcceptedGpsTimestamp = null;
+      _lastAcceptedGpsAccuracyM = null;
+      _hasRealGpsFix = false;
+      _usingSimulatedGps = false;
+      _locationStatus = zone.id == 'bucharest_test'
+          ? 'GPS waiting'
+          : 'GPS waiting';
+    });
+    _simulatedGpsTimer?.cancel();
+    _lastMapFollowAt = null;
+    await _loadZoneGeoJson(zone);
+    _publishLiveMapSnapshot();
+    _moveMapLibreCamera(
+      zone.center,
+      zone.zoom,
+      tilt: zone.id == 'bucharest_test' ? 45 : 35,
+    );
+    if (_selectedTab == 1 && (!_useMapLibre || _mapLibreFailed)) {
+      _mapController.move(zone.center, zone.zoom);
+    }
+    if (_shouldTrackLocation) unawaited(_ensureLocationTracking());
+  }
+
+  Future<void> _showZoneSelector() async {
+    final selectedZone = await showModalBottomSheet<_SkiZone>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+          decoration: const BoxDecoration(
+            color: _obsidian,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+            border: Border(top: BorderSide(color: _champagne, width: 0.8)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: _mutedSlate,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              const Text(
+                'SELECT RESORT / ZONE',
+                style: TextStyle(
+                  color: _champagne,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final zone in _skiZones)
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  leading: Icon(
+                    zone.id == 'bucharest_test'
+                        ? Icons.my_location
+                        : Icons.terrain,
+                    color: _champagne,
+                  ),
+                  title: Text(
+                    zone.name,
+                    style: const TextStyle(
+                      color: _ivory,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${zone.region} · ${zone.description}',
+                    style: const TextStyle(color: _mutedSlate, fontSize: 11),
+                  ),
+                  trailing: zone.id == _selectedZone.id
+                      ? const Icon(Icons.check_circle, color: _champagne)
+                      : null,
+                  onTap: _isRecording
+                      ? null
+                      : () => Navigator.pop(context, zone),
+                ),
+              if (_isRecording)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    'Stop the current session before changing zones.',
+                    style: TextStyle(color: _mutedSlate, fontSize: 11),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (selectedZone != null) await _selectSkiZone(selectedZone);
+  }
+
+  Map<String, dynamic> _geoJsonFeatureCollection(
+    Iterable<Map<String, dynamic>> features,
+  ) => <String, dynamic>{
+    'type': 'FeatureCollection',
+    'features': features.toList(growable: false),
+  };
+
+  Map<String, dynamic> _skiMapGeoJson() => _geoJsonFeatureCollection([
+    for (final feature in _mapFeatures)
+      <String, dynamic>{
+        'type': 'Feature',
+        'id': feature.id,
+        'properties': <String, dynamic>{
+          'featureId': feature.id,
+          'color': feature.isLift
+              ? '#D8B978'
+              : '#${_colorForDifficulty(feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
+        },
+        'geometry': <String, dynamic>{
+          'type': 'MultiLineString',
+          'coordinates': [
+            for (final segment in feature.segments)
+              [
+                for (final point in segment) [point.longitude, point.latitude],
+              ],
+          ],
+        },
+      },
+  ]);
+
+  Map<String, dynamic> _highlightGeoJson() {
+    final feature = _selectedMapFeature;
+    if (feature == null) return _geoJsonFeatureCollection(const []);
+    return _geoJsonFeatureCollection([
+      <String, dynamic>{
+        'type': 'Feature',
+        'id': feature.id,
+        'properties': const <String, dynamic>{},
+        'geometry': <String, dynamic>{
+          'type': 'MultiLineString',
+          'coordinates': [
+            for (final segment in feature.segments)
+              [
+                for (final point in segment) [point.longitude, point.latitude],
+              ],
+          ],
+        },
+      },
+    ]);
+  }
+
+  List<List<double>> _accuracyRing(LatLng center, double radiusMeters) {
+    final radius = math.max(8, math.min(radiusMeters, 200));
+    final points = <List<double>>[];
+    for (var index = 0; index <= 36; index++) {
+      final bearing = index * 10 * math.pi / 180;
+      final angularDistance = radius / 6378137;
+      final latitude = center.latitude * math.pi / 180;
+      final longitude = center.longitude * math.pi / 180;
+      final pointLatitude = math.asin(
+        math.sin(latitude) * math.cos(angularDistance) +
+            math.cos(latitude) * math.sin(angularDistance) * math.cos(bearing),
+      );
+      final pointLongitude =
+          longitude +
+          math.atan2(
+            math.sin(bearing) * math.sin(angularDistance) * math.cos(latitude),
+            math.cos(angularDistance) -
+                math.sin(latitude) * math.sin(pointLatitude),
+          );
+      points.add([
+        pointLongitude * 180 / math.pi,
+        pointLatitude * 180 / math.pi,
+      ]);
+    }
+    return points;
+  }
+
+  Map<String, dynamic> _liveMapGeoJson(_LiveMapSnapshot live) {
+    final features = <Map<String, dynamic>>[];
+    final point = live.position;
+    if (point != null) {
+      features.add({
+        'type': 'Feature',
+        'id': 'live-user',
+        'properties': {'kind': 'user'},
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [point.longitude, point.latitude],
+        },
+      });
+      if (live.accuracyM != null && live.accuracyM! > 0) {
+        final ring = _accuracyRing(point, live.accuracyM!);
+        features.add({
+          'type': 'Feature',
+          'id': 'live-accuracy',
+          'properties': {'kind': 'accuracy'},
+          'geometry': {
+            'type': 'Polygon',
+            'coordinates': [ring],
+          },
+        });
+      }
+    }
+    for (final friend in _friends) {
+      features.add({
+        'type': 'Feature',
+        'id': 'friend-${friend.uid}',
+        'properties': {'kind': 'friend'},
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [friend.position.longitude, friend.position.latitude],
+        },
+      });
+    }
+    return _geoJsonFeatureCollection(features);
+  }
+
+  Map<String, dynamic> _trackGeoJson(_LiveMapSnapshot live) {
+    if (live.trackPoints.length < 2) return _geoJsonFeatureCollection(const []);
+    return _geoJsonFeatureCollection([
+      {
+        'type': 'Feature',
+        'id': 'live-track',
+        'properties': const <String, dynamic>{},
+        'geometry': {
+          'type': 'LineString',
+          'coordinates': [
+            for (final point in live.trackPoints)
+              [point.longitude, point.latitude],
+          ],
+        },
+      },
+    ]);
+  }
+
+  void _handleMapLibreCreated(maplibre.MapLibreMapController controller) {
+    _mapLibreController = controller;
+    _mapLibreStyleReady = false;
+    _mapLibreLayersInstalling = false;
+    controller.onFeatureTapped.add((
+      point,
+      coordinates,
+      id,
+      layerId,
+      annotation,
+    ) {
+      if (layerId != 'ski-pistes') return;
+      for (final feature in _mapFeatures) {
+        if (feature.id == id) {
+          _selectMapFeature(feature);
+          return;
+        }
+      }
+    });
+    _mapLibreLoadTimeout?.cancel();
+    _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
+      if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
+    });
+  }
+
+  Future<void> _handleMapLibreStyleLoaded() async {
+    final controller = _mapLibreController;
+    if (controller == null || _mapLibreLayersInstalling) return;
+    _mapLibreLayersInstalling = true;
+    try {
+      await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
+      await controller.addGeoJsonSource(
+        'highlight-source',
+        _highlightGeoJson(),
+      );
+      await controller.addGeoJsonSource(
+        'live-source',
+        _liveMapGeoJson(_liveMapSnapshot.value),
+      );
+      await controller.addGeoJsonSource(
+        'track-source',
+        _trackGeoJson(_liveMapSnapshot.value),
+      );
+      await controller.addLineLayer(
+        'ski-source',
+        'ski-pistes',
+        const maplibre.LineLayerProperties(
+          lineColor: ['get', 'color'],
+          lineWidth: 3.2,
+          lineOpacity: 0.94,
+        ),
+      );
+      await controller.addLineLayer(
+        'highlight-source',
+        'selected-piste',
+        const maplibre.LineLayerProperties(
+          lineColor: '#F0D8A5',
+          lineWidth: 7,
+          lineOpacity: 1,
+        ),
+        enableInteraction: false,
+      );
+      await controller.addLineLayer(
+        'track-source',
+        'recorded-track',
+        const maplibre.LineLayerProperties(
+          lineColor: '#D8B978',
+          lineWidth: 4,
+          lineOpacity: 0.95,
+        ),
+        enableInteraction: false,
+      );
+      await controller.addFillLayer(
+        'live-source',
+        'gps-accuracy',
+        const maplibre.FillLayerProperties(
+          fillColor: '#78B9E6',
+          fillOpacity: 0.15,
+          fillOutlineColor: '#78B9E6',
+        ),
+        filter: const [
+          '==',
+          ['geometry-type'],
+          'Polygon',
+        ],
+        enableInteraction: false,
+      );
+      await controller.addCircleLayer(
+        'live-source',
+        'live-markers',
+        const maplibre.CircleLayerProperties(
+          circleRadius: 7,
+          circleColor: '#F0D8A5',
+          circleStrokeColor: '#10151C',
+          circleStrokeWidth: 2,
+        ),
+        filter: const [
+          '==',
+          ['geometry-type'],
+          'Point',
+        ],
+        enableInteraction: false,
+      );
+      try {
+        await controller.addFillExtrusionLayer(
+          'openmaptiles',
+          '3d-buildings',
+          const maplibre.FillExtrusionLayerProperties(
+            fillExtrusionColor: '#263440',
+            fillExtrusionOpacity: 0.72,
+            fillExtrusionHeight: [
+              'coalesce',
+              ['get', 'render_height'],
+              ['get', 'height'],
+              0,
+            ],
+            fillExtrusionBase: [
+              'coalesce',
+              ['get', 'render_min_height'],
+              ['get', 'min_height'],
+              0,
+            ],
+          ),
+          sourceLayer: 'building',
+          minzoom: 14,
+          belowLayerId: 'highway_major_casing',
+          enableInteraction: false,
+        );
+      } on Object catch (error) {
+        debugPrint('3D building layer unavailable in style: $error');
+      }
+      _mapLibreStyleReady = true;
+      _mapLibreLoadTimeout?.cancel();
+      _mapLibreFailed = false;
+      if (mounted) setState(() {});
+      _startMapLibreLiveUpdates();
+      _moveMapLibreCamera(
+        _currentPosition != null && _selectedZone.id == 'bucharest_test'
+            ? _currentPosition!
+            : _selectedZone.center,
+        _selectedZone.zoom,
+        tilt: _selectedZone.id == 'bucharest_test' ? 45 : 35,
+      );
+    } on Object catch (error, stackTrace) {
+      debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
+      _fallbackFromMapLibre('Map layers could not be loaded');
+    } finally {
+      _mapLibreLayersInstalling = false;
+    }
+  }
+
+  void _startMapLibreLiveUpdates() {
+    _mapLibreLiveUpdateTimer?.cancel();
+    _mapLibreLiveUpdateTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => unawaited(_refreshMapLibreSources(includeMap: false)),
+    );
+  }
+
+  Future<void> _refreshMapLibreSources({bool includeMap = true}) async {
+    final controller = _mapLibreController;
+    if (!_mapLibreStyleReady || controller == null) return;
+    try {
+      if (includeMap) {
+        await controller.setGeoJsonSource('ski-source', _skiMapGeoJson());
+        await controller.setGeoJsonSource(
+          'highlight-source',
+          _highlightGeoJson(),
+        );
+      }
+      final live = _liveMapSnapshot.value;
+      await controller.setGeoJsonSource('live-source', _liveMapGeoJson(live));
+      await controller.setGeoJsonSource('track-source', _trackGeoJson(live));
+      if (_isFollowingGps &&
+          _selectedZone.id == 'bucharest_test' &&
+          live.position != null) {
+        final now = DateTime.now();
+        final movedMeters = _lastMapFollowPosition == null
+            ? double.infinity
+            : const Distance().as(
+                LengthUnit.Meter,
+                _lastMapFollowPosition!,
+                live.position!,
+              );
+        if (_lastMapFollowAt == null ||
+            now.difference(_lastMapFollowAt!) >= const Duration(seconds: 8) ||
+            movedMeters > 25) {
+          _lastMapFollowAt = now;
+          _lastMapFollowPosition = live.position;
+          _moveMapLibreCamera(live.position!, 15.5, tilt: 50);
+        }
+      }
+    } on Object catch (error, stackTrace) {
+      debugPrint('Updating MapLibre sources failed: $error\n$stackTrace');
+      _fallbackFromMapLibre('Map connection was lost');
+    }
+  }
+
+  void _moveMapLibreCamera(LatLng target, double zoom, {double tilt = 35}) {
+    final controller = _mapLibreController;
+    if (!_mapLibreStyleReady || controller == null) return;
+    unawaited(
+      controller.animateCamera(
+        maplibre.CameraUpdate.newCameraPosition(
+          maplibre.CameraPosition(
+            target: maplibre.LatLng(target.latitude, target.longitude),
+            zoom: zoom,
+            tilt: tilt,
+          ),
+        ),
+        duration: const Duration(milliseconds: 450),
+      ),
+    );
+  }
+
+  void _fallbackFromMapLibre(String reason) {
+    if (_mapLibreFailed || !mounted) return;
+    _mapLibreFailed = true;
+    _mapLibreStyleReady = false;
+    _mapLibreLoadTimeout?.cancel();
+    _mapLibreLiveUpdateTimer?.cancel();
+    setState(() => _useMapLibre = false);
+    debugPrint('$reason; switched to offline Flutter map.');
+  }
+
+  void _toggleRecording() {
+    if (_isRecording) {
+      _sessionTimer?.cancel();
+      if (_elapsedSeconds > 0) {
+        _sessions.insert(
+          0,
+          _SkiSession(
+            completedAt: DateTime.now(),
+            durationSeconds: _elapsedSeconds,
+            averageSpeedKmh: _averageSpeedKmh,
+            maxSpeedKmh: _maxSpeedKmh,
+            verticalDropM: _verticalDropM,
+            liftsTaken: _liftsTaken,
+            downhillDistanceKm: _downhillDistanceKm,
+            trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
+            resortId: (_recordingZone ?? _selectedZone).id,
+            zoneName: (_recordingZone ?? _selectedZone).name,
+          ),
+        );
+      }
+      setState(() {
+        _isRecording = false;
+        _recordingZone = null;
+        _currentSpeedKmh = 0;
+        _isUphill = false;
+        _uphillSegmentMeters = 0;
+      });
+      _refreshAccountAggregates();
+      _publishLiveMapSnapshot();
+      unawaited(_persistCurrentAccount());
+      unawaited(_clearCloudLocation());
+      unawaited(_ensureLocationTracking());
+      return;
+    }
+
+    setState(() {
+      _recordingZone = _selectedZone;
+      _isRecording = true;
+      _lastPresencePublishedAt = null;
+      _lastPresencePublishedPosition = null;
+      _currentSpeedKmh = 0;
+      _maxSpeedKmh = 0;
+      _elapsedSeconds = 0;
+      _totalDistanceKm = 0;
+      _verticalDropM = 0;
+      _downhillDistanceKm = 0;
+      _liftsTaken = 0;
+      _uphillSegmentMeters = 0;
+      _isUphill = false;
+      _currentTrackPoints
+        ..clear()
+        ..addAll(_currentPosition == null ? [] : [_currentPosition!]);
+    });
+    _publishLiveMapSnapshot();
+
+    unawaited(_ensureLocationTracking());
+    _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_selectedTab == 0) {
+        setState(_advanceSessionClock);
+      } else {
+        _advanceSessionClock();
+      }
+    });
+  }
+
+  void _advanceSessionClock() {
+    _elapsedSeconds++;
+    if (_elapsedSeconds % 25 == 0 && _batteryPercentNotifier.value > 1) {
+      _batteryPercentNotifier.value--;
+    }
+  }
+
+  Future<void> _ensureLocationTracking() async {
+    if (!_shouldTrackLocation) {
+      _stopLocationTracking();
+      return;
+    }
+    if (_forceSimulatedGps) {
+      _startSimulatedGps();
+      return;
+    }
+
+    final highAccuracy = _isRecording || _selectedZone.id == 'bucharest_test';
+    if (_locationRequestStarted &&
+        _locationRequestHighAccuracy == highAccuracy) {
+      return;
+    }
+
+    final generation = ++_locationRequestGeneration;
+    _locationRequestStarted = true;
+    _locationRequestHighAccuracy = highAccuracy;
+
+    final previousSubscription = _positionSubscription;
+    _positionSubscription = null;
+    if (previousSubscription != null) {
+      await previousSubscription.cancel();
+      if (!mounted || generation != _locationRequestGeneration) return;
+    }
+
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!mounted || generation != _locationRequestGeneration) return;
+      if (!serviceEnabled) {
+        _locationRequestStarted = false;
+        _locationRequestHighAccuracy = null;
+        _startSimulatedGps();
+        return;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (!mounted || generation != _locationRequestGeneration) return;
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.unableToDetermine) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (!mounted || generation != _locationRequestGeneration) return;
+
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        _locationRequestStarted = false;
+        _locationRequestHighAccuracy = null;
+        _startSimulatedGps();
+        return;
+      }
+
+      _updateLocationState(() {
+        _locationStatus = 'GPS WAIT';
+      });
+      _positionSubscription =
+          Geolocator.getPositionStream(
+            locationSettings: _locationSettings(highAccuracy: highAccuracy),
+          ).listen(
+            (position) {
+              if (generation == _locationRequestGeneration &&
+                  _shouldTrackLocation) {
+                _handlePosition(position);
+              }
+            },
+            onError: (Object error) {
+              if (generation == _locationRequestGeneration) {
+                _handleLocationStreamError(error);
+              }
+            },
+          );
+      _gpsFallbackTimer = Timer(const Duration(seconds: 15), () {
+        if (!_hasRealGpsFix &&
+            _shouldTrackLocation &&
+            _selectedZone.id != 'bucharest_test') {
+          _startSimulatedGps();
+        }
+      });
+    } catch (error) {
+      if (!mounted || generation != _locationRequestGeneration) return;
+      _locationRequestStarted = false;
+      _locationRequestHighAccuracy = null;
+      debugPrint('Location setup failed; using simulated GPS: $error');
+      _startSimulatedGps();
+    }
+  }
+
+  LocationSettings _locationSettings({required bool highAccuracy}) {
+    final accuracy = highAccuracy
+        ? LocationAccuracy.bestForNavigation
+        : LocationAccuracy.low;
+    final distanceFilter = highAccuracy ? 4 : 25;
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: accuracy,
+        distanceFilter: distanceFilter,
+        intervalDuration: Duration(seconds: highAccuracy ? 1 : 20),
+      );
+    }
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return AppleSettings(
+        accuracy: accuracy,
+        activityType: ActivityType.fitness,
+        distanceFilter: distanceFilter,
+        pauseLocationUpdatesAutomatically: !highAccuracy,
+      );
+    }
+    return LocationSettings(accuracy: accuracy, distanceFilter: distanceFilter);
+  }
+
+  void _stopLocationTracking() {
+    _locationRequestGeneration++;
+    _locationRequestStarted = false;
+    _locationRequestHighAccuracy = null;
+    _gpsFallbackTimer?.cancel();
+    _simulatedGpsTimer?.cancel();
+    final subscription = _positionSubscription;
+    _positionSubscription = null;
+    if (subscription != null) unawaited(subscription.cancel());
+  }
+
+  void _handlePosition(Position position) {
+    if (!position.latitude.isFinite ||
+        !position.longitude.isFinite ||
+        position.latitude < -90 ||
+        position.latitude > 90 ||
+        position.longitude < -180 ||
+        position.longitude > 180 ||
+        !position.accuracy.isFinite ||
+        (position.accuracy > 0 && position.accuracy > 25)) {
+      return;
+    }
+
+    final point = LatLng(position.latitude, position.longitude);
+    final previousPosition = _currentPosition;
+    final movementMeters = previousPosition == null
+        ? 0.0
+        : const Distance().as(LengthUnit.Meter, previousPosition, point);
+    final previousTimestamp = _lastAcceptedGpsTimestamp;
+    if (previousTimestamp != null) {
+      final elapsedSeconds =
+          position.timestamp.difference(previousTimestamp).inMilliseconds /
+          1000;
+      if (elapsedSeconds <= 0) return;
+      if (previousPosition != null) {
+        final currentAccuracyAllowance = position.accuracy > 0
+            ? math.min(position.accuracy, 25)
+            : 8.0;
+        final previousAccuracyAllowance = (_lastAcceptedGpsAccuracyM ?? 0) > 0
+            ? math.min(_lastAcceptedGpsAccuracyM!, 25)
+            : 8.0;
+        final accuracyAllowance =
+            (currentAccuracyAllowance + previousAccuracyAllowance) * 0.5;
+        final maximumMovement = (45 * elapsedSeconds) + accuracyAllowance + 8;
+        if (movementMeters > maximumMovement || movementMeters < 2) return;
+      }
+    }
+
+    _gpsFallbackTimer?.cancel();
+    _simulatedGpsTimer?.cancel();
+    final reportedSpeedKmh = position.speed.isFinite && position.speed >= 0
+        ? position.speed * 3.6
+        : 0.0;
+    final speedKmh = movementMeters >= 2 && reportedSpeedKmh <= 140
+        ? reportedSpeedKmh
+        : 0.0;
+    _lastAcceptedGpsTimestamp = position.timestamp;
+    _lastAcceptedGpsAccuracyM = position.accuracy;
+    _applyLocationSample(
+      point: point,
+      speedKmh: speedKmh,
+      altitudeM: position.altitude.isFinite ? position.altitude : null,
+      simulated: false,
+    );
+    if (_isRecording) {
+      unawaited(
+        _publishCloudLocation(
+          point: point,
+          speedKmh: speedKmh,
+          altitudeM: position.altitude.isFinite
+              ? position.altitude.round()
+              : _altitudeM,
+        ),
+      );
+    }
+  }
+
+  void _handleLocationStreamError(Object error) {
+    final subscription = _positionSubscription;
+    _positionSubscription = null;
+    if (subscription != null) unawaited(subscription.cancel());
+    _locationRequestStarted = false;
+    _locationRequestHighAccuracy = null;
+    _gpsFallbackTimer?.cancel();
+    debugPrint('Location stream failed; using simulated GPS: $error');
+    if (_shouldTrackLocation && _selectedZone.id != 'bucharest_test') {
+      _startSimulatedGps();
+    } else {
+      _updateLocationState(() => _locationStatus = 'GPS unavailable');
+    }
+  }
+
+  void _startSimulatedGps() {
+    if (!mounted || !_shouldTrackLocation) return;
+    if (_selectedZone.id == 'bucharest_test') {
+      _updateLocationState(() => _locationStatus = 'GPS unavailable');
+      return;
+    }
+    if (_simulatedGpsTimer?.isActive ?? false) return;
+    if (_isRecording) unawaited(_clearCloudLocation());
+    _gpsFallbackTimer?.cancel();
+    _usingSimulatedGps = true;
+    _hasRealGpsFix = false;
+    _locationStatus = 'SIM GPS';
+    final route = _simulatedRoute;
+    _simulatedRouteIndex = 0;
+    _simulationDirection = 1;
+    _applyLocationSample(
+      point: route.first,
+      speedKmh: 30,
+      altitudeM: _simulationAltitudeM,
+      simulated: true,
+    );
+    _scheduleSimulatedGpsStep();
+  }
+
+  void _scheduleSimulatedGpsStep() {
+    if (!_usingSimulatedGps) return;
+    final route = _simulatedRoute;
+    final isUphill = _simulationDirection < 0;
+    _simulatedGpsTimer = Timer(Duration(seconds: isUphill ? 12 : 8), () {
+      if (!_usingSimulatedGps) return;
+      if (_simulatedRouteIndex == route.length - 1) {
+        _simulationDirection = -1;
+      } else if (_simulatedRouteIndex == 0) {
+        _simulationDirection = 1;
+      }
+      _simulatedRouteIndex += _simulationDirection;
+      _applyLocationSample(
+        point: route[_simulatedRouteIndex],
+        speedKmh: _simulationDirection > 0 ? 30 : 20,
+        altitudeM: _simulationAltitudeM - (_simulatedRouteIndex * 6),
+        simulated: true,
+      );
+      _scheduleSimulatedGpsStep();
+    });
+  }
+
+  List<LatLng> get _simulatedRoute =>
+      _selectedZone.id == 'sinaia' ? _simulatedSinaiaRoute : _simulatedSkiRoute;
+
+  double get _simulationAltitudeM => _selectedZone.id == 'sinaia' ? 2000 : 3000;
+
+  void _toggleGpsSource() {
+    if (_selectedZone.id == 'bucharest_test') {
+      _forceSimulatedGps = false;
+      _stopLocationTracking();
+      unawaited(_ensureLocationTracking());
+      return;
+    }
+    if (_usingSimulatedGps) {
+      _forceSimulatedGps = false;
+      _simulatedGpsTimer?.cancel();
+      _usingSimulatedGps = false;
+      _stopLocationTracking();
+      unawaited(_ensureLocationTracking());
+      return;
+    }
+
+    _forceSimulatedGps = true;
+    _stopLocationTracking();
+    _startSimulatedGps();
+  }
+
+  void _applyLocationSample({
+    required LatLng point,
+    required double speedKmh,
+    required double? altitudeM,
+    required bool simulated,
+  }) {
+    if (!mounted) return;
+    final previousPosition = _currentPosition;
+    final previousAltitudeM = _lastAltitudeM;
+    final movementMeters = previousPosition == null
+        ? 0.0
+        : const Distance().as(LengthUnit.Meter, previousPosition, point);
+
+    _updateLocationState(() {
+      _currentPosition = point;
+      _usingSimulatedGps = simulated;
+      _hasRealGpsFix = !simulated;
+      _locationStatus = simulated ? 'SIM GPS' : 'LIVE GPS';
+      if (altitudeM != null) _altitudeM = altitudeM.round();
+
+      if (_isRecording) {
+        if (_currentTrackPoints.isEmpty) _currentTrackPoints.add(point);
+        if (movementMeters >= 2 && movementMeters <= 500) {
+          _totalDistanceKm += movementMeters / 1000;
+          if (altitudeM != null && previousAltitudeM != null) {
+            final elevationChange = altitudeM - previousAltitudeM;
+            if (elevationChange >= 3) {
+              _uphillSegmentMeters += elevationChange.round();
+              _isUphill = true;
+            } else if (elevationChange <= -3) {
+              if (_isUphill && _uphillSegmentMeters >= 45) _liftsTaken++;
+              _isUphill = false;
+              _uphillSegmentMeters = 0;
+              _verticalDropM += (-elevationChange).round();
+              _downhillDistanceKm += movementMeters / 1000;
+            } else if (speedKmh > 2) {
+              _downhillDistanceKm += movementMeters / 1000;
+            }
+          } else if (speedKmh > 2) {
+            _downhillDistanceKm += movementMeters / 1000;
+          }
+          _currentTrackPoints.add(point);
+        }
+
+        _currentSpeedKmh = speedKmh;
+        if (_currentSpeedKmh > _maxSpeedKmh) {
+          _maxSpeedKmh = _currentSpeedKmh;
+        }
+      }
+
+      if (altitudeM != null) _lastAltitudeM = altitudeM;
+    });
+  }
+
+  Future<void> _publishCloudLocation({
+    required LatLng point,
+    required double speedKmh,
+    required int altitudeM,
+  }) async {
+    if (!_isRecording || _usingSimulatedGps || !_hasRealGpsFix) return;
+    final now = DateTime.now();
+    final lastPublishedAt = _lastPresencePublishedAt;
+    final lastPosition = _lastPresencePublishedPosition;
+    final movementMeters = lastPosition == null
+        ? double.infinity
+        : const Distance().as(LengthUnit.Meter, lastPosition, point);
+    if (lastPublishedAt != null &&
+        now.difference(lastPublishedAt) < const Duration(seconds: 8) &&
+        movementMeters <= 25) {
+      return;
+    }
+    _lastPresencePublishedAt = now;
+    _lastPresencePublishedPosition = point;
+
+    final today = _calculateDailyStats(now);
+    final currentStats = <String, Object?>{
+      'dateKey': _dateKey(now),
+      'downhillDistanceKm': today.downhillDistanceKm + _downhillDistanceKm,
+      'verticalDropM': today.verticalDropM + _verticalDropM,
+      'maxSpeedKmh': math.max(today.maxSpeedKmh, _maxSpeedKmh),
+    };
+    _presenceWriteQueue = _presenceWriteQueue.then((_) async {
+      try {
+        await _repository.publishLocation(
+          uid: widget.user.uid,
+          latitude: point.latitude,
+          longitude: point.longitude,
+          speedKmh: speedKmh,
+          altitudeM: altitudeM,
+          todayStats: currentStats,
+        );
+      } on FirebaseException catch (error) {
+        _reportCloudError('share live location', error);
+      }
+    });
+    await _presenceWriteQueue;
+  }
+
+  Future<void> _clearCloudLocation() async {
+    _lastPresencePublishedAt = null;
+    _lastPresencePublishedPosition = null;
+    await _presenceWriteQueue;
+    try {
+      await _repository.clearLocation(widget.user.uid);
+    } on FirebaseException catch (error) {
+      _reportCloudError('stop location sharing', error);
+    }
+  }
+
+  Future<void> _signOut() async {
+    try {
+      _explicitSignOutInProgress = true;
+      debugPrint('Explicit sign-out requested from the account UI.');
+      await _accountLoadFuture;
+      if (_isRecording) _toggleRecording();
+      await _persistCurrentAccount();
+      await _clearCloudLocation();
+      debugPrint(
+        'Calling FirebaseAuth.signOut after account save; '
+        'signedIn=${FirebaseAuth.instance.currentUser != null}.',
+      );
+      await FirebaseAuth.instance.signOut();
+    } on FirebaseAuthException catch (error) {
+      debugPrint('Sign out failed (${error.code}): ${error.message}');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not sign out. Please try again.'),
+          ),
+        );
+      }
+    } finally {
+      _explicitSignOutInProgress = false;
+    }
+  }
+
+  void _updateLocationState(
+    VoidCallback update, {
+    bool publishMapSnapshot = true,
+  }) {
+    if (!mounted) return;
+    if (_selectedTab == 0 || _selectedTab == 3) {
+      setState(update);
+    } else {
+      update();
+    }
+    if (publishMapSnapshot) _publishLiveMapSnapshot();
+  }
+
+  void _publishLiveMapSnapshot() {
+    final previous = _liveMapSnapshot.value;
+    final trackPointCount = _currentTrackPoints.length;
+    final accuracyM = _hasRealGpsFix ? _lastAcceptedGpsAccuracyM : null;
+    if (previous.position == _currentPosition &&
+        previous.accuracyM == accuracyM &&
+        previous.locationStatus == _locationStatus &&
+        previous.hasRealGpsFix == _hasRealGpsFix &&
+        previous.usingSimulatedGps == _usingSimulatedGps &&
+        _publishedTrackPointCount == trackPointCount) {
+      return;
+    }
+    _publishedTrackPointCount = trackPointCount;
+    _liveMapSnapshot.value = _LiveMapSnapshot(
+      position: _currentPosition,
+      accuracyM: accuracyM,
+      trackPoints: _currentTrackPoints,
+      locationStatus: _locationStatus,
+      hasRealGpsFix: _hasRealGpsFix,
+      usingSimulatedGps: _usingSimulatedGps,
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_authStateSubscription?.cancel());
+    _sessionTimer?.cancel();
+    _mapLibreLoadTimeout?.cancel();
+    _mapLibreLiveUpdateTimer?.cancel();
+    _friendPresenceExpiryTimer?.cancel();
+    _stopLocationTracking();
+    unawaited(_leaderboardSubscription?.cancel());
+    unawaited(_friendLinksSubscription?.cancel());
+    for (final subscription in _friendProfileSubscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    for (final subscription in _friendGrantSubscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    for (final subscription in _friendPresenceSubscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    _liveMapSnapshot.dispose();
+    _navigationPlanNotifier.dispose();
+    _friendMarkersNotifier.dispose();
+    _cloudSyncStatusNotifier.dispose();
+    _batteryPercentNotifier.dispose();
+    super.dispose();
+  }
+
+  String _formatDuration(int totalSeconds) {
+    final hours = (totalSeconds ~/ 3600).toString().padLeft(2, '0');
+    final minutes = ((totalSeconds % 3600) ~/ 60).toString().padLeft(2, '0');
+    final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+    return '$hours:$minutes:$seconds';
+  }
+
+  String _formatSessionDate(DateTime dateTime) {
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final date = dateTime.toLocal();
+    final hour = date.hour.toString().padLeft(2, '0');
+    final minute = date.minute.toString().padLeft(2, '0');
+    return '${date.day} ${months[date.month - 1]} ${date.year} • $hour:$minute';
+  }
+
+  void _showSessionDetail(_SkiSession session) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => _SessionDetailSheet(
+        session: session,
+        onDelete: () => _deleteSession(session),
+      ),
+    );
+  }
+
+  void _deleteSession(_SkiSession session) {
+    setState(() {
+      _sessions.removeWhere((savedSession) => identical(savedSession, session));
+      _personalRecords = _PersonalRecords.empty;
+      _refreshAccountAggregates();
+    });
+    unawaited(_persistCurrentAccount());
+  }
+
+  Future<_AccountProfile> _editAccountProfile() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => _AccountEditorSheet(
+        username: _profileUsername,
+        avatarIndex: _profileAvatarIndex,
+        photoBytes: _profilePhotoBytes,
+        onSave: _saveAccountProfile,
+      ),
+    );
+    return _AccountProfile(
+      username: _profileUsername,
+      avatarIndex: _profileAvatarIndex,
+      photoBytes: _profilePhotoBytes,
+    );
+  }
+
+  void _showMyAccount() {
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 200),
+        reverseTransitionDuration: const Duration(milliseconds: 200),
+        pageBuilder: (context, _, _) => _MyAccountScreen(
+          user: widget.user,
+          profile: _AccountProfile(
+            username: _profileUsername,
+            avatarIndex: _profileAvatarIndex,
+            photoBytes: _profilePhotoBytes,
+          ),
+          cloudSyncStatus: _cloudSyncStatusNotifier,
+          onEditProfile: _editAccountProfile,
+          onSignOut: _signOut,
+        ),
+        transitionsBuilder: (context, animation, secondaryAnimation, child) =>
+            FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position:
+                    Tween<Offset>(
+                      begin: const Offset(0.035, 0),
+                      end: Offset.zero,
+                    ).animate(
+                      CurvedAnimation(
+                        parent: animation,
+                        curve: Curves.easeOutCubic,
+                      ),
+                    ),
+                child: child,
+              ),
+            ),
+      ),
+    );
+  }
+
+  Future<void> _saveAccountProfile(
+    String username,
+    int avatarIndex,
+    Uint8List? photoBytes,
+  ) async {
+    await _accountLoadFuture;
+    final cleanedUsername = username.trim();
+    if (!mounted) return;
+
+    setState(() {
+      _profileUsername = cleanedUsername;
+      _profileAvatarIndex = avatarIndex;
+      _profilePhotoBytes = photoBytes;
+      _refreshAccountAggregates();
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
+    await _persistCurrentAccount();
+  }
+
+  void _showFriendDetails(_Friend friend) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => _FriendDetailsSheet(
+        friend: friend,
+        onRemove: () {
+          Navigator.of(context).pop();
+          _removeFriend(friend.uid);
+        },
+        onCenter: () {
+          Navigator.of(context).pop();
+          _centerOnFriend(friend);
+        },
+        onNavigate: () {
+          Navigator.of(context).pop();
+          _navigateToFriend(friend);
+        },
+      ),
+    );
+  }
+
+  void _centerOnFriend(_Friend friend) {
+    if (_selectedTab != 1) {
+      setState(() => _selectedTab = 1);
+      unawaited(_ensureLocationTracking());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _mapController.move(friend.position, 15);
+      });
+      return;
+    }
+    _mapController.move(friend.position, 15);
+  }
+
+  void _navigateToFriend(_Friend friend) {
+    if (_selectedTab != 1) {
+      setState(() => _selectedTab = 1);
+      unawaited(_ensureLocationTracking());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _startNavigation(friend.position, friend.username);
+      });
+      return;
+    }
+    _startNavigation(friend.position, friend.username);
+  }
+
+  _FeatureApproach? _nearestFeature(
+    LatLng from, {
+    required bool lifts,
+    String? excludingId,
+  }) {
+    _FeatureApproach? nearest;
+    for (final feature in _mapFeatures) {
+      if (feature.isLift != lifts || feature.id == excludingId) continue;
+      for (final segment in feature.segments) {
+        for (final point in segment) {
+          final distance = const Distance().as(LengthUnit.Meter, from, point);
+          if (nearest == null || distance < nearest.distanceMeters) {
+            nearest = _FeatureApproach(
+              feature: feature,
+              point: point,
+              distanceMeters: distance,
+            );
+          }
+        }
+      }
+    }
+    return nearest;
+  }
+
+  void _startNavigation(
+    LatLng requestedTarget,
+    String destinationName, {
+    _MapFeature? targetFeature,
+  }) {
+    final start = _currentPosition ?? _mapViewCenter;
+    final targetApproach = targetFeature == null
+        ? null
+        : _nearestPointOnFeature(requestedTarget, targetFeature);
+    final target = targetApproach?.point ?? requestedTarget;
+    final intermediate = <_FeatureApproach>[];
+    final directDistance = const Distance().as(LengthUnit.Meter, start, target);
+
+    if (targetFeature == null) {
+      final lift = _nearestFeature(start, lifts: true);
+      final piste = _nearestFeature(target, lifts: false);
+      if (lift != null && lift.distanceMeters <= 1800) {
+        intermediate.add(lift);
+      }
+      if (piste != null &&
+          piste.distanceMeters <= 1400 &&
+          piste.feature.id != lift?.feature.id) {
+        intermediate.add(piste);
+      }
+    } else {
+      final approach = _nearestFeature(
+        start,
+        lifts: !targetFeature.isLift,
+        excludingId: targetFeature.id,
+      );
+      if (approach != null && approach.distanceMeters <= 1800) {
+        intermediate.add(approach);
+      }
+    }
+
+    var cursor = start;
+    var totalDistance = 0.0;
+    final routePoints = <LatLng>[start];
+    final steps = <_NavigationStep>[];
+    final highlightedFeatures = <_MapFeature>[];
+    for (final approach in intermediate) {
+      final distance = const Distance().as(
+        LengthUnit.Meter,
+        cursor,
+        approach.point,
+      );
+      if (distance < 70) continue;
+      totalDistance += distance;
+      routePoints.add(approach.point);
+      steps.add(
+        _NavigationStep(
+          title: approach.feature.isLift
+              ? 'Take ${approach.feature.typeLabel.toLowerCase()} ${approach.feature.number} · ${approach.feature.displayName}'
+              : 'Ski piste ${approach.feature.number} · ${approach.feature.displayName}',
+          detail:
+              '${_formatNavigationDistance(distance)} toward ${_bearingLabel(cursor, approach.point)}',
+          icon: approach.feature.isLift ? Icons.cable : Icons.downhill_skiing,
+        ),
+      );
+      highlightedFeatures.add(approach.feature);
+      cursor = approach.point;
+    }
+
+    final finalDistance = const Distance().as(LengthUnit.Meter, cursor, target);
+    totalDistance += finalDistance;
+    if (targetFeature != null) {
+      steps.add(
+        _NavigationStep(
+          title:
+              'Navigate to ${targetFeature.isLift ? 'lift' : 'piste'} ${targetFeature.number} · ${targetFeature.displayName}',
+          detail:
+              '${_formatNavigationDistance(finalDistance)} toward ${_bearingLabel(cursor, target)}',
+          icon: targetFeature.isLift ? Icons.cable : Icons.downhill_skiing,
+        ),
+      );
+      highlightedFeatures.add(targetFeature);
+    } else {
+      steps.add(
+        _NavigationStep(
+          title: 'Continue to $destinationName',
+          detail:
+              '${_formatNavigationDistance(finalDistance)} toward ${_bearingLabel(cursor, target)}',
+          icon: Icons.flag_outlined,
+        ),
+      );
+    }
+    routePoints.add(target);
+
+    final routePolylines = <Polyline>[];
+    for (final feature in highlightedFeatures) {
+      for (final segment in feature.segments) {
+        routePolylines.add(
+          Polyline(
+            points: segment,
+            color: _alpineBlue.withValues(alpha: 0.9),
+            strokeWidth: 6,
+          ),
+        );
+      }
+    }
+    routePolylines
+      ..add(
+        Polyline(
+          points: routePoints,
+          color: _champagne.withValues(alpha: 0.28),
+          strokeWidth: 10,
+        ),
+      )
+      ..add(Polyline(points: routePoints, color: _champagne, strokeWidth: 4));
+
+    final zoom = directDistance > 8000
+        ? 12.2
+        : directDistance > 4000
+        ? 13.2
+        : 14.5;
+    final center = targetFeature == null
+        ? LatLng(
+            (start.latitude + target.latitude) / 2,
+            (start.longitude + target.longitude) / 2,
+          )
+        : target;
+    _navigationPlanNotifier.value = _NavigationPlan(
+      destinationName: destinationName,
+      distanceMeters: totalDistance,
+      steps: steps,
+      polylines: routePolylines,
+      markers: [
+        Marker(
+          point: start,
+          width: 30,
+          height: 30,
+          child: const _RoutePointMarker(isStart: true),
+        ),
+        Marker(
+          point: target,
+          width: 30,
+          height: 30,
+          child: const _RoutePointMarker(isStart: false),
+        ),
+      ],
+    );
+    _mapController.move(center, zoom);
+  }
+
+  _FeatureApproach? _nearestPointOnFeature(LatLng from, _MapFeature feature) {
+    _FeatureApproach? nearest;
+    for (final segment in feature.segments) {
+      for (final point in segment) {
+        final distance = const Distance().as(LengthUnit.Meter, from, point);
+        if (nearest == null || distance < nearest.distanceMeters) {
+          nearest = _FeatureApproach(
+            feature: feature,
+            point: point,
+            distanceMeters: distance,
+          );
+        }
+      }
+    }
+    return nearest;
+  }
+
+  void _showPisteLiftStatus() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) => _PisteLiftStatusSheet(
+        features: _mapFeatures,
+        isLoading: _osmStatus.startsWith('Loading'),
+        onNavigate: (feature) {
+          Navigator.of(sheetContext).pop();
+          final start = _currentPosition ?? _mapViewCenter;
+          final approach = _nearestPointOnFeature(start, feature);
+          _startNavigation(
+            approach?.point ?? start,
+            feature.displayName,
+            targetFeature: feature,
+          );
+        },
+      ),
+    );
+  }
+
+  void _handleMapFeatureTap() {
+    final hits = _mapFeatureHitNotifier.value?.hitValues;
+    if (hits == null || hits.isEmpty) return;
+    _selectMapFeature(hits.first);
+  }
+
+  void _selectMapFeature(_MapFeature feature) {
+    if (!mounted) return;
+    setState(() {
+      _selectedMapFeature = feature;
+      _selectedMapPolylines = [
+        for (final segment in feature.segments)
+          Polyline<_MapFeature>(
+            points: segment,
+            color: _champagne,
+            strokeWidth: feature.isLift ? 6 : 7,
+            borderStrokeWidth: 2,
+            borderColor: _obsidian,
+          ),
+      ];
+    });
+    unawaited(_refreshMapLibreSources());
+  }
+
+  void _clearSelectedMapFeature() {
+    setState(() {
+      _selectedMapFeature = null;
+      _selectedMapPolylines = [];
+    });
+    unawaited(_refreshMapLibreSources());
+  }
+
+  Widget _buildMapFeatureCallout(_MapFeature feature) {
+    final featureColor = feature.isLift
+        ? _champagne
+        : _colorForDifficulty(feature.difficulty);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(13, 10, 7, 10),
+      decoration: BoxDecoration(
+        color: _obsidian.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _champagne.withValues(alpha: 0.8)),
+        boxShadow: [
+          BoxShadow(
+            color: _obsidian.withValues(alpha: 0.35),
+            blurRadius: 16,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Icon(
+            feature.isLift ? Icons.cable : Icons.downhill_skiing,
+            color: featureColor,
+            size: 20,
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${feature.isLift ? 'Lift' : 'Piste'} ${feature.number}',
+                  style: const TextStyle(
+                    color: _champagne,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${feature.displayName} · ${_selectedZone.id == 'ischgl' ? feature.sector : _selectedZone.name}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  feature.typeLabel,
+                  style: const TextStyle(color: _mutedSlate, fontSize: 10),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Clear selection',
+            visualDensity: VisualDensity.compact,
+            onPressed: _clearSelectedMapFeature,
+            icon: const Icon(Icons.close, color: _mutedSlate, size: 18),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _clearNavigation() {
+    _navigationPlanNotifier.value = null;
+  }
+
+  void _showAddFriendDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => _AddFriendDialog(onAdd: _addFriend),
+    );
+  }
+
+  Future<bool> _addFriend(String username) async {
+    final cleanedName = username.trim();
+    if (cleanedName.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Enter a username with at least 2 characters.'),
+        ),
+      );
+      return false;
+    }
+    if (cleanedName.toLowerCase() == _profileUsername.toLowerCase()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('You cannot add your own account.')),
+      );
+      return false;
+    }
+
+    try {
+      final friendUid = await _repository.findUserId(cleanedName);
+      if (!mounted) return false;
+      if (friendUid == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No account found with that username.')),
+        );
+        return false;
+      }
+      if (_friendIds.contains(friendUid)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('That user is already on your list.')),
+        );
+        return false;
+      }
+      await _repository.addFriend(widget.user.uid, friendUid);
+      if (!mounted) return false;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Friend added. They must add you back to share live locations.',
+          ),
+        ),
+      );
+      return true;
+    } on FirebaseException catch (error) {
+      _reportCloudError('add friend', error);
+      return false;
+    }
+  }
+
+  Future<void> _removeFriend(String friendUid) async {
+    try {
+      await _repository.removeFriend(widget.user.uid, friendUid);
+    } on FirebaseException catch (error) {
+      _reportCloudError('remove friend', error);
+    }
+  }
+
+  Widget _buildDashboardTab() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
+      child: Column(
+        children: [
+          SizedBox(
+            width: double.infinity,
+            child: _LuxurySurface(
+              padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 20),
+              borderRadius: BorderRadius.circular(24),
+              child: Column(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        Icons.circle,
+                        size: 8,
+                        color: _isRecording ? _champagne : _mutedSlate,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _isRecording ? 'SESSION IN PROGRESS' : 'READY TO RIDE',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.5,
+                          color: _mutedSlate,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: Curves.easeOutCubic,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.08),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                    ),
+                    child: Text(
+                      _currentSpeedKmh.toStringAsFixed(1),
+                      key: ValueKey(_currentSpeedKmh.toStringAsFixed(1)),
+                      style: const TextStyle(
+                        fontSize: 62,
+                        height: 1.0,
+                        fontWeight: FontWeight.w700,
+                        color: _alpineBlue,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    'km/h',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: _mutedSlate,
+                    ),
+                  ),
+                  if (_pisteCount > 0 || _liftCount > 0) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '$_pisteCount pistes  ·  $_liftCount lifts mapped',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: _mutedSlate,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: GridView.count(
+              crossAxisCount: 2,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 1.62,
+              children: [
+                _MetricTile(
+                  label: 'AVG SPEED',
+                  value: '${_averageSpeedKmh.toStringAsFixed(1)} km/h',
+                  icon: Icons.speed,
+                  accent: _alpineBlue,
+                ),
+                _MetricTile(
+                  label: 'MAX SPEED',
+                  value: '${_maxSpeedKmh.toStringAsFixed(1)} km/h',
+                  icon: Icons.bolt,
+                  accent: _champagne,
+                ),
+                _MetricTile(
+                  label: 'VERTICAL DROP',
+                  value: '$_verticalDropM m',
+                  icon: Icons.south_east,
+                  accent: _champagne,
+                ),
+                _MetricTile(
+                  label: 'LIFTS TAKEN',
+                  value: '$_liftsTaken',
+                  icon: Icons.cable,
+                  accent: _alpineBlue,
+                ),
+                _MetricTile(
+                  label: 'DOWNHILL DIST.',
+                  value: '${_downhillDistanceKm.toStringAsFixed(2)} km',
+                  icon: Icons.route,
+                  accent: _alpineBlue,
+                ),
+                _MetricTile(
+                  label: 'ALTITUDE',
+                  value: '$_altitudeM m',
+                  icon: Icons.terrain,
+                  accent: _champagne,
+                ),
+                _MetricTile(
+                  label: 'DURATION',
+                  value: _formatDuration(_elapsedSeconds),
+                  icon: Icons.timer,
+                  accent: _mutedSlate,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          _LuxuryScaleButton(
+            onTap: _toggleRecording,
+            child: SizedBox(
+              width: double.infinity,
+              height: 58,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: _isRecording
+                        ? const [Color(0xFFB84C55), Color(0xFF7C2634)]
+                        : const [_champagne, _warmAmber],
+                  ),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.28),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: (_isRecording ? _intermediateCoral : _champagne)
+                          .withValues(alpha: 0.22),
+                      blurRadius: 20,
+                      spreadRadius: -4,
+                      offset: const Offset(0, 6),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      _isRecording ? Icons.stop : Icons.play_arrow,
+                      size: 23,
+                      color: _isRecording ? _ivory : _obsidian,
+                    ),
+                    const SizedBox(width: 9),
+                    Text(
+                      _isRecording ? 'END SESSION' : 'START SKI SESSION',
+                      style: TextStyle(
+                        color: _isRecording ? _ivory : _obsidian,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.1,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHistoryTab() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'YOUR SESSIONS',
+                    style: TextStyle(
+                      color: _ivory,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.1,
+                    ),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    'A record of your time on the mountain',
+                    style: TextStyle(fontSize: 12, color: _mutedSlate),
+                  ),
+                ],
+              ),
+              _FrostedGlass(
+                borderRadius: BorderRadius.circular(14),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Text(
+                  '${_sessions.length} ${_sessions.length == 1 ? 'SESSION' : 'SESSIONS'}',
+                  style: const TextStyle(
+                    color: _champagne,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Expanded(
+            child: _sessions.isEmpty
+                ? Center(
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: _LuxurySurface(
+                        padding: const EdgeInsets.all(28),
+                        child: const Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.history, color: _champagne, size: 34),
+                            SizedBox(height: 14),
+                            Text(
+                              'No sessions yet',
+                              style: TextStyle(
+                                color: _ivory,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            SizedBox(height: 6),
+                            Text(
+                              'Complete a ski session and your mountain stats will appear here.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: _mutedSlate,
+                                fontSize: 12,
+                                height: 1.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: _sessions.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
+                    itemBuilder: (context, index) {
+                      final session = _sessions[index];
+                      return _HistorySessionCard(
+                        session: session,
+                        index: _sessions.length - index,
+                        dateLabel: _formatSessionDate(session.completedAt),
+                        durationLabel: _formatDuration(session.durationSeconds),
+                        onTap: () => _showSessionDetail(session),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFriendsTab() {
+    final leaderboard = _buildDailyLeaderboard();
+    final friendIds = _friendIds.toList()
+      ..sort((first, second) {
+        final firstName = _friendProfiles[first]?['username'];
+        final secondName = _friendProfiles[second]?['username'];
+        return (firstName is String ? firstName : first).compareTo(
+          secondName is String ? secondName : second,
+        );
+      });
+
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'FRIENDS',
+                            style: TextStyle(
+                              color: _ivory,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1.1,
+                            ),
+                          ),
+                          SizedBox(height: 4),
+                          Text(
+                            'Today on Snow',
+                            style: TextStyle(color: _mutedSlate, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    _MapActionChip(
+                      icon: Icons.person_add_alt_1,
+                      label: 'Add Friend',
+                      active: true,
+                      onTap: _showAddFriendDialog,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                const Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'YOUR FRIENDS',
+                        style: TextStyle(
+                          color: _ivory,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.9,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      'LIVE STATUS',
+                      style: TextStyle(
+                        color: _mutedSlate,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.8,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+              ],
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: friendIds.isEmpty
+              ? SliverToBoxAdapter(
+                  child: _LuxurySurface(
+                    padding: const EdgeInsets.all(18),
+                    child: const Text(
+                      'Add friends to see their live-sharing status and mountain activity here.',
+                      style: TextStyle(
+                        color: _mutedSlate,
+                        fontSize: 12,
+                        height: 1.5,
+                      ),
+                    ),
+                  ),
+                )
+              : SliverList.builder(
+                  itemCount: friendIds.length,
+                  itemBuilder: (context, index) =>
+                      _buildFriendStatusCard(friendIds[index]),
+                ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 22, 16, 0),
+          sliver: SliverToBoxAdapter(
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'FRIEND LEADERBOARD',
+                    style: TextStyle(
+                      color: _ivory,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.9,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${leaderboard.length} RIDERS',
+                  style: const TextStyle(
+                    color: _mutedSlate,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 112),
+          sliver: leaderboard.isEmpty
+              ? SliverToBoxAdapter(
+                  child: _LuxurySurface(
+                    padding: const EdgeInsets.all(16),
+                    child: const Text(
+                      'Your friends’ daily mountain stats will appear here.',
+                      style: TextStyle(color: _mutedSlate, fontSize: 12),
+                    ),
+                  ),
+                )
+              : SliverList.builder(
+                  itemCount: leaderboard.length,
+                  itemBuilder: (context, index) => Padding(
+                    padding: const EdgeInsets.only(bottom: 9),
+                    child: _LeaderboardCard(
+                      entry: leaderboard[index],
+                      rank: index + 1,
+                    ),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFriendStatusCard(String uid) {
+    final profile = _friendProfiles[uid];
+    final rawUsername = profile?['username'];
+    final username = rawUsername is String && rawUsername.isNotEmpty
+        ? rawUsername
+        : 'Mountain friend';
+    final friend = _liveFriendWithUid(uid);
+    final status = friend == null
+        ? 'NOT SHARING LIVE LOCATION'
+        : 'LIVE · ${friend.speedKmh.toStringAsFixed(0)} km/h';
+    final card = _LuxurySurface(
+      borderRadius: BorderRadius.circular(18),
+      padding: const EdgeInsets.all(13),
+      child: Row(
+        children: [
+          _AlpineAvatar(
+            username: username,
+            avatarIndex: _jsonInt(profile?['avatarIndex']),
+            photoBytes: null,
+            size: 44,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  username,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  status,
+                  style: TextStyle(
+                    color: friend == null ? _mutedSlate : _alpineBlue,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Icon(
+            friend == null ? Icons.location_off_outlined : Icons.my_location,
+            color: friend == null ? _mutedSlate : _alpineBlue,
+            size: 18,
+          ),
+        ],
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 9),
+      child: friend == null
+          ? card
+          : _LuxuryScaleButton(
+              onTap: () => _showFriendDetails(friend),
+              child: card,
+            ),
+    );
+  }
+
+  _Friend? _liveFriendWithUid(String uid) {
+    for (final friend in _friends) {
+      if (friend.uid == uid) return friend;
+    }
+    return null;
+  }
+
+  Widget _buildMapTab() {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF1A2A38), Color(0xFF263B4B), Color(0xFF162431)],
+        ),
+      ),
+      child: Stack(
+        children: [
+          if (!_useMapLibre && _showReliefContours)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(painter: _AlpineReliefPainter()),
+              ),
+            ),
+          Positioned.fill(
+            child: _useMapLibre && !_mapLibreFailed
+                ? RepaintBoundary(
+                    child: maplibre.MapLibreMap(
+                      initialCameraPosition: maplibre.CameraPosition(
+                        target: maplibre.LatLng(
+                          _selectedZone.center.latitude,
+                          _selectedZone.center.longitude,
+                        ),
+                        zoom: _selectedZone.zoom,
+                        tilt: _selectedZone.id == 'bucharest_test' ? 45 : 35,
+                      ),
+                      styleString: 'https://tiles.openfreemap.org/styles/dark',
+                      rotateGesturesEnabled: true,
+                      tiltGesturesEnabled: true,
+                      onMapCreated: _handleMapLibreCreated,
+                      onStyleLoadedCallback: _handleMapLibreStyleLoaded,
+                      trackCameraPosition: true,
+                      logoEnabled: false,
+                      compassEnabled: true,
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+          if (!_useMapLibre || _mapLibreFailed)
+            Positioned.fill(
+              child: RepaintBoundary(
+                child: FlutterMap(
+                  mapController: _mapController,
+                  options: MapOptions(
+                    initialCenter: _selectedZone.center,
+                    initialZoom: _selectedZone.zoom,
+                    minZoom: 4,
+                    maxZoom: 17.5,
+                    backgroundColor: Colors.transparent,
+                    onPositionChanged: (camera, _) {
+                      _mapViewCenter = camera.center;
+                    },
+                  ),
+                  children: [
+                    PolylineLayer(
+                      polylines: _mapGlowPolylines,
+                      simplificationTolerance: 0.8,
+                    ),
+                    GestureDetector(
+                      onTap: _handleMapFeatureTap,
+                      child: PolylineLayer<_MapFeature>(
+                        polylines: _mapPolylines,
+                        hitNotifier: _mapFeatureHitNotifier,
+                        minimumHitbox: 18,
+                        simplificationTolerance: 0.8,
+                      ),
+                    ),
+                    PolylineLayer<_MapFeature>(
+                      polylines: _selectedMapPolylines,
+                      simplificationTolerance: 0.8,
+                    ),
+                    Positioned.fill(
+                      child: ValueListenableBuilder<_LiveMapSnapshot>(
+                        valueListenable: _liveMapSnapshot,
+                        builder: (context, live, child) => Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (live.trackPoints.length > 1)
+                              PolylineLayer(
+                                simplificationTolerance: 0.8,
+                                polylines: [
+                                  Polyline(
+                                    points: live.trackPoints,
+                                    color: _champagne.withValues(alpha: 0.3),
+                                    strokeWidth: 8,
+                                  ),
+                                  Polyline(
+                                    points: live.trackPoints,
+                                    color: _champagne,
+                                    strokeWidth: 4,
+                                  ),
+                                ],
+                              ),
+                            if (live.position != null && live.accuracyM != null)
+                              CircleLayer(
+                                circles: [
+                                  CircleMarker(
+                                    point: live.position!,
+                                    radius: math.max(
+                                      8,
+                                      math.min(live.accuracyM!, 200),
+                                    ),
+                                    useRadiusInMeter: true,
+                                    color: _alpineBlue.withValues(alpha: 0.1),
+                                    borderColor: _alpineBlue.withValues(
+                                      alpha: 0.65,
+                                    ),
+                                    borderStrokeWidth: 1.5,
+                                  ),
+                                ],
+                              ),
+                            if (live.position != null)
+                              MarkerLayer(
+                                markers: [
+                                  Marker(
+                                    point: live.position!,
+                                    width: 30,
+                                    height: 30,
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: _alpineBlue.withValues(
+                                          alpha: 0.22,
+                                        ),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: _alpineBlue.withValues(
+                                            alpha: 0.7,
+                                          ),
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: Center(
+                                        child: Container(
+                                          width: 11,
+                                          height: 11,
+                                          decoration: const BoxDecoration(
+                                            color: _ivory,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: ValueListenableBuilder<List<Marker>>(
+                        valueListenable: _friendMarkersNotifier,
+                        builder: (context, markers, child) =>
+                            MarkerLayer(markers: markers),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: ValueListenableBuilder<_NavigationPlan?>(
+                        valueListenable: _navigationPlanNotifier,
+                        builder: (context, plan, child) {
+                          if (plan == null) return const SizedBox.shrink();
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              PolylineLayer(
+                                polylines: plan.polylines,
+                                simplificationTolerance: 0.8,
+                              ),
+                              MarkerLayer(markers: plan.markers),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          Positioned(
+            top: 12,
+            left: 16,
+            right: 16,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                _MapActionChip(
+                  icon: Icons.terrain,
+                  label: _showReliefContours ? 'Contours: ON' : 'Contours: OFF',
+                  active: _showReliefContours,
+                  onTap: () => setState(
+                    () => _showReliefContours = !_showReliefContours,
+                  ),
+                ),
+                _MapActionChip(
+                  icon: _useMapLibre && !_mapLibreFailed
+                      ? Icons.public
+                      : Icons.offline_pin,
+                  label: _useMapLibre && !_mapLibreFailed
+                      ? '3D Map'
+                      : 'Offline Relief',
+                  active: !_useMapLibre || _mapLibreFailed,
+                  onTap: () {
+                    if (_mapLibreFailed) {
+                      setState(() {
+                        _mapLibreFailed = false;
+                        _useMapLibre = true;
+                        _mapLibreStyleReady = false;
+                        _mapLibreController = null;
+                      });
+                    } else {
+                      final useMapLibre = !_useMapLibre;
+                      setState(() => _useMapLibre = useMapLibre);
+                      if (!useMapLibre) {
+                        _mapLibreLoadTimeout?.cancel();
+                        _mapLibreLiveUpdateTimer?.cancel();
+                        _mapLibreStyleReady = false;
+                        _mapLibreController = null;
+                      }
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+          Positioned(
+            top: 60,
+            left: 16,
+            child: ValueListenableBuilder<_LiveMapSnapshot>(
+              valueListenable: _liveMapSnapshot,
+              builder: (context, live, child) => _MapActionChip(
+                icon: live.hasRealGpsFix
+                    ? Icons.gps_fixed
+                    : Icons.gps_not_fixed,
+                label: live.locationStatus,
+                active: live.hasRealGpsFix || live.usingSimulatedGps,
+                onTap: _toggleGpsSource,
+              ),
+            ),
+          ),
+          Positioned(
+            top: 60,
+            right: 16,
+            child: _MapActionChip(
+              icon: Icons.my_location,
+              label: 'Center on Ischgl',
+              active: false,
+              onTap: () => _mapController.move(_ischglCenter, 13.2),
+            ),
+          ),
+          Positioned(
+            top: 108,
+            left: 16,
+            child: _MapActionChip(
+              icon: Icons.list_alt,
+              label: 'Pistes & Lifts',
+              active: false,
+              onTap: _showPisteLiftStatus,
+            ),
+          ),
+          if (_selectedMapFeature != null)
+            Positioned(
+              top: 152,
+              left: 16,
+              right: 16,
+              child: _buildMapFeatureCallout(_selectedMapFeature!),
+            ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 164,
+            child: ValueListenableBuilder<_NavigationPlan?>(
+              valueListenable: _navigationPlanNotifier,
+              builder: (context, plan, child) => plan == null
+                  ? const SizedBox.shrink()
+                  : _NavigationGuideCard(plan: plan, onClear: _clearNavigation),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 112,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: _charcoal.withValues(alpha: 0.92),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+              ),
+              child: const Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _LegendItem(color: _easyBlue, label: 'Easy'),
+                  _LegendItem(color: _intermediateCoral, label: 'Interm.'),
+                  _LegendItem(color: _ivory, label: 'Hard'),
+                  _LegendItem(color: _champagne, label: 'Lifts'),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAnimatedNonMapTab() {
+    final tab = switch (_selectedTab) {
+      0 => _buildDashboardTab(),
+      2 => _buildHistoryTab(),
+      _ => _buildFriendsTab(),
+    };
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [_deepNight, _obsidian, _midnight],
+          stops: [0, 0.56, 1],
+        ),
+      ),
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 200),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, animation) => FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position:
+                Tween<Offset>(
+                  begin: const Offset(0, 0.018),
+                  end: Offset.zero,
+                ).animate(
+                  CurvedAnimation(
+                    parent: animation,
+                    curve: Curves.easeOutCubic,
+                  ),
+                ),
+            child: child,
+          ),
+        ),
+        child: RepaintBoundary(
+          child: KeyedSubtree(key: ValueKey(_selectedTab), child: tab),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      extendBody: true,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        flexibleSpace: const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [_midnight, _obsidian],
+            ),
+          ),
+        ),
+        title: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: _showZoneSelector,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      _selectedZone.name.toUpperCase(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
+                        color: _ivory,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(
+                    Icons.keyboard_arrow_down,
+                    color: _champagne,
+                    size: 18,
+                  ),
+                ],
+              ),
+              Text(
+                _osmStatus,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11, color: _mutedSlate),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: _FrostedGlass(
+              borderRadius: BorderRadius.circular(18),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              tint: _slatePanel.withValues(alpha: 0.72),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.battery_charging_full,
+                    size: 16,
+                    color: _champagne,
+                  ),
+                  const SizedBox(width: 4),
+                  ValueListenableBuilder<int>(
+                    valueListenable: _batteryPercentNotifier,
+                    builder: (context, batteryPercent, child) => Text(
+                      '$batteryPercent%',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: _ivory,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'My Account',
+            onPressed: _showMyAccount,
+            icon: const Icon(Icons.account_circle_outlined, color: _champagne),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: _selectedTab == 1 ? _buildMapTab() : _buildAnimatedNonMapTab(),
+      bottomNavigationBar: _FloatingPillNavigationBar(
+        selectedIndex: _selectedTab,
+        destinations: const [
+          _PillNavItem(
+            icon: Icons.speed_outlined,
+            selectedIcon: Icons.speed,
+            label: 'Telemetry',
+          ),
+          _PillNavItem(
+            icon: Icons.map_outlined,
+            selectedIcon: Icons.map,
+            label: 'Ischgl Map',
+          ),
+          _PillNavItem(
+            icon: Icons.history_outlined,
+            selectedIcon: Icons.history,
+            label: 'History',
+          ),
+          _PillNavItem(
+            icon: Icons.people_outline,
+            selectedIcon: Icons.people,
+            label: 'Friends',
+          ),
+        ],
+        onSelected: (index) {
+          if (index == _selectedTab) return;
+          unawaited(HapticFeedback.selectionClick());
+          setState(() {
+            _selectedTab = index;
+          });
+          if (index == 1 || _isRecording) {
+            unawaited(_ensureLocationTracking());
+          } else {
+            _stopLocationTracking();
+          }
+        },
+      ),
+    );
+  }
+}
+
+class _PillNavItem {
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+
+  const _PillNavItem({
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+  });
+}
+
+class _FloatingPillNavigationBar extends StatelessWidget {
+  final int selectedIndex;
+  final List<_PillNavItem> destinations;
+  final ValueChanged<int> onSelected;
+
+  const _FloatingPillNavigationBar({
+    required this.selectedIndex,
+    required this.destinations,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.only(bottom: 7),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Container(
+          height: 74,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                const Color(0xFF252A35).withValues(alpha: 0.98),
+                _midnight.withValues(alpha: 0.99),
+                _deepNight,
+              ],
+              stops: const [0, 0.24, 1],
+            ),
+            borderRadius: BorderRadius.circular(36),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.16),
+              width: 1,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.48),
+                blurRadius: 28,
+                spreadRadius: -8,
+                offset: const Offset(0, 12),
+              ),
+              BoxShadow(
+                color: _champagne.withValues(alpha: 0.07),
+                blurRadius: 24,
+                spreadRadius: -8,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.all(6),
+          child: LayoutBuilder(
+            builder: (context, constraints) => Stack(
+              fit: StackFit.expand,
+              children: [
+                AnimatedAlign(
+                  alignment: Alignment(
+                    -1 + (2 * selectedIndex / (destinations.length - 1)),
+                    0,
+                  ),
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutQuint,
+                  child: FractionallySizedBox(
+                    widthFactor: 1 / destinations.length,
+                    heightFactor: 1,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 3),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [_champagne, _warmAmber],
+                          ),
+                          borderRadius: BorderRadius.circular(30),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.38),
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: _champagne.withValues(alpha: 0.25),
+                              blurRadius: 16,
+                              spreadRadius: -3,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    for (var index = 0; index < destinations.length; index++)
+                      Expanded(
+                        child: _PillNavButton(
+                          item: destinations[index],
+                          selected: index == selectedIndex,
+                          onTap: () => onSelected(index),
+                        ),
+                      ),
+                  ],
+                ),
+                Positioned(
+                  top: 0,
+                  left: 24,
+                  right: 24,
+                  child: IgnorePointer(
+                    child: Container(
+                      height: 1,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            Colors.transparent,
+                            Colors.white.withValues(alpha: 0.26),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PillNavButton extends StatelessWidget {
+  final _PillNavItem item;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _PillNavButton({
+    required this.item,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: item.label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(30),
+            color: selected
+                ? Colors.transparent
+                : Colors.white.withValues(alpha: 0.001),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AnimatedScale(
+                scale: selected ? 1.04 : 1,
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                child: Icon(
+                  selected ? item.selectedIcon : item.icon,
+                  size: 20,
+                  color: selected ? _obsidian : _mutedSlate,
+                ),
+              ),
+              const SizedBox(height: 3),
+              AnimatedDefaultTextStyle(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                style: TextStyle(
+                  color: selected ? _obsidian : _mutedSlate,
+                  fontSize: 9,
+                  fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  letterSpacing: selected ? 0.2 : 0,
+                ),
+                child: Text(item.label, maxLines: 1),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LuxuryScaleButton extends StatefulWidget {
+  final Widget child;
+  final VoidCallback onTap;
+
+  const _LuxuryScaleButton({required this.child, required this.onTap});
+
+  @override
+  State<_LuxuryScaleButton> createState() => _LuxuryScaleButtonState();
+}
+
+class _LuxuryScaleButtonState extends State<_LuxuryScaleButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => setState(() => _pressed = true),
+      onTapUp: (_) {
+        setState(() => _pressed = false);
+        unawaited(HapticFeedback.lightImpact());
+        widget.onTap();
+      },
+      onTapCancel: () {
+        if (_pressed) setState(() => _pressed = false);
+      },
+      child: AnimatedScale(
+        scale: _pressed ? 0.96 : 1,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _MapActionChip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _MapActionChip({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return _LuxuryScaleButton(
+      onTap: onTap,
+      child: _FrostedGlass(
+        borderRadius: BorderRadius.circular(14),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        tint: active
+            ? _champagne.withValues(alpha: 0.12)
+            : _charcoal.withValues(alpha: 0.76),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16, color: active ? _champagne : _alpineBlue),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: active ? _ivory : _mutedSlate,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AlpineAvatar extends StatelessWidget {
+  static const _avatarColors = [
+    Color(0xFF31566A),
+    Color(0xFF66543B),
+    Color(0xFF554A70),
+    Color(0xFF3B5E52),
+  ];
+  static const _avatarIcons = [
+    Icons.downhill_skiing,
+    Icons.landscape,
+    Icons.snowboarding,
+  ];
+
+  final String username;
+  final int avatarIndex;
+  final Uint8List? photoBytes;
+  final double size;
+
+  const _AlpineAvatar({
+    required this.username,
+    required this.avatarIndex,
+    required this.photoBytes,
+    required this.size,
+  });
+
+  String _initials() {
+    final parts = username.trim().split(RegExp(r'\s+'));
+    final initials = parts
+        .where((part) => part.isNotEmpty)
+        .take(2)
+        .map((part) => part.substring(0, 1).toUpperCase())
+        .join();
+    return initials.isEmpty ? 'S' : initials;
+  }
+
+  Widget _presetAvatar() {
+    final color = _avatarColors[avatarIndex % _avatarColors.length];
+    if (avatarIndex % 4 == 3) {
+      return Container(
+        color: color,
+        alignment: Alignment.center,
+        child: Text(
+          _initials(),
+          style: TextStyle(
+            color: _ivory,
+            fontSize: size * 0.34,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.4,
+          ),
+        ),
+      );
+    }
+    return Container(
+      color: color,
+      alignment: Alignment.center,
+      child: Icon(
+        _avatarIcons[avatarIndex % _avatarIcons.length],
+        color: _ivory,
+        size: size * 0.52,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fallback = _presetAvatar();
+    return Container(
+      width: size,
+      height: size,
+      padding: EdgeInsets.all(size * 0.045),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: _alpineBlue.withValues(alpha: 0.24),
+        border: Border.all(
+          color: _alpineBlue.withValues(alpha: 0.72),
+          width: 1.5,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: _alpineBlue.withValues(alpha: 0.22),
+            blurRadius: size * 0.22,
+            spreadRadius: 1,
+          ),
+        ],
+      ),
+      child: ClipOval(
+        child: photoBytes == null
+            ? fallback
+            : Image.memory(
+                photoBytes!,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) => fallback,
+              ),
+      ),
+    );
+  }
+}
+
+class _FriendMapMarker extends StatelessWidget {
+  final _Friend friend;
+  final VoidCallback onTap;
+
+  const _FriendMapMarker({required this.friend, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return _LuxuryScaleButton(
+      onTap: onTap,
+      child: SizedBox(
+        width: 152,
+        height: 108,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            Container(
+              constraints: const BoxConstraints(maxWidth: 148),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: _charcoal.withValues(alpha: 0.94),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: _champagne.withValues(alpha: 0.48)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.28),
+                    blurRadius: 8,
+                    offset: const Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: Text(
+                '${friend.speedKmh.toStringAsFixed(0)} km/h • Piste ${friend.piste}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: _ivory,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.15,
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.center,
+              children: [
+                Positioned(
+                  bottom: -3,
+                  child: Transform.rotate(
+                    angle: math.pi / 4,
+                    child: Container(
+                      width: 11,
+                      height: 11,
+                      decoration: BoxDecoration(
+                        color: _charcoal,
+                        border: Border.all(
+                          color: _champagne.withValues(alpha: 0.7),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                _AlpineAvatar(
+                  username: friend.username,
+                  avatarIndex: friend.avatarIndex,
+                  photoBytes: friend.photoBytes,
+                  size: 48,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LeaderboardCard extends StatelessWidget {
+  final _LeaderboardEntry entry;
+  final int rank;
+
+  const _LeaderboardCard({required this.entry, required this.rank});
+
+  @override
+  Widget build(BuildContext context) {
+    final isPodium = rank <= 3;
+    final rankColor = isPodium ? _champagne : _mutedSlate;
+    return _LuxurySurface(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      borderRadius: BorderRadius.circular(17),
+      accent: entry.isCurrentUser || isPodium ? _champagne : null,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 27,
+            child: Text(
+              rank.toString().padLeft(2, '0'),
+              style: TextStyle(
+                color: rankColor,
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          _AlpineAvatar(
+            username: entry.username,
+            avatarIndex: entry.avatarIndex,
+            photoBytes: entry.photoBytes,
+            size: 42,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  entry.username,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  entry.isCurrentUser ? 'YOU · TODAY' : 'ISCHGL · TODAY',
+                  style: const TextStyle(
+                    color: _mutedSlate,
+                    fontSize: 8,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.7,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                '${entry.downhillDistanceKm.toStringAsFixed(1)} km',
+                style: TextStyle(
+                  color: isPodium ? _champagne : _ivory,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                '${entry.verticalDropM} m  ·  ${entry.maxSpeedKmh.toStringAsFixed(0)} km/h',
+                style: const TextStyle(
+                  color: _mutedSlate,
+                  fontSize: 8,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FriendDetailsSheet extends StatelessWidget {
+  final _Friend friend;
+  final VoidCallback onRemove;
+  final VoidCallback onCenter;
+  final VoidCallback onNavigate;
+
+  const _FriendDetailsSheet({
+    required this.friend,
+    required this.onRemove,
+    required this.onCenter,
+    required this.onNavigate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: _FrostedGlass(
+          borderRadius: BorderRadius.circular(24),
+          padding: const EdgeInsets.all(20),
+          tint: _charcoal.withValues(alpha: 0.96),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  _AlpineAvatar(
+                    username: friend.username,
+                    avatarIndex: friend.avatarIndex,
+                    photoBytes: friend.photoBytes,
+                    size: 58,
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          friend.username,
+                          style: const TextStyle(
+                            color: _ivory,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${friend.speedKmh.toStringAsFixed(0)} km/h · Piste ${friend.piste}',
+                          style: const TextStyle(
+                            color: _alpineBlue,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  Expanded(
+                    child: _FriendDetailMetric(
+                      label: 'TODAY',
+                      value:
+                          '${friend.downhillDistanceKm.toStringAsFixed(1)} km',
+                    ),
+                  ),
+                  Expanded(
+                    child: _FriendDetailMetric(
+                      label: 'VERTICAL',
+                      value: '${friend.verticalDropM} m',
+                    ),
+                  ),
+                  Expanded(
+                    child: _FriendDetailMetric(
+                      label: 'ALTITUDE',
+                      value: '${friend.altitudeM} m',
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              _FriendDetailMetric(
+                label: 'MAX SPEED',
+                value: '${friend.maxSpeedKmh.toStringAsFixed(0)} km/h',
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: _LuxuryScaleButton(
+                      onTap: onCenter,
+                      child: Container(
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: _slatePanel.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.22),
+                          ),
+                        ),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.my_location, size: 18),
+                            SizedBox(width: 7),
+                            Text(
+                              'Center on Friend',
+                              style: TextStyle(
+                                color: _ivory,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _LuxuryScaleButton(
+                      onTap: onNavigate,
+                      child: Container(
+                        height: 48,
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: [_champagne, _warmAmber],
+                          ),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.28),
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: _champagne.withValues(alpha: 0.18),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.navigation, size: 18, color: _obsidian),
+                            SizedBox(width: 7),
+                            Text(
+                              'Navigate',
+                              style: TextStyle(
+                                color: _obsidian,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextButton.icon(
+                onPressed: onRemove,
+                icon: const Icon(Icons.person_remove_alt_1, size: 17),
+                label: const Text('Remove friend'),
+                style: TextButton.styleFrom(
+                  foregroundColor: _intermediateCoral,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NavigationGuideCard extends StatelessWidget {
+  final _NavigationPlan plan;
+  final VoidCallback onClear;
+
+  const _NavigationGuideCard({required this.plan, required this.onClear});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            _charcoal.withValues(alpha: 0.97),
+            _slatePanel.withValues(alpha: 0.96),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.22),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.navigation, color: _champagne, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'TO ${plan.destinationName.toUpperCase()}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.7,
+                  ),
+                ),
+              ),
+              Text(
+                _formatNavigationDistance(plan.distanceMeters),
+                style: const TextStyle(
+                  color: _champagne,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Tooltip(
+                message: 'Clear route',
+                child: _LuxuryScaleButton(
+                  onTap: onClear,
+                  child: const SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: Icon(Icons.close, color: _mutedSlate, size: 18),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const Text(
+            'Approximate guidance · piste status is not live',
+            style: TextStyle(color: _mutedSlate, fontSize: 10),
+          ),
+          const SizedBox(height: 8),
+          for (var index = 0; index < plan.steps.length; index++) ...[
+            if (index > 0) const SizedBox(height: 7),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(plan.steps[index].icon, color: _alpineBlue, size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        plan.steps[index].title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: _ivory,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        plan.steps[index].detail,
+                        style: const TextStyle(
+                          color: _mutedSlate,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _PisteLiftStatusSheet extends StatelessWidget {
+  final List<_MapFeature> features;
+  final bool isLoading;
+  final ValueChanged<_MapFeature> onNavigate;
+
+  const _PisteLiftStatusSheet({
+    required this.features,
+    required this.isLoading,
+    required this.onNavigate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final pistes = features.where((feature) => !feature.isLift).length;
+    final lifts = features.length - pistes;
+    return SafeArea(
+      top: false,
+      child: Container(
+        height: size.height * 0.84,
+        margin: const EdgeInsets.fromLTRB(8, 24, 8, 8),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [_charcoal, _obsidian],
+          ),
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+        ),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 12, 12),
+              child: Row(
+                children: [
+                  const Icon(Icons.terrain, color: _champagne),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Pistes & Lifts',
+                          style: TextStyle(
+                            color: _ivory,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: 3),
+                        Text(
+                          'GeoJSON map data · operational status may change',
+                          style: TextStyle(color: _mutedSlate, fontSize: 10),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close, color: _mutedSlate),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  isLoading
+                      ? 'Loading piste and lift data…'
+                      : '${features.any((feature) => feature.sector.contains('Samnaun')) ? 'Ischgl + Samnaun' : 'Ischgl'}  ·  $pistes piste routes  ·  $lifts lifts  ·  Status is not live',
+                  style: const TextStyle(
+                    color: _alpineBlue,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Divider(height: 1, color: Colors.white.withValues(alpha: 0.10)),
+            Expanded(
+              child: isLoading
+                  ? const Center(
+                      child: CircularProgressIndicator(color: _champagne),
+                    )
+                  : features.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'No piste or lift features were found.',
+                        style: TextStyle(color: _mutedSlate),
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: features.length,
+                      itemBuilder: (context, index) {
+                        final feature = features[index];
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                          decoration: BoxDecoration(
+                            color: _slatePanel.withValues(alpha: 0.75),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.09),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                feature.isLift
+                                    ? Icons.cable
+                                    : Icons.downhill_skiing,
+                                color: feature.isLift
+                                    ? _champagne
+                                    : _colorForDifficulty(feature.difficulty),
+                                size: 20,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '${feature.number} · ${feature.displayName}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: _ivory,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${feature.sector}  ·  ${feature.typeLabel}  ·  Status: ${feature.statusLabel}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: _mutedSlate,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              _LuxuryScaleButton(
+                                onTap: () => onNavigate(feature),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 9,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    gradient: const LinearGradient(
+                                      colors: [_champagne, _warmAmber],
+                                    ),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.25,
+                                      ),
+                                    ),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.navigation,
+                                        size: 14,
+                                        color: _obsidian,
+                                      ),
+                                      SizedBox(width: 4),
+                                      Text(
+                                        'Navigate',
+                                        style: TextStyle(
+                                          color: _obsidian,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FriendDetailMetric extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _FriendDetailMetric({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            color: _mutedSlate,
+            fontSize: 8,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AddFriendDialog extends StatefulWidget {
+  final Future<bool> Function(String) onAdd;
+
+  const _AddFriendDialog({required this.onAdd});
+
+  @override
+  State<_AddFriendDialog> createState() => _AddFriendDialogState();
+}
+
+class _AddFriendDialogState extends State<_AddFriendDialog> {
+  final TextEditingController _controller = TextEditingController();
+  bool _isAdding = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit(String username) async {
+    if (_isAdding) return;
+    setState(() => _isAdding = true);
+    final added = await widget.onAdd(username);
+    if (!mounted) return;
+    setState(() => _isAdding = false);
+    if (added) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: _slatePanel,
+      title: const Text('Add a friend', style: TextStyle(color: _ivory)),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: _controller,
+                autofocus: true,
+                onSubmitted: _submit,
+                enabled: !_isAdding,
+                style: const TextStyle(color: _ivory),
+                decoration: InputDecoration(
+                  labelText: 'Enter their username',
+                  labelStyle: const TextStyle(color: _mutedSlate),
+                  prefixIcon: const Icon(Icons.search, color: _alpineBlue),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                      color: Colors.white.withValues(alpha: 0.18),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(color: _champagne),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Live location is shared only while recording and only with friends who have added you back.',
+                style: TextStyle(color: _mutedSlate, fontSize: 12, height: 1.4),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isAdding ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _isAdding ? null : () => _submit(_controller.text),
+          child: _isAdding
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Add friend'),
+        ),
+      ],
+    );
+  }
+}
+
+class _MyAccountScreen extends StatefulWidget {
+  final User user;
+  final _AccountProfile profile;
+  final ValueListenable<_CloudSyncStatus> cloudSyncStatus;
+  final Future<_AccountProfile> Function() onEditProfile;
+  final Future<void> Function() onSignOut;
+
+  const _MyAccountScreen({
+    required this.user,
+    required this.profile,
+    required this.cloudSyncStatus,
+    required this.onEditProfile,
+    required this.onSignOut,
+  });
+
+  @override
+  State<_MyAccountScreen> createState() => _MyAccountScreenState();
+}
+
+class _MyAccountScreenState extends State<_MyAccountScreen> {
+  late _AccountProfile _profile = widget.profile;
+
+  Future<void> _editProfile() async {
+    final updatedProfile = await widget.onEditProfile();
+    if (mounted) setState(() => _profile = updatedProfile);
+  }
+
+  Future<void> _confirmSignOut() async {
+    final shouldSignOut = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: _slatePanel,
+        title: const Text('Sign out?'),
+        content: const Text(
+          'Your ski history is saved to your account and will be available when you sign in again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text(
+              'Sign Out',
+              style: TextStyle(color: _intermediateCoral),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (shouldSignOut != true || !mounted) return;
+    Navigator.of(context).pop();
+    await widget.onSignOut();
+  }
+
+  String _syncLabel(_CloudSyncStatus status) => switch (status) {
+    _CloudSyncStatus.checking => 'Checking Cloud Firestore',
+    _CloudSyncStatus.syncing => 'Syncing account data',
+    _CloudSyncStatus.synced => 'Account data synced',
+    _CloudSyncStatus.issue => 'Sync issue · latest save may be pending',
+  };
+
+  Color _syncColor(_CloudSyncStatus status) => switch (status) {
+    _CloudSyncStatus.checking => _mutedSlate,
+    _CloudSyncStatus.syncing => _champagne,
+    _CloudSyncStatus.synced => _alpineBlue,
+    _CloudSyncStatus.issue => _intermediateCoral,
+  };
+
+  IconData _syncIcon(_CloudSyncStatus status) => switch (status) {
+    _CloudSyncStatus.checking => Icons.cloud_outlined,
+    _CloudSyncStatus.syncing => Icons.cloud_sync_outlined,
+    _CloudSyncStatus.synced => Icons.cloud_done_outlined,
+    _CloudSyncStatus.issue => Icons.cloud_off_outlined,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _obsidian,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        title: const Text(
+          'MY ACCOUNT',
+          style: TextStyle(
+            color: _ivory,
+            fontSize: 14,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1,
+          ),
+        ),
+        flexibleSpace: const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [_midnight, _obsidian],
+            ),
+          ),
+        ),
+      ),
+      body: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [_deepNight, _obsidian, _midnight],
+            stops: [0, 0.56, 1],
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: RepaintBoundary(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 32),
+              children: [
+                _LuxurySurface(
+                  borderRadius: BorderRadius.circular(22),
+                  padding: const EdgeInsets.all(18),
+                  child: Row(
+                    children: [
+                      _AlpineAvatar(
+                        username: _profile.username,
+                        avatarIndex: _profile.avatarIndex,
+                        photoBytes: _profile.photoBytes,
+                        size: 58,
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _profile.username,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: _ivory,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'SILVRETTA ARENA RIDER',
+                              style: TextStyle(
+                                color: _mutedSlate,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.7,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _LuxuryScaleButton(
+                        onTap: () => unawaited(_editProfile()),
+                        child: Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.06),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.14),
+                            ),
+                          ),
+                          child: const Icon(
+                            Icons.edit_outlined,
+                            color: _ivory,
+                            size: 18,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+                _LuxurySurface(
+                  borderRadius: BorderRadius.circular(20),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'ACCOUNT DETAILS',
+                        style: TextStyle(
+                          color: _champagne,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.9,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      _AccountDetailRow(
+                        label: 'EMAIL',
+                        value: widget.user.email ?? 'No email address',
+                        icon: Icons.mail_outline,
+                      ),
+                      const SizedBox(height: 14),
+                      _AccountDetailRow(
+                        label: 'FIREBASE UID',
+                        value: widget.user.uid,
+                        icon: Icons.fingerprint,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                RepaintBoundary(
+                  child: ValueListenableBuilder<_CloudSyncStatus>(
+                    valueListenable: widget.cloudSyncStatus,
+                    builder: (context, status, child) => _LuxurySurface(
+                      borderRadius: BorderRadius.circular(18),
+                      padding: const EdgeInsets.all(15),
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        switchInCurve: Curves.easeOutCubic,
+                        child: Row(
+                          key: ValueKey(status),
+                          children: [
+                            Icon(
+                              _syncIcon(status),
+                              color: _syncColor(status),
+                              size: 21,
+                            ),
+                            const SizedBox(width: 11),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'CLOUD SYNC',
+                                    style: TextStyle(
+                                      color: _mutedSlate,
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.8,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _syncLabel(status),
+                                    style: TextStyle(
+                                      color: _syncColor(status),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 26),
+                _LuxuryScaleButton(
+                  onTap: () => unawaited(_confirmSignOut()),
+                  child: Container(
+                    height: 52,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFF4A222B), Color(0xFF29171D)],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: _intermediateCoral.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.logout_rounded,
+                          color: _intermediateCoral,
+                          size: 18,
+                        ),
+                        SizedBox(width: 9),
+                        Text(
+                          'SIGN OUT',
+                          style: TextStyle(
+                            color: _ivory,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AccountDetailRow extends StatelessWidget {
+  final String label;
+  final String value;
+  final IconData icon;
+
+  const _AccountDetailRow({
+    required this.label,
+    required this.value,
+    required this.icon,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, color: _mutedSlate, size: 17),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  color: _mutedSlate,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.7,
+                ),
+              ),
+              const SizedBox(height: 4),
+              SelectableText(
+                value,
+                style: const TextStyle(
+                  color: _ivory,
+                  fontSize: 12,
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AccountEditorSheet extends StatefulWidget {
+  final String username;
+  final int avatarIndex;
+  final Uint8List? photoBytes;
+  final Future<void> Function(
+    String username,
+    int avatarIndex,
+    Uint8List? photoBytes,
+  )
+  onSave;
+
+  const _AccountEditorSheet({
+    required this.username,
+    required this.avatarIndex,
+    required this.photoBytes,
+    required this.onSave,
+  });
+
+  @override
+  State<_AccountEditorSheet> createState() => _AccountEditorSheetState();
+}
+
+class _AccountEditorSheetState extends State<_AccountEditorSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _usernameController;
+  late int _avatarIndex;
+  Uint8List? _photoBytes;
+  bool _isPickingPhoto = false;
+  bool _isSaving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _usernameController = TextEditingController(text: widget.username);
+    _avatarIndex = widget.avatarIndex;
+    _photoBytes = widget.photoBytes;
+  }
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickPhoto() async {
+    setState(() => _isPickingPhoto = true);
+    try {
+      final photo = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 84,
+        maxWidth: 900,
+        maxHeight: 900,
+      );
+      if (!mounted) return;
+      if (photo == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'No gallery photo selected. Choose an alpine avatar instead.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      final bytes = await photo.readAsBytes();
+      if (!mounted) return;
+      setState(() {
+        _photoBytes = bytes;
+      });
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Gallery is unavailable. Choose a preset avatar instead.',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isPickingPhoto = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate()) return;
+    setState(() => _isSaving = true);
+    try {
+      await widget.onSave(
+        _usernameController.text.trim(),
+        _avatarIndex,
+        _photoBytes,
+      );
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          14,
+          14,
+          14,
+          MediaQuery.viewInsetsOf(context).bottom + 14,
+        ),
+        child: _FrostedGlass(
+          borderRadius: BorderRadius.circular(24),
+          padding: const EdgeInsets.all(20),
+          tint: _charcoal.withValues(alpha: 0.97),
+          child: Form(
+            key: _formKey,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'MY ACCOUNT',
+                    style: TextStyle(
+                      color: _champagne,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      _AlpineAvatar(
+                        username: _usernameController.text,
+                        avatarIndex: _avatarIndex,
+                        photoBytes: _photoBytes,
+                        size: 68,
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Text(
+                          _photoBytes == null
+                              ? 'Choose a gallery photo or an alpine avatar.'
+                              : 'Profile photo selected.',
+                          style: const TextStyle(
+                            color: _mutedSlate,
+                            fontSize: 12,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Choose photo from gallery',
+                        onPressed: _isPickingPhoto ? null : _pickPhoto,
+                        icon: _isPickingPhoto
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: _champagne,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.photo_library_outlined,
+                                color: _champagne,
+                              ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 10,
+                    children: List.generate(4, (index) {
+                      return GestureDetector(
+                        onTap: () => setState(() {
+                          _avatarIndex = index;
+                          _photoBytes = null;
+                        }),
+                        child: Container(
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color:
+                                  _avatarIndex == index && _photoBytes == null
+                                  ? _champagne
+                                  : Colors.transparent,
+                              width: 2,
+                            ),
+                          ),
+                          child: _AlpineAvatar(
+                            username: _usernameController.text,
+                            avatarIndex: index,
+                            photoBytes: null,
+                            size: 42,
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                  const SizedBox(height: 18),
+                  TextFormField(
+                    controller: _usernameController,
+                    textCapitalization: TextCapitalization.words,
+                    style: const TextStyle(color: _ivory),
+                    decoration: _accountInputDecoration(
+                      'Username',
+                      Icons.person_outline,
+                    ),
+                    validator: (value) =>
+                        value == null || value.trim().length < 2
+                        ? 'Enter a username with at least 2 characters.'
+                        : null,
+                    onChanged: (_) => setState(() {}),
+                  ),
+                  const SizedBox(height: 18),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: _isSaving ? null : _save,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _champagne,
+                        foregroundColor: _obsidian,
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                      ),
+                      child: const Text('Save account'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+InputDecoration _accountInputDecoration(String label, IconData icon) =>
+    InputDecoration(
+      labelText: label,
+      labelStyle: const TextStyle(color: _mutedSlate),
+      prefixIcon: Icon(icon, color: _alpineBlue),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: _champagne),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: _intermediateCoral),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: _intermediateCoral),
+      ),
+    );
+
+class _AlpineReliefPainter extends CustomPainter {
+  static const double _step = 38;
+  static final Paint _ridgePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.1
+    ..color = Colors.white.withValues(alpha: 0.09);
+  static final Paint _secondaryRidgePaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 0.8
+    ..color = Colors.white.withValues(alpha: 0.055);
+  static Size? _cachedSize;
+  static List<ui.Path> _ridgePaths = const [];
+  static List<ui.Path> _secondaryRidgePaths = const [];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (_cachedSize != size) _cachePaths(size);
+    for (final path in _ridgePaths) {
+      canvas.drawPath(path, _ridgePaint);
+    }
+    for (final path in _secondaryRidgePaths) {
+      canvas.drawPath(path, _secondaryRidgePaint);
+    }
+  }
+
+  static void _cachePaths(Size size) {
+    final ridgePaths = <ui.Path>[];
+    final secondaryRidgePaths = <ui.Path>[];
+    for (double y = -_step; y <= size.height + _step; y += _step) {
+      final path = ui.Path();
+      final secondaryPath = ui.Path();
+      for (double x = 0; x <= size.width; x += 16) {
+        final wave =
+            math.sin((x * 0.018) + (y * 0.025)) * 14 +
+            math.cos((x * 0.009) - (y * 0.012)) * 8;
+        final secondaryWave =
+            math.sin((x * 0.013) - (y * 0.018)) * 9 +
+            math.cos((x * 0.022) + (y * 0.011)) * 5;
+        if (x == 0) {
+          path.moveTo(x, y + wave);
+          secondaryPath.moveTo(x, y + _step / 2 + secondaryWave);
+        } else {
+          path.lineTo(x, y + wave);
+          secondaryPath.lineTo(x, y + _step / 2 + secondaryWave);
+        }
+      }
+      ridgePaths.add(path);
+      secondaryRidgePaths.add(secondaryPath);
+    }
+    _cachedSize = size;
+    _ridgePaths = ridgePaths;
+    _secondaryRidgePaths = secondaryRidgePaths;
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _LegendItem extends StatelessWidget {
+  final Color color;
+  final String label;
+
+  const _LegendItem({required this.color, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 12,
+          height: 4,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(fontSize: 11, color: _mutedSlate)),
+      ],
+    );
+  }
+}
+
+class _MetricTile extends StatelessWidget {
+  final String label;
+  final String value;
+  final IconData icon;
+  final Color accent;
+
+  const _MetricTile({
+    required this.label,
+    required this.value,
+    required this.icon,
+    required this.accent,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return _LuxurySurface(
+      padding: const EdgeInsets.all(14),
+      borderRadius: BorderRadius.circular(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.0,
+                  color: _mutedSlate,
+                ),
+              ),
+              Icon(icon, size: 18, color: accent),
+            ],
+          ),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 180),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.96, end: 1).animate(animation),
+                child: child,
+              ),
+            ),
+            child: Text(
+              value,
+              key: ValueKey(value),
+              style: TextStyle(
+                color: _ivory,
+                fontSize: 19,
+                fontWeight: FontWeight.w600,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FrostedGlass extends StatelessWidget {
+  final Widget child;
+  final BorderRadius borderRadius;
+  final EdgeInsetsGeometry padding;
+  final Color? tint;
+
+  const _FrostedGlass({
+    required this.child,
+    this.borderRadius = const BorderRadius.all(Radius.circular(16)),
+    this.padding = EdgeInsets.zero,
+    this.tint,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            tint ?? Colors.white.withValues(alpha: 0.10),
+            _slatePanel.withValues(alpha: 0.91),
+            _charcoal.withValues(alpha: 0.97),
+            _obsidian.withValues(alpha: 0.98),
+          ],
+          stops: const [0, 0.24, 0.68, 1],
+        ),
+        borderRadius: borderRadius,
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.17),
+          width: 1,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.22),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: child,
+    );
+  }
+}
+
+class _LuxurySurface extends StatelessWidget {
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final BorderRadius borderRadius;
+  final Color? accent;
+
+  const _LuxurySurface({
+    required this.child,
+    this.padding = EdgeInsets.zero,
+    this.borderRadius = const BorderRadius.all(Radius.circular(22)),
+    this.accent,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(1),
+      decoration: BoxDecoration(
+        borderRadius: borderRadius,
+        border: Border.all(
+          color:
+              accent?.withValues(alpha: 0.38) ??
+              Colors.white.withValues(alpha: 0.16),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.25),
+            blurRadius: 22,
+            offset: const Offset(0, 9),
+          ),
+          BoxShadow(
+            color: _champagne.withValues(alpha: 0.045),
+            blurRadius: 20,
+            spreadRadius: -7,
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: Stack(
+          children: [
+            const Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [_deepNight, _midnight, _slatePanel],
+                    stops: [0, 0.54, 1],
+                  ),
+                ),
+              ),
+            ),
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(0.86, -0.92),
+                    radius: 1.15,
+                    colors: [
+                      _champagne.withValues(alpha: 0.12),
+                      _champagne.withValues(alpha: 0.025),
+                      Colors.transparent,
+                    ],
+                    stops: const [0, 0.34, 1],
+                  ),
+                ),
+              ),
+            ),
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(-0.9, 0.95),
+                    radius: 1.1,
+                    colors: [
+                      _glacierCyan.withValues(alpha: 0.11),
+                      _glacierCyan.withValues(alpha: 0.02),
+                      Colors.transparent,
+                    ],
+                    stops: const [0, 0.32, 1],
+                  ),
+                ),
+              ),
+            ),
+            Padding(padding: padding, child: child),
+            Positioned(
+              top: 0,
+              left: 22,
+              right: 22,
+              child: IgnorePointer(
+                child: Container(
+                  height: 1,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.transparent,
+                        Colors.white.withValues(alpha: 0.26),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HistorySessionCard extends StatelessWidget {
+  final _SkiSession session;
+  final int index;
+  final String dateLabel;
+  final String durationLabel;
+  final VoidCallback onTap;
+
+  const _HistorySessionCard({
+    required this.session,
+    required this.index,
+    required this.dateLabel,
+    required this.durationLabel,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return _LuxuryScaleButton(
+      onTap: onTap,
+      child: _LuxurySurface(
+        borderRadius: BorderRadius.circular(20),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'SESSION ${index.toString().padLeft(2, '0')}',
+                        style: const TextStyle(
+                          color: _champagne,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.2,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        dateLabel,
+                        style: const TextStyle(
+                          color: _mutedSlate,
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        session.zoneName,
+                        style: const TextStyle(
+                          color: _champagne,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    const Text(
+                      'DURATION',
+                      style: TextStyle(
+                        color: _mutedSlate,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      durationLabel,
+                      style: const TextStyle(
+                        color: _ivory,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            GridView.count(
+              crossAxisCount: 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              childAspectRatio: 2.7,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 8,
+              children: [
+                _HistoryMetric(
+                  label: 'AVERAGE SPEED',
+                  value: '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
+                ),
+                _HistoryMetric(
+                  label: 'MAX SPEED',
+                  value: '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                ),
+                _HistoryMetric(
+                  label: 'VERTICAL DROP',
+                  value: '${session.verticalDropM} m',
+                ),
+                _HistoryMetric(
+                  label: 'LIFTS TAKEN',
+                  value: '${session.liftsTaken}',
+                ),
+                _HistoryMetric(
+                  label: 'DOWNHILL DISTANCE',
+                  value: '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HistoryMetric extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _HistoryMetric({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: _mutedSlate,
+            fontSize: 9,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.6,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+LatLng _centerOfTrack(List<LatLng> points) {
+  if (points.isEmpty) return const LatLng(46.975, 10.290);
+
+  var south = points.first.latitude;
+  var north = points.first.latitude;
+  var west = points.first.longitude;
+  var east = points.first.longitude;
+  for (final point in points.skip(1)) {
+    south = math.min(south, point.latitude);
+    north = math.max(north, point.latitude);
+    west = math.min(west, point.longitude);
+    east = math.max(east, point.longitude);
+  }
+  return LatLng((south + north) / 2, (west + east) / 2);
+}
+
+class _SessionDetailSheet extends StatelessWidget {
+  final _SkiSession session;
+  final VoidCallback onDelete;
+
+  const _SessionDetailSheet({required this.session, required this.onDelete});
+
+  @override
+  Widget build(BuildContext context) {
+    final points = session.trackPoints;
+    Future<void> confirmDelete() async {
+      final shouldDelete = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          backgroundColor: _charcoal,
+          title: const Text('Delete session?', style: TextStyle(color: _ivory)),
+          content: const Text(
+            'This session and its route will be removed from this account.',
+            style: TextStyle(color: _mutedSlate),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text(
+                'Delete',
+                style: TextStyle(color: _intermediateCoral),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (shouldDelete == true && context.mounted) {
+        Navigator.of(context).pop();
+        onDelete();
+      }
+    }
+
+    return SafeArea(
+      top: false,
+      child: FractionallySizedBox(
+        heightFactor: 0.92,
+        child: Container(
+          margin: const EdgeInsets.only(top: 12),
+          padding: const EdgeInsets.fromLTRB(18, 18, 18, 10),
+          decoration: BoxDecoration(
+            color: _charcoal,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+          ),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'SESSION DETAILS',
+                          style: TextStyle(
+                            color: _champagne,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.2,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${session.completedAt.day}.${session.completedAt.month}.${session.completedAt.year}',
+                          style: const TextStyle(
+                            color: _mutedSlate,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close, color: _ivory),
+                    tooltip: 'Close session details',
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'RECORDED ROUTE  ·  ${points.length} GPS POINTS',
+                  style: const TextStyle(
+                    color: _mutedSlate,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.9,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 9),
+              SizedBox(
+                height: 245,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          Color(0xFF1A2A38),
+                          Color(0xFF263B4B),
+                          Color(0xFF162431),
+                        ],
+                      ),
+                    ),
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: CustomPaint(painter: _AlpineReliefPainter()),
+                        ),
+                        Positioned.fill(
+                          child: FlutterMap(
+                            options: MapOptions(
+                              initialCenter: _centerOfTrack(points),
+                              initialZoom: 13.2,
+                              initialCameraFit: points.length > 1
+                                  ? CameraFit.bounds(
+                                      bounds: LatLngBounds.fromPoints(points),
+                                      padding: const EdgeInsets.all(24),
+                                      minZoom: 11.5,
+                                      maxZoom: 17.5,
+                                    )
+                                  : null,
+                              minZoom: 11.5,
+                              maxZoom: 17.5,
+                              backgroundColor: Colors.transparent,
+                            ),
+                            children: [
+                              if (points.length > 1)
+                                PolylineLayer(
+                                  simplificationTolerance: 0.8,
+                                  polylines: [
+                                    Polyline(
+                                      points: points,
+                                      color: _champagne.withValues(alpha: 0.3),
+                                      strokeWidth: 8,
+                                    ),
+                                    Polyline(
+                                      points: points,
+                                      color: _champagne,
+                                      strokeWidth: 4,
+                                    ),
+                                  ],
+                                ),
+                              if (points.isNotEmpty)
+                                MarkerLayer(
+                                  markers: [
+                                    Marker(
+                                      point: points.first,
+                                      width: 30,
+                                      height: 30,
+                                      child: const _RoutePointMarker(
+                                        isStart: true,
+                                      ),
+                                    ),
+                                    if (points.length > 1)
+                                      Marker(
+                                        point: points.last,
+                                        width: 30,
+                                        height: 30,
+                                        child: const _RoutePointMarker(
+                                          isStart: false,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (points.length < 2)
+                          const Center(
+                            child: Text(
+                              'No recorded route is available',
+                              style: TextStyle(color: _ivory),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Expanded(
+                child: GridView.count(
+                  crossAxisCount: 2,
+                  childAspectRatio: 2.4,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 8,
+                  children: [
+                    _HistoryMetric(
+                      label: 'AVERAGE SPEED',
+                      value:
+                          '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
+                    ),
+                    _HistoryMetric(
+                      label: 'MAX SPEED',
+                      value: '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                    ),
+                    _HistoryMetric(
+                      label: 'VERTICAL DROP',
+                      value: '${session.verticalDropM} m',
+                    ),
+                    _HistoryMetric(
+                      label: 'LIFTS TAKEN',
+                      value: '${session.liftsTaken}',
+                    ),
+                    _HistoryMetric(
+                      label: 'DOWNHILL DISTANCE',
+                      value:
+                          '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                    ),
+                    _HistoryMetric(
+                      label: 'DURATION',
+                      value: _formatSessionDuration(session.durationSeconds),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton.icon(
+                onPressed: confirmDelete,
+                icon: const Icon(Icons.delete_outline, size: 17),
+                label: const Text('Delete session'),
+                style: TextButton.styleFrom(
+                  foregroundColor: _intermediateCoral,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _formatSessionDuration(int totalSeconds) {
+  final hours = (totalSeconds ~/ 3600).toString().padLeft(2, '0');
+  final minutes = ((totalSeconds % 3600) ~/ 60).toString().padLeft(2, '0');
+  final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+  return '$hours:$minutes:$seconds';
+}
+
+class _RoutePointMarker extends StatelessWidget {
+  final bool isStart;
+
+  const _RoutePointMarker({required this.isStart});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: isStart ? _champagne : _alpineBlue,
+        shape: BoxShape.circle,
+        border: Border.all(color: _ivory, width: 2),
+        boxShadow: [
+          BoxShadow(
+            color: (isStart ? _champagne : _alpineBlue).withValues(alpha: 0.45),
+            blurRadius: 8,
+          ),
+        ],
+      ),
+      child: Icon(
+        isStart ? Icons.play_arrow : Icons.flag,
+        color: _obsidian,
+        size: 17,
+      ),
+    );
+  }
+}
