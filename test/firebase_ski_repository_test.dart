@@ -74,4 +74,18 @@ void main() {
       {'lat': 46.9, 'lng': 10.1},
     ]);
   });
+
+  test('friend invites safely fall back to their document id and email', () {
+    final invite = FriendInvite.fromDocument('sender-uid', {
+      'status': 'pending',
+      'senderName': ' ',
+      'senderEmail': ' skier@example.com ',
+    });
+
+    expect(invite.senderUid, 'sender-uid');
+    expect(invite.senderName, isNull);
+    expect(invite.senderEmail, 'skier@example.com');
+    expect(invite.displayName, 'skier@example.com');
+    expect(invite.status, 'pending');
+  });
 }

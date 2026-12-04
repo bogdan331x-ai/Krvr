@@ -29,7 +29,53 @@ service cloud.firestore {
 
       match /friends/{friendUid} {
         allow read: if owns(uid) || (signedIn() && request.auth.uid == friendUid);
-        allow create, update, delete: if owns(uid);
+        allow create, update: if owns(uid)
+          || (
+            signedIn()
+            && request.auth.uid == friendUid
+            && request.resource.data.uid == friendUid
+            && existsAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid))
+            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.senderUid == uid
+            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.recipientUid == friendUid
+            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.status == 'accepted'
+          );
+        allow delete: if owns(uid);
+      }
+
+      match /incomingFriendInvites/{senderUid} {
+        allow read: if owns(uid) || (signedIn() && request.auth.uid == senderUid);
+        allow create: if signedIn()
+          && request.auth.uid == senderUid
+          && senderUid != uid
+          && request.resource.data.senderUid == senderUid
+          && request.resource.data.recipientUid == uid
+          && request.resource.data.status == 'pending'
+          && request.resource.data.keys().hasOnly([
+            'senderUid',
+            'recipientUid',
+            'senderName',
+            'senderEmail',
+            'status',
+            'createdAt'
+          ]);
+        allow update: if owns(uid)
+          && resource.data.status == 'pending'
+          && (resource.data.senderUid == null || resource.data.senderUid == senderUid)
+          && (resource.data.recipientUid == null || resource.data.recipientUid == uid)
+          && request.resource.data.senderUid == senderUid
+          && request.resource.data.recipientUid == uid
+          && request.resource.data.status == 'accepted'
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.keys().hasOnly([
+            'senderUid',
+            'recipientUid',
+            'senderName',
+            'senderEmail',
+            'status',
+            'createdAt',
+            'respondedAt'
+          ]);
+        allow delete: if owns(uid) && resource.data.status == 'pending';
       }
 
       match /presence/{presenceId} {

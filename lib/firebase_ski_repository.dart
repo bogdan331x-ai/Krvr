@@ -97,6 +97,16 @@ class FirebaseSkiRepository {
   CollectionReference<Map<String, dynamic>> get _users =>
       _firestore.collection('users');
 
+  void _ensureAuthenticatedAs(String uid) {
+    if (_auth.currentUser?.uid != uid) {
+      throw FirebaseException(
+        plugin: 'cloud_firestore',
+        code: 'unauthenticated',
+        message: 'The signed-in account changed during the friend request.',
+      );
+    }
+  }
+
   Future<Map<String, dynamic>?> loadAccount(String uid) async {
     final snapshot = await _users
         .doc(uid)
@@ -231,11 +241,180 @@ class FirebaseSkiRepository {
     return snapshot.docs.isEmpty ? null : snapshot.docs.first.id;
   }
 
-  Future<void> addFriend(String uid, String friendUid) => _users
+  Stream<List<FriendInvite>> watchIncomingFriendInvites(String uid) => _users
       .doc(uid)
-      .collection('friends')
-      .doc(friendUid)
-      .set({'uid': friendUid, 'addedAt': FieldValue.serverTimestamp()});
+      .collection('incomingFriendInvites')
+      .snapshots()
+      .map((snapshot) {
+        final invites = <FriendInvite>[];
+        for (final document in snapshot.docs) {
+          final data = document.data();
+          if (data['status'] != 'pending') continue;
+          final storedSenderUid = data['senderUid'];
+          final storedRecipientUid = data['recipientUid'];
+          if (storedSenderUid is String &&
+              storedSenderUid.trim().isNotEmpty &&
+              storedSenderUid.trim() != document.id) {
+            continue;
+          }
+          if (storedRecipientUid is String &&
+              storedRecipientUid.trim().isNotEmpty &&
+              storedRecipientUid.trim() != uid) {
+            continue;
+          }
+          final invite = FriendInvite.fromDocument(document.id, data);
+          if (invite.senderUid.isEmpty || invite.senderUid == uid) continue;
+          invites.add(invite);
+        }
+        invites.sort(
+          (first, second) => first.displayName.toLowerCase().compareTo(
+            second.displayName.toLowerCase(),
+          ),
+        );
+        return invites;
+      });
+
+  Future<void> sendFriendInvite({
+    required String senderUid,
+    required String recipientUid,
+    required String senderName,
+    String? senderEmail,
+  }) async {
+    _ensureAuthenticatedAs(senderUid);
+    if (senderUid == recipientUid) {
+      throw ArgumentError.value(
+        recipientUid,
+        'recipientUid',
+        'Cannot invite yourself.',
+      );
+    }
+
+    final invite = _users
+        .doc(recipientUid)
+        .collection('incomingFriendInvites')
+        .doc(senderUid);
+    final existingFriend = _users
+        .doc(senderUid)
+        .collection('friends')
+        .doc(recipientUid);
+    final reciprocalFriend = _users
+        .doc(recipientUid)
+        .collection('friends')
+        .doc(senderUid);
+
+    await _firestore.runTransaction<void>((transaction) async {
+      final inviteSnapshot = await transaction.get(invite);
+      final friendSnapshot = await transaction.get(existingFriend);
+      final reciprocalFriendSnapshot = await transaction.get(reciprocalFriend);
+      if (friendSnapshot.exists && reciprocalFriendSnapshot.exists) {
+        throw StateError('That user is already on your friends list.');
+      }
+      if (inviteSnapshot.exists) {
+        throw StateError('A friend invite to that user is already on record.');
+      }
+
+      final inviteData = <String, Object?>{
+        'senderUid': senderUid,
+        'recipientUid': recipientUid,
+        'senderName': senderName.trim(),
+        'status': 'pending',
+        'createdAt': FieldValue.serverTimestamp(),
+      };
+      final normalizedEmail = senderEmail?.trim();
+      if (normalizedEmail != null && normalizedEmail.isNotEmpty) {
+        inviteData['senderEmail'] = normalizedEmail;
+      }
+      _ensureAuthenticatedAs(senderUid);
+      transaction.set(invite, inviteData);
+    });
+  }
+
+  Future<void> acceptFriendInvite({
+    required String recipientUid,
+    required String senderUid,
+  }) async {
+    _ensureAuthenticatedAs(recipientUid);
+    if (recipientUid == senderUid || senderUid.trim().isEmpty) {
+      throw ArgumentError.value(
+        senderUid,
+        'senderUid',
+        'Invalid friend invite sender.',
+      );
+    }
+
+    final invite = _users
+        .doc(recipientUid)
+        .collection('incomingFriendInvites')
+        .doc(senderUid);
+    final recipientFriend = _users
+        .doc(recipientUid)
+        .collection('friends')
+        .doc(senderUid);
+    final senderFriend = _users
+        .doc(senderUid)
+        .collection('friends')
+        .doc(recipientUid);
+
+    await _firestore.runTransaction<void>((transaction) async {
+      final inviteSnapshot = await transaction.get(invite);
+      final inviteData = inviteSnapshot.data();
+      final storedSenderUid = inviteData?['senderUid'];
+      final storedRecipientUid = inviteData?['recipientUid'];
+      if (!inviteSnapshot.exists ||
+          inviteData == null ||
+          inviteData['status'] != 'pending' ||
+          (storedSenderUid is String &&
+              storedSenderUid.trim().isNotEmpty &&
+              storedSenderUid.trim() != senderUid) ||
+          (storedRecipientUid is String &&
+              storedRecipientUid.trim().isNotEmpty &&
+              storedRecipientUid.trim() != recipientUid)) {
+        throw StateError('This friend invite is no longer pending.');
+      }
+
+      _ensureAuthenticatedAs(recipientUid);
+      final addedAt = FieldValue.serverTimestamp();
+      transaction
+        ..set(recipientFriend, {'uid': senderUid, 'addedAt': addedAt})
+        ..set(senderFriend, {'uid': recipientUid, 'addedAt': addedAt})
+        ..update(invite, {
+          'senderUid': senderUid,
+          'recipientUid': recipientUid,
+          'status': 'accepted',
+          'respondedAt': FieldValue.serverTimestamp(),
+        });
+    });
+  }
+
+  Future<void> declineFriendInvite({
+    required String recipientUid,
+    required String senderUid,
+  }) async {
+    _ensureAuthenticatedAs(recipientUid);
+    final invite = _users
+        .doc(recipientUid)
+        .collection('incomingFriendInvites')
+        .doc(senderUid);
+    await _firestore.runTransaction<void>((transaction) async {
+      final inviteSnapshot = await transaction.get(invite);
+      final inviteData = inviteSnapshot.data();
+      final storedSenderUid = inviteData?['senderUid'];
+      final storedRecipientUid = inviteData?['recipientUid'];
+      if (!inviteSnapshot.exists ||
+          inviteData == null ||
+          inviteData['status'] != 'pending' ||
+          (storedSenderUid is String &&
+              storedSenderUid.trim().isNotEmpty &&
+              storedSenderUid.trim() != senderUid) ||
+          (storedRecipientUid is String &&
+              storedRecipientUid.trim().isNotEmpty &&
+              storedRecipientUid.trim() != recipientUid)) {
+        throw StateError('This friend invite is no longer pending.');
+      }
+      _ensureAuthenticatedAs(recipientUid);
+      transaction.delete(invite);
+    });
+  }
 
   Future<void> removeFriend(String uid, String friendUid) =>
       _users.doc(uid).collection('friends').doc(friendUid).delete();
@@ -264,12 +443,34 @@ class FirebaseSkiRepository {
       .map((snapshot) {
         final data = snapshot.data();
         if (data == null) return null;
-        final updatedAt = data['updatedAt'];
+        final updatedAt =
+            data['lastLocationAt'] ?? data['updatedAt'] ?? data['lastSeenAt'];
+        final int? updatedAtMillis;
+        if (updatedAt is Timestamp) {
+          updatedAtMillis = updatedAt.millisecondsSinceEpoch;
+        } else if (updatedAt is DateTime) {
+          updatedAtMillis = updatedAt.millisecondsSinceEpoch;
+        } else if (updatedAt is int) {
+          updatedAtMillis = updatedAt;
+        } else if (updatedAt is String) {
+          updatedAtMillis = DateTime.tryParse(updatedAt)
+              ?.millisecondsSinceEpoch;
+        } else {
+          updatedAtMillis = null;
+        }
+        final isSharingLive = data['isSharingLive'] is bool
+            ? data['isSharingLive'] as bool
+            : data['liveLocationEnabled'] is bool
+            ? data['liveLocationEnabled'] as bool
+            : null;
         return {
           ...data,
-          'updatedAtMillis': updatedAt is Timestamp
-              ? updatedAt.millisecondsSinceEpoch
-              : null,
+          'latitude': data['latitude'] ?? data['lat'],
+          'longitude': data['longitude'] ?? data['lng'],
+          'speedKmh': data['speedKmh'] ?? data['speed'],
+          'altitudeM': data['altitudeM'] ?? data['altitude'],
+          'isSharingLive': isSharingLive,
+          'updatedAtMillis': updatedAtMillis,
         };
       });
 
@@ -282,22 +483,96 @@ class FirebaseSkiRepository {
     required Map<String, Object?> todayStats,
   }) async {
     final user = _users.doc(uid);
+    final locationTimestamp = FieldValue.serverTimestamp();
     final batch = _firestore.batch()
       ..set(user.collection('presence').doc('current'), {
         'latitude': latitude,
         'longitude': longitude,
+        'lat': latitude,
+        'lng': longitude,
         'speedKmh': speedKmh,
+        'speed': speedKmh,
         'altitudeM': altitudeM,
-        'updatedAt': FieldValue.serverTimestamp(),
+        'altitude': altitudeM,
+        'isSharingLive': true,
+        'liveLocationEnabled': true,
+        'lastLocationAt': locationTimestamp,
+        'updatedAt': locationTimestamp,
       })
       ..set(user, {
         'todayStats': todayStats,
         'leaderboardDate': todayStats['dateKey'],
+        'isSharingLive': true,
+        'liveLocationEnabled': true,
+        'lastLocationAt': locationTimestamp,
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
     await batch.commit();
   }
 
-  Future<void> clearLocation(String uid) =>
-      _users.doc(uid).collection('presence').doc('current').delete();
+  Future<void> clearLocation(String uid) async {
+    final user = _users.doc(uid);
+    final locationTimestamp = FieldValue.serverTimestamp();
+    final batch = _firestore.batch()
+      ..set(user.collection('presence').doc('current'), {
+        'latitude': FieldValue.delete(),
+        'longitude': FieldValue.delete(),
+        'lat': FieldValue.delete(),
+        'lng': FieldValue.delete(),
+        'speedKmh': 0,
+        'speed': 0,
+        'altitudeM': FieldValue.delete(),
+        'altitude': FieldValue.delete(),
+        'isSharingLive': false,
+        'liveLocationEnabled': false,
+        'lastLocationAt': locationTimestamp,
+        'updatedAt': locationTimestamp,
+      }, SetOptions(merge: true))
+      ..set(user, {
+        'isSharingLive': false,
+        'liveLocationEnabled': false,
+        'lastLocationAt': locationTimestamp,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    await batch.commit();
+  }
+}
+
+class FriendInvite {
+  const FriendInvite({
+    required this.senderUid,
+    required this.status,
+    this.senderName,
+    this.senderEmail,
+  });
+
+  final String senderUid;
+  final String? senderName;
+  final String? senderEmail;
+  final String status;
+
+  String get displayName {
+    final name = senderName?.trim();
+    if (name != null && name.isNotEmpty) return name;
+    final email = senderEmail?.trim();
+    if (email != null && email.isNotEmpty) return email;
+    return senderUid.isEmpty ? 'Unknown account' : senderUid;
+  }
+
+  factory FriendInvite.fromDocument(
+    String documentId,
+    Map<String, dynamic> data,
+  ) {
+    String? nonEmptyString(Object? value) {
+      if (value is! String || value.trim().isEmpty) return null;
+      return value.trim();
+    }
+
+    return FriendInvite(
+      senderUid: nonEmptyString(data['senderUid']) ?? documentId,
+      senderName: nonEmptyString(data['senderName']),
+      senderEmail: nonEmptyString(data['senderEmail']),
+      status: nonEmptyString(data['status']) ?? 'pending',
+    );
+  }
 }

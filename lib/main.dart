@@ -36,6 +36,9 @@ const _glacierCyan = Color(0xFF5CE1E6);
 const _alpineBlue = Color(0xFF7DD3FC);
 const _easyBlue = Color(0xFF60A5FA);
 const _intermediateCoral = Color(0xFFF87171);
+const _friendPresenceFreshDuration = Duration(seconds: 30);
+const _friendPresenceRetentionDuration = Duration(minutes: 2);
+const _liveLocationHeartbeatInterval = Duration(seconds: 10);
 
 class _SkiZone {
   final String id;
@@ -220,6 +223,8 @@ class _Friend {
   final int avatarIndex;
   final Uint8List? photoBytes;
   final LatLng position;
+  final DateTime lastSeenAt;
+  final bool isLive;
   final double speedKmh;
   final String piste;
   final int altitudeM;
@@ -233,6 +238,8 @@ class _Friend {
     required this.avatarIndex,
     required this.photoBytes,
     required this.position,
+    required this.lastSeenAt,
+    required this.isLive,
     required this.speedKmh,
     required this.piste,
     required this.altitudeM,
@@ -240,6 +247,17 @@ class _Friend {
     required this.verticalDropM,
     required this.maxSpeedKmh,
   });
+}
+
+String _friendLocationStatus(_Friend? friend) {
+  if (friend == null) return 'NOT SHARING LIVE LOCATION';
+  if (friend.isLive) {
+    return 'LIVE · ${friend.speedKmh.toStringAsFixed(0)} km/h';
+  }
+  final age = DateTime.now().difference(friend.lastSeenAt);
+  if (age <= const Duration(seconds: 45)) return 'Last seen just now';
+  final minutes = (age.inSeconds + 59) ~/ 60;
+  return 'Last seen $minutes min ago';
 }
 
 class _AccountProfile {
@@ -643,7 +661,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   _friendPresenceSubscriptions = {};
   StreamSubscription<List<Map<String, dynamic>>>? _leaderboardSubscription;
   StreamSubscription<List<String>>? _friendLinksSubscription;
+  StreamSubscription<List<FriendInvite>>? _incomingFriendInvitesSubscription;
+  final List<FriendInvite> _pendingFriendInvites = [];
+  final Set<String> _friendInviteActionIds = {};
+  bool _pendingFriendInvitesLoading = true;
+  String? _pendingFriendInvitesError;
+  int _incomingFriendInviteGeneration = 0;
   Timer? _friendPresenceExpiryTimer;
+  Timer? _liveLocationHeartbeatTimer;
   Future<void> _presenceWriteQueue = Future<void>.value();
   DateTime? _lastPresencePublishedAt;
   LatLng? _lastPresencePublishedPosition;
@@ -667,6 +692,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final ValueNotifier<_NavigationPlan?> _navigationPlanNotifier =
       ValueNotifier<_NavigationPlan?>(null);
   bool _isRecording = false;
+  bool _shareLiveLocationEnabled = false;
+  bool _liveLocationSyncError = false;
   _SkiZone _selectedZone = _skiZones.first;
   _SkiZone? _recordingZone;
   Timer? _sessionTimer;
@@ -703,6 +730,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   DateTime? _lastMapFollowAt;
   LatLng? _lastMapFollowPosition;
   LatLng _mapViewCenter = _ischglCenter;
+  LatLng? _pendingFriendFocus;
 
   double _currentSpeedKmh = 0.0;
   double _maxSpeedKmh = 0.0;
@@ -961,6 +989,48 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           onError: (Object error) =>
               _reportStreamError('friend list update', error),
         );
+    _watchIncomingFriendInvites();
+  }
+
+  void _watchIncomingFriendInvites({bool retry = false}) {
+    final generation = ++_incomingFriendInviteGeneration;
+    unawaited(_incomingFriendInvitesSubscription?.cancel());
+    if (retry && mounted) {
+      setState(() {
+        _pendingFriendInvitesLoading = true;
+        _pendingFriendInvitesError = null;
+      });
+    }
+
+    _incomingFriendInvitesSubscription = _repository
+        .watchIncomingFriendInvites(widget.user.uid)
+        .listen(
+          (invites) {
+            if (!mounted || generation != _incomingFriendInviteGeneration) {
+              return;
+            }
+            setState(() {
+              _pendingFriendInvites
+                ..clear()
+                ..addAll(invites);
+              _pendingFriendInvitesLoading = false;
+              _pendingFriendInvitesError = null;
+            });
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!mounted || generation != _incomingFriendInviteGeneration) {
+              return;
+            }
+            debugPrint(
+              'Incoming friend invite stream failed: $error\n$stackTrace',
+            );
+            setState(() {
+              _pendingFriendInvitesLoading = false;
+              _pendingFriendInvitesError =
+                  'Pending invites could not be loaded. Check your connection and retry.';
+            });
+          },
+        );
   }
 
   void _syncFriendSubscriptions(List<String> friendIds) {
@@ -1041,20 +1111,32 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final latitude = presence?['latitude'];
     final longitude = presence?['longitude'];
     final updatedAtMillis = presence?['updatedAtMillis'];
-    final isRecent =
-        updatedAtMillis is int &&
-        DateTime.now().difference(
-              DateTime.fromMillisecondsSinceEpoch(updatedAtMillis),
-            ) <=
-            const Duration(seconds: 30);
-    final position = latitude is num && longitude is num && isRecent
-        ? _decodeLatLng([latitude, longitude])
+    final lastSeenAt = updatedAtMillis is int
+        ? DateTime.fromMillisecondsSinceEpoch(updatedAtMillis)
         : null;
-    final username = publicData?['username'];
+    final ageMilliseconds = lastSeenAt == null
+        ? null
+        : DateTime.now().difference(lastSeenAt).inMilliseconds;
+    final isRecent =
+        ageMilliseconds != null &&
+        ageMilliseconds <= _friendPresenceRetentionDuration.inMilliseconds &&
+        ageMilliseconds >= -_friendPresenceFreshDuration.inMilliseconds;
+    final sharingValue = presence?['isSharingLive'];
+    final isSharing = sharingValue is bool ? sharingValue : presence != null;
+    final position = isRecent && isSharing
+        ? _decodeLatLng({
+            'latitude': latitude,
+            'longitude': longitude,
+          })
+        : null;
+    final rawUsername = publicData?['username'];
+    final username = rawUsername is String && rawUsername.trim().isNotEmpty
+        ? rawUsername.trim()
+        : uid;
 
     setState(() {
       _friends.removeWhere((friend) => friend.uid == uid);
-      if (position != null && username is String && username.isNotEmpty) {
+      if (position != null && lastSeenAt != null && ageMilliseconds != null) {
         final stats = publicData?['todayStats'];
         final statsMap = stats is Map<String, dynamic> ? stats : null;
         _friends.add(
@@ -1064,6 +1146,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             avatarIndex: _jsonInt(publicData?['avatarIndex']),
             photoBytes: null,
             position: position,
+            lastSeenAt: lastSeenAt,
+            isLive:
+                math.max(0, ageMilliseconds) <=
+                _friendPresenceFreshDuration.inMilliseconds,
             speedKmh: _jsonDouble(presence?['speedKmh']),
             piste: '',
             altitudeM: _jsonInt(presence?['altitudeM']),
@@ -1160,7 +1246,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   bool get _shouldTrackLocation =>
-      _isRecording || (_selectedTab == 1 && _isAppInForeground);
+      _isRecording ||
+      (_isAppInForeground &&
+          (_selectedTab == 1 ||
+              _selectedTab == 3 ||
+              _shareLiveLocationEnabled));
+
+  bool get _hasRecentGpsFix {
+    final timestamp = _lastAcceptedGpsTimestamp;
+    if (!_hasRealGpsFix || timestamp == null) return false;
+    final ageMilliseconds = DateTime.now()
+        .difference(timestamp)
+        .inMilliseconds;
+    return ageMilliseconds <=
+            _friendPresenceFreshDuration.inMilliseconds &&
+        ageMilliseconds >= -_friendPresenceFreshDuration.inMilliseconds;
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -1409,6 +1510,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     return jsonEncode(<String, Object>{
       'version': 8,
+      'glyphs': 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
       'sources': <String, Object>{
         'esri-world-imagery': <String, Object>{
           'type': 'raster',
@@ -1567,10 +1669,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
     }
     for (final friend in _friends) {
+      final label = '${friend.username}\n${_friendLocationStatus(friend)}';
       features.add({
         'type': 'Feature',
         'id': 'friend-${friend.uid}',
-        'properties': {'kind': 'friend'},
+        'properties': {'kind': 'friend', 'label': label},
         'geometry': {
           'type': 'Point',
           'coordinates': [friend.position.longitude, friend.position.latitude],
@@ -1609,6 +1712,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       layerId,
       annotation,
     ) {
+      if (layerId == 'friend-markers' || layerId == 'friend-labels') {
+        final featureId = id.toString();
+        if (featureId.startsWith('friend-')) {
+          final friend = _liveFriendWithUid(featureId.substring(7));
+          if (friend != null) _showFriendDetails(friend);
+        }
+        return;
+      }
       if (layerId != 'ski-pistes') return;
       for (final feature in _mapFeatures) {
         if (feature.id == id) {
@@ -1695,22 +1806,62 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           circleStrokeWidth: 2,
         ),
         filter: const [
-          '==',
-          ['geometry-type'],
-          'Point',
+          'all',
+          ['==', ['geometry-type'], 'Point'],
+          ['==', ['get', 'kind'], 'user'],
         ],
         enableInteraction: false,
+      );
+      await controller.addCircleLayer(
+        'live-source',
+        'friend-markers',
+        const maplibre.CircleLayerProperties(
+          circleRadius: 8,
+          circleColor: '#7DD3FC',
+          circleStrokeColor: '#10151C',
+          circleStrokeWidth: 2,
+        ),
+        filter: const [
+          'all',
+          ['==', ['geometry-type'], 'Point'],
+          ['==', ['get', 'kind'], 'friend'],
+        ],
+        enableInteraction: true,
+      );
+      await controller.addSymbolLayer(
+        'live-source',
+        'friend-labels',
+        const maplibre.SymbolLayerProperties(
+          textField: ['get', 'label'],
+          textFont: ['Noto Sans Regular'],
+          textSize: 11,
+          textColor: '#F6F8FB',
+          textHaloColor: '#090B0F',
+          textHaloWidth: 1.2,
+          textAnchor: 'bottom',
+          textOffset: [0, 1.1],
+          textAllowOverlap: true,
+        ),
+        filter: const [
+          'all',
+          ['==', ['geometry-type'], 'Point'],
+          ['==', ['get', 'kind'], 'friend'],
+        ],
+        enableInteraction: true,
       );
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
       _mapLibreFailed = false;
       if (mounted) setState(() {});
       _startMapLibreLiveUpdates();
+      final pendingFriendFocus = _pendingFriendFocus;
+      _pendingFriendFocus = null;
       _moveMapLibreCamera(
-        _currentPosition != null && _selectedZone.id == 'bucharest_test'
-            ? _currentPosition!
-            : _selectedZone.center,
-        _selectedZone.zoom,
+        pendingFriendFocus ??
+            (_currentPosition != null && _selectedZone.id == 'bucharest_test'
+                ? _currentPosition!
+                : _selectedZone.center),
+        pendingFriendFocus == null ? _selectedZone.zoom : 15,
       );
     } on Object catch (error, stackTrace) {
       debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
@@ -1790,7 +1941,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreStyleReady = false;
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
+    final pendingFriendFocus = _pendingFriendFocus;
+    _pendingFriendFocus = null;
     setState(() => _useMapLibre = false);
+    if (pendingFriendFocus != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _mapController.move(pendingFriendFocus, 15);
+      });
+    }
     debugPrint('$reason; switched to offline Flutter map.');
   }
 
@@ -1824,7 +1982,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _refreshAccountAggregates();
       _publishLiveMapSnapshot();
       unawaited(_persistCurrentAccount());
-      unawaited(_clearCloudLocation());
+      if (!_shareLiveLocationEnabled) unawaited(_clearCloudLocation());
       unawaited(_ensureLocationTracking());
       return;
     }
@@ -1859,6 +2017,70 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     });
   }
 
+  Future<void> _setLiveLocationSharingEnabled(bool enabled) async {
+    if (!mounted || _shareLiveLocationEnabled == enabled) return;
+    setState(() {
+      _shareLiveLocationEnabled = enabled;
+      if (enabled) {
+        _liveLocationSyncError = false;
+        _lastPresencePublishedAt = null;
+        _lastPresencePublishedPosition = null;
+      }
+    });
+
+    if (enabled) {
+      _startLiveLocationHeartbeat();
+      unawaited(_ensureLocationTracking());
+      final position = _currentPosition;
+      if (_hasRecentGpsFix && position != null) {
+        unawaited(
+          _publishCloudLocation(
+            point: position,
+            speedKmh: _currentSpeedKmh,
+            altitudeM: _altitudeM,
+          ),
+        );
+      }
+      return;
+    }
+
+    _liveLocationHeartbeatTimer?.cancel();
+    await _clearCloudLocation();
+    if (_shouldTrackLocation) {
+      unawaited(_ensureLocationTracking());
+    } else {
+      _stopLocationTracking();
+    }
+  }
+
+  void _startLiveLocationHeartbeat() {
+    _liveLocationHeartbeatTimer?.cancel();
+    _liveLocationHeartbeatTimer = Timer.periodic(
+      _liveLocationHeartbeatInterval,
+      (_) {
+        if (!_shareLiveLocationEnabled || !_shouldTrackLocation) return;
+        if (!_hasRecentGpsFix) {
+          if (_hasRealGpsFix) {
+            _updateLocationState(() {
+              _hasRealGpsFix = false;
+              _locationStatus = 'GPS unavailable';
+            });
+          }
+          return;
+        }
+        final position = _currentPosition;
+        if (position == null) return;
+        unawaited(
+          _publishCloudLocation(
+            point: position,
+            speedKmh: _currentSpeedKmh,
+            altitudeM: _altitudeM,
+          ),
+        );
+      },
+    );
+  }
+
   void _advanceSessionClock() {
     _elapsedSeconds++;
     if (_elapsedSeconds % 25 == 0 && _batteryPercentNotifier.value > 1) {
@@ -1872,7 +2094,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
 
-    final highAccuracy = _isRecording || _selectedZone.id == 'bucharest_test';
+    final highAccuracy =
+        _isRecording ||
+        _shareLiveLocationEnabled ||
+        _selectedZone.id == 'bucharest_test';
     if (_locationRequestStarted &&
         _locationRequestHighAccuracy == highAccuracy) {
       return;
@@ -1955,10 +2180,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   LocationSettings _locationSettings({required bool highAccuracy}) {
-    final accuracy = highAccuracy
+    final accuracy = _isRecording
         ? LocationAccuracy.bestForNavigation
+        : highAccuracy
+        ? LocationAccuracy.high
         : LocationAccuracy.low;
-    final distanceFilter = highAccuracy ? 4 : 25;
+    final distanceFilter = _shareLiveLocationEnabled
+        ? 0
+        : highAccuracy
+        ? 4
+        : 25;
 
     if (defaultTargetPlatform == TargetPlatform.android) {
       return AndroidSettings(
@@ -2021,11 +2252,32 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         final accuracyAllowance =
             (currentAccuracyAllowance + previousAccuracyAllowance) * 0.5;
         final maximumMovement = (45 * elapsedSeconds) + accuracyAllowance + 8;
-        if (movementMeters > maximumMovement || movementMeters < 2) return;
+        if (movementMeters > maximumMovement) return;
       }
     }
 
     _gpsFallbackTimer?.cancel();
+    final altitudeM = position.altitude.isFinite ? position.altitude : null;
+    if (previousPosition != null && movementMeters < 2) {
+      _lastAcceptedGpsTimestamp = position.timestamp;
+      _lastAcceptedGpsAccuracyM = position.accuracy;
+      _applyLiveLocationSample(
+        point: previousPosition,
+        speedKmh: 0,
+        altitudeM: altitudeM,
+      );
+      if (_shareLiveLocationEnabled) {
+        unawaited(
+          _publishCloudLocation(
+            point: previousPosition,
+            speedKmh: 0,
+            altitudeM: altitudeM?.round() ?? _altitudeM,
+          ),
+        );
+      }
+      return;
+    }
+
     final reportedSpeedKmh = position.speed.isFinite && position.speed >= 0
         ? position.speed * 3.6
         : 0.0;
@@ -2037,16 +2289,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _applyLiveLocationSample(
       point: point,
       speedKmh: speedKmh,
-      altitudeM: position.altitude.isFinite ? position.altitude : null,
+      altitudeM: altitudeM,
     );
-    if (_isRecording) {
+    if (_shareLiveLocationEnabled) {
       unawaited(
         _publishCloudLocation(
           point: point,
           speedKmh: speedKmh,
-          altitudeM: position.altitude.isFinite
-              ? position.altitude.round()
-              : _altitudeM,
+          altitudeM: altitudeM?.round() ?? _altitudeM,
         ),
       );
     }
@@ -2087,6 +2337,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _currentPosition = point;
       _hasRealGpsFix = true;
       _locationStatus = 'LIVE GPS';
+      _currentSpeedKmh = speedKmh;
       if (altitudeM != null) _altitudeM = altitudeM.round();
 
       if (_isRecording) {
@@ -2113,7 +2364,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           _currentTrackPoints.add(point);
         }
 
-        _currentSpeedKmh = speedKmh;
         if (_currentSpeedKmh > _maxSpeedKmh) {
           _maxSpeedKmh = _currentSpeedKmh;
         }
@@ -2128,7 +2378,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double speedKmh,
     required int altitudeM,
   }) async {
-    if (!_isRecording || !_hasRealGpsFix) return;
+    if (!_shareLiveLocationEnabled || !_hasRecentGpsFix) return;
     final now = DateTime.now();
     final lastPublishedAt = _lastPresencePublishedAt;
     final lastPosition = _lastPresencePublishedPosition;
@@ -2146,9 +2396,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final today = _calculateDailyStats(now);
     final currentStats = <String, Object?>{
       'dateKey': _dateKey(now),
-      'downhillDistanceKm': today.downhillDistanceKm + _downhillDistanceKm,
-      'verticalDropM': today.verticalDropM + _verticalDropM,
-      'maxSpeedKmh': math.max(today.maxSpeedKmh, _maxSpeedKmh),
+      'downhillDistanceKm':
+          today.downhillDistanceKm + (_isRecording ? _downhillDistanceKm : 0),
+      'verticalDropM':
+          today.verticalDropM + (_isRecording ? _verticalDropM : 0),
+      'maxSpeedKmh': math.max(
+        today.maxSpeedKmh,
+        _isRecording ? _maxSpeedKmh : 0,
+      ),
     };
     _presenceWriteQueue = _presenceWriteQueue.then((_) async {
       try {
@@ -2160,7 +2415,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           altitudeM: altitudeM,
           todayStats: currentStats,
         );
+        if (mounted && _liveLocationSyncError) {
+          setState(() => _liveLocationSyncError = false);
+        }
       } on FirebaseException catch (error) {
+        if (mounted) setState(() => _liveLocationSyncError = true);
         _reportCloudError('share live location', error);
       }
     });
@@ -2170,12 +2429,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Future<void> _clearCloudLocation() async {
     _lastPresencePublishedAt = null;
     _lastPresencePublishedPosition = null;
-    await _presenceWriteQueue;
-    try {
-      await _repository.clearLocation(widget.user.uid);
-    } on FirebaseException catch (error) {
-      _reportCloudError('stop location sharing', error);
-    }
+    final clearLocation = _presenceWriteQueue.then((_) async {
+      if (_shareLiveLocationEnabled) return;
+      try {
+        await _repository.clearLocation(widget.user.uid);
+        if (mounted && _liveLocationSyncError) {
+          setState(() => _liveLocationSyncError = false);
+        }
+      } on FirebaseException catch (error) {
+        if (mounted) setState(() => _liveLocationSyncError = true);
+        _reportCloudError('stop location sharing', error);
+      }
+    });
+    _presenceWriteQueue = clearLocation;
+    await clearLocation;
   }
 
   Future<void> _signOut() async {
@@ -2184,6 +2451,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       debugPrint('Explicit sign-out requested from the account UI.');
       await _accountLoadFuture;
       if (_isRecording) _toggleRecording();
+      _shareLiveLocationEnabled = false;
+      _liveLocationHeartbeatTimer?.cancel();
       await _persistCurrentAccount();
       await _clearCloudLocation();
       debugPrint(
@@ -2247,9 +2516,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
     _friendPresenceExpiryTimer?.cancel();
+    _liveLocationHeartbeatTimer?.cancel();
     _stopLocationTracking();
     unawaited(_leaderboardSubscription?.cancel());
     unawaited(_friendLinksSubscription?.cancel());
+    unawaited(_incomingFriendInvitesSubscription?.cancel());
     for (final subscription in _friendProfileSubscriptions.values) {
       unawaited(subscription.cancel());
     }
@@ -2415,15 +2686,26 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _centerOnFriend(_Friend friend) {
-    if (_selectedTab != 1) {
+    final changingTab = _selectedTab != 1;
+    if (changingTab) {
       setState(() => _selectedTab = 1);
       unawaited(_ensureLocationTracking());
+    }
+    if (_useMapLibre && !_mapLibreFailed) {
+      _pendingFriendFocus = friend.position;
+      if (!changingTab && _mapLibreStyleReady) {
+        _pendingFriendFocus = null;
+        _moveMapLibreCamera(friend.position, 15);
+      }
+      return;
+    }
+    if (changingTab) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _mapController.move(friend.position, 15);
       });
-      return;
+    } else {
+      _mapController.move(friend.position, 15);
     }
-    _mapController.move(friend.position, 15);
   }
 
   void _navigateToFriend(_Friend friend) {
@@ -2783,25 +3065,83 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         );
         return false;
       }
-      if (_friendIds.contains(friendUid)) {
+      if (friendUid == widget.user.uid) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('That user is already on your list.')),
+          const SnackBar(content: Text('You cannot invite your own account.')),
         );
         return false;
       }
-      await _repository.addFriend(widget.user.uid, friendUid);
+      await _repository.sendFriendInvite(
+        senderUid: widget.user.uid,
+        recipientUid: friendUid,
+        senderName: _profileUsername,
+        senderEmail: widget.user.email,
+      );
       if (!mounted) return false;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Friend added. They must add you back to share live locations.',
-          ),
-        ),
+        const SnackBar(content: Text('Friend invite sent.')),
       );
       return true;
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+      return false;
     } on FirebaseException catch (error) {
       _reportCloudError('add friend', error);
       return false;
+    }
+  }
+
+  Future<void> _respondToFriendInvite(
+    FriendInvite invite, {
+    required bool accept,
+  }) async {
+    final senderUid = invite.senderUid.trim();
+    if (senderUid.isEmpty || senderUid == widget.user.uid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This friend invite is invalid.')),
+      );
+      return;
+    }
+    if (!_friendInviteActionIds.add(senderUid)) return;
+    setState(() {});
+
+    try {
+      if (accept) {
+        await _repository.acceptFriendInvite(
+          recipientUid: widget.user.uid,
+          senderUid: senderUid,
+        );
+      } else {
+        await _repository.declineFriendInvite(
+          recipientUid: widget.user.uid,
+          senderUid: senderUid,
+        );
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            accept ? 'Friend invite accepted.' : 'Friend invite declined.',
+          ),
+        ),
+      );
+    } on FirebaseException catch (error) {
+      _reportCloudError(
+        accept ? 'accept friend invite' : 'decline friend invite',
+        error,
+      );
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } finally {
+      if (mounted) setState(() => _friendInviteActionIds.remove(senderUid));
     }
   }
 
@@ -3157,6 +3497,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ),
                   ],
                 ),
+                const SizedBox(height: 16),
+                _buildPendingInvitesSection(),
+                const SizedBox(height: 10),
+                _buildLiveLocationSharingCard(),
                 const SizedBox(height: 18),
                 const Row(
                   children: [
@@ -3265,6 +3609,336 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  Widget _buildPendingInvitesSection() {
+    return _LuxurySurface(
+      borderRadius: BorderRadius.circular(18),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'PENDING INVITES',
+                  style: TextStyle(
+                    color: _ivory,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.9,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 9,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: _champagne.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: _champagne.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Text(
+                  '${_pendingFriendInvites.length}',
+                  style: const TextStyle(
+                    color: _champagne,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_pendingFriendInvitesLoading)
+            const Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: _champagne,
+                  ),
+                ),
+                SizedBox(width: 10),
+                Text(
+                  'Checking for friend invites…',
+                  style: TextStyle(color: _mutedSlate, fontSize: 11),
+                ),
+              ],
+            )
+          else if (_pendingFriendInvites.isEmpty &&
+              _pendingFriendInvitesError == null)
+            const Row(
+              children: [
+                Icon(
+                  Icons.mark_email_read_outlined,
+                  color: _mutedSlate,
+                  size: 17,
+                ),
+                SizedBox(width: 8),
+                Text(
+                  'No pending invites right now.',
+                  style: TextStyle(color: _mutedSlate, fontSize: 11),
+                ),
+              ],
+            ),
+          if (_pendingFriendInvitesError case final error?)
+            Padding(
+              padding: EdgeInsets.only(
+                top: _pendingFriendInvites.isEmpty ? 0 : 4,
+                bottom: _pendingFriendInvites.isEmpty ? 0 : 8,
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.cloud_off_outlined,
+                    color: _warmAmber,
+                    size: 17,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      error,
+                      style: const TextStyle(
+                        color: _mutedSlate,
+                        fontSize: 10,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        _watchIncomingFriendInvites(retry: true),
+                    child: const Text(
+                      'Retry',
+                      style: TextStyle(color: _champagne, fontSize: 11),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          for (final invite in _pendingFriendInvites)
+            _buildPendingFriendInviteCard(invite),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLiveLocationSharingCard() {
+    final status = _liveLocationSyncError
+        ? _shareLiveLocationEnabled
+              ? 'On · Location sync failed'
+              : 'Off · Could not confirm update'
+        : !_shareLiveLocationEnabled
+        ? 'Off · Mutual friends cannot see your location'
+        : _hasRecentGpsFix
+        ? 'On · Sharing with mutual friends'
+        : 'On · Waiting for an accurate GPS fix';
+    return _LuxurySurface(
+      borderRadius: BorderRadius.circular(18),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _shareLiveLocationEnabled
+                  ? _champagne.withValues(alpha: 0.14)
+                  : Colors.white.withValues(alpha: 0.06),
+            ),
+            child: Icon(
+              _shareLiveLocationEnabled
+                  ? Icons.location_on_outlined
+                  : Icons.location_off_outlined,
+              color: _shareLiveLocationEnabled ? _champagne : _mutedSlate,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Share Live Location',
+                  style: TextStyle(
+                    color: _ivory,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  status,
+                  style: TextStyle(
+                    color: _shareLiveLocationEnabled && _hasRecentGpsFix
+                          ? _liveLocationSyncError
+                                ? _warmAmber
+                                : _alpineBlue
+                        : _mutedSlate,
+                    fontSize: 10,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Switch.adaptive(
+            value: _shareLiveLocationEnabled,
+            activeThumbColor: _champagne,
+            activeTrackColor: _warmAmber.withValues(alpha: 0.55),
+            onChanged: (enabled) {
+              unawaited(_setLiveLocationSharingEnabled(enabled));
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPendingFriendInviteCard(FriendInvite invite) {
+    final isWorking = _friendInviteActionIds.contains(invite.senderUid);
+    final name = invite.displayName;
+    final detail = invite.senderEmail != null &&
+            invite.senderEmail != name
+        ? invite.senderEmail!
+        : 'UID ${invite.senderUid}';
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: _obsidian.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _champagne.withValues(alpha: 0.12),
+              border: Border.all(color: _champagne.withValues(alpha: 0.32)),
+            ),
+            child: const Icon(
+              Icons.person_outline,
+              color: _champagne,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: _ivory,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _warmAmber.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Text(
+                        'PENDING',
+                        style: TextStyle(
+                          color: _warmAmber,
+                          fontSize: 7,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: _mutedSlate, fontSize: 9),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          TextButton(
+            onPressed: isWorking
+                ? null
+                : () {
+                    unawaited(
+                      _respondToFriendInvite(invite, accept: false),
+                    );
+                  },
+            style: TextButton.styleFrom(
+              foregroundColor: _mutedSlate,
+              minimumSize: const Size(54, 38),
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+            ),
+            child: const Text('Decline', style: TextStyle(fontSize: 9)),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            onPressed: isWorking
+                ? null
+                : () {
+                    unawaited(
+                      _respondToFriendInvite(invite, accept: true),
+                    );
+                  },
+            style: FilledButton.styleFrom(
+              backgroundColor: _champagne,
+              foregroundColor: _obsidian,
+              minimumSize: const Size(58, 38),
+              padding: const EdgeInsets.symmetric(horizontal: 7),
+            ),
+            child: isWorking
+                ? const SizedBox(
+                    width: 13,
+                    height: 13,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _obsidian,
+                    ),
+                  )
+                : const Text(
+                    'Accept',
+                    style: TextStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildFriendStatusCard(String uid) {
     final profile = _friendProfiles[uid];
     final rawUsername = profile?['username'];
@@ -3272,9 +3946,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ? rawUsername
         : 'Mountain friend';
     final friend = _liveFriendWithUid(uid);
-    final status = friend == null
-        ? 'NOT SHARING LIVE LOCATION'
-        : 'LIVE · ${friend.speedKmh.toStringAsFixed(0)} km/h';
+    final status = _friendLocationStatus(friend);
     final card = _LuxurySurface(
       borderRadius: BorderRadius.circular(18),
       padding: const EdgeInsets.all(13),
@@ -3305,7 +3977,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 Text(
                   status,
                   style: TextStyle(
-                    color: friend == null ? _mutedSlate : _alpineBlue,
+                    color: friend == null
+                        ? _mutedSlate
+                        : friend.isLive
+                        ? _alpineBlue
+                        : _champagne,
                     fontSize: 9,
                     fontWeight: FontWeight.w700,
                     letterSpacing: 0.5,
@@ -3315,8 +3991,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             ),
           ),
           Icon(
-            friend == null ? Icons.location_off_outlined : Icons.my_location,
-            color: friend == null ? _mutedSlate : _alpineBlue,
+            friend == null
+                ? Icons.location_off_outlined
+                : friend.isLive
+                ? Icons.my_location
+                : Icons.history,
+            color: friend == null
+                ? _mutedSlate
+                : friend.isLive
+                ? _alpineBlue
+                : _champagne,
             size: 18,
           ),
         ],
@@ -3327,7 +4011,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       child: friend == null
           ? card
           : _LuxuryScaleButton(
-              onTap: () => _showFriendDetails(friend),
+              onTap: () => _centerOnFriend(friend),
               child: card,
             ),
     );
@@ -3828,7 +4512,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           setState(() {
             _selectedTab = index;
           });
-          if (index == 1 || _isRecording) {
+          if (_shouldTrackLocation) {
             unawaited(_ensureLocationTracking());
           } else {
             _stopLocationTracking();
@@ -4256,12 +4940,12 @@ class _FriendMapMarker extends StatelessWidget {
                 ],
               ),
               child: Text(
-                '${friend.speedKmh.toStringAsFixed(0)} km/h • Piste ${friend.piste}',
-                maxLines: 1,
+                '${friend.username}\n${_friendLocationStatus(friend)}',
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   color: _ivory,
-                  fontSize: 9,
+                  fontSize: 8,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 0.15,
                 ),
@@ -4443,9 +5127,9 @@ class _FriendDetailsSheet extends StatelessWidget {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '${friend.speedKmh.toStringAsFixed(0)} km/h · Piste ${friend.piste}',
+                          _friendLocationStatus(friend),
                           style: const TextStyle(
-                            color: _alpineBlue,
+                            color: _champagne,
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
                           ),
@@ -4995,7 +5679,7 @@ class _AddFriendDialogState extends State<_AddFriendDialog> {
               ),
               const SizedBox(height: 12),
               const Text(
-                'Live location is shared only while recording and only with friends who have added you back.',
+                'Live location is shared only while recording and after you accept each other’s friend requests.',
                 style: TextStyle(color: _mutedSlate, fontSize: 12, height: 1.4),
               ),
             ],
@@ -5015,7 +5699,7 @@ class _AddFriendDialogState extends State<_AddFriendDialog> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Text('Add friend'),
+                : const Text('Send invite'),
         ),
       ],
     );
