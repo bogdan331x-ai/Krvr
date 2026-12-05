@@ -107,6 +107,28 @@ class FirebaseSkiRepository {
     }
   }
 
+  Future<void> deleteOwnedData(String uid) async {
+    _ensureAuthenticatedAs(uid);
+    final user = _users.doc(uid);
+    for (final collection in [
+      'sessions',
+      'private',
+      'friends',
+      'incomingFriendInvites',
+      'presence',
+    ]) {
+      final documents = await user
+          .collection(collection)
+          .get(const GetOptions(source: Source.server));
+      for (final document in documents.docs) {
+        _ensureAuthenticatedAs(uid);
+        await document.reference.delete();
+      }
+      _ensureAuthenticatedAs(uid);
+      await user.delete();
+    }
+  }
+
   Future<Map<String, dynamic>?> loadAccount(String uid) async {
     final snapshot = await _users
         .doc(uid)

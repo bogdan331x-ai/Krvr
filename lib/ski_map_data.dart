@@ -1,6 +1,7 @@
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:latlong2/latlong.dart';
 
@@ -8,6 +9,19 @@ const double _samnaunLongitudeBoundary = 10.34;
 const double _fragmentConnectionLimitMeters = 25;
 const int _segmentDecimationThreshold = 120;
 const int _segmentDecimationInterval = 3;
+const double _silvrettaConnectionMeters = 50;
+const double _silvrettaSampleMeters = 20;
+const double _latitudeMeters = 111320;
+const double _longitudeMeters = 76000;
+const LatLng _idalp = LatLng(46.9818, 10.3178);
+final _silvrettaRefPattern = RegExp(
+  r'^([1-9][0-9]?)[abc]?$',
+  caseSensitive: false,
+);
+final _outsideSilvrettaArea = RegExp(
+  r'\b(mathon|galtür|galtur|kappl|see)\b',
+  caseSensitive: false,
+);
 
 class SkiMapDataset {
   const SkiMapDataset({
@@ -46,13 +60,11 @@ String? _mapFeatureNumberRef({
   return null;
 }
 
-SkiMapDataset parseSkiMapGeoJson(String raw) {
+SkiMapDataset parseSkiMapGeoJson(String raw, {bool silvrettaOnly = false}) {
   final decoded = jsonDecode(raw) as Map<String, dynamic>;
   final rawFeatures = decoded['features'];
   final features = rawFeatures is List ? rawFeatures : const <dynamic>[];
   final fragments = <SkiMapFragment>[];
-  var pisteFragmentCount = 0;
-  var liftFragmentCount = 0;
 
   for (var index = 0; index < features.length; index++) {
     final item = features[index];
@@ -67,11 +79,10 @@ SkiMapDataset parseSkiMapGeoJson(String raw) {
     final geometry = item['geometry'];
     final segments = _extractLineSegments(
       geometry is Map<String, dynamic> ? geometry : null,
+      decimate: !silvrettaOnly,
     );
     if (segments.isEmpty) continue;
 
-    if (hasPiste) pisteFragmentCount++;
-    if (hasLift) liftFragmentCount++;
     String? stringProperty(String key) => properties[key]?.toString();
 
     fragments.add(
@@ -91,20 +102,36 @@ SkiMapDataset parseSkiMapGeoJson(String raw) {
     );
   }
 
-  final groupedFeatures = groupSkiMapFragments(fragments);
+  final network = silvrettaOnly ? _silvrettaNetwork(fragments) : fragments;
+  final retained = silvrettaOnly
+      ? network.where((fragment) {
+          if (fragment.isLift) return true;
+          return fragment.pisteType?.trim().toLowerCase() == 'downhill' &&
+              _officialSilvrettaRef(fragment) != null;
+        }).toList()
+      : network;
+  final groupedFeatures = groupSkiMapFragments(
+    retained,
+    stitchSegments: silvrettaOnly,
+  );
   return SkiMapDataset(
     pisteCount: groupedFeatures.where((feature) => !feature.isLift).length,
     liftCount: groupedFeatures.where((feature) => feature.isLift).length,
-    pisteFragmentCount: pisteFragmentCount,
-    liftFragmentCount: liftFragmentCount,
+    pisteFragmentCount: retained.where((fragment) => !fragment.isLift).length,
+    liftFragmentCount: retained.where((fragment) => fragment.isLift).length,
     features: groupedFeatures,
   );
 }
 
-Future<SkiMapDataset> parseSkiMapGeoJsonInIsolate(String raw) =>
-    Isolate.run(() => parseSkiMapGeoJson(raw));
+Future<SkiMapDataset> parseSkiMapGeoJsonInIsolate(
+  String raw, {
+  bool silvrettaOnly = false,
+}) => Isolate.run(() => parseSkiMapGeoJson(raw, silvrettaOnly: silvrettaOnly));
 
-List<List<LatLng>> _extractLineSegments(Map<String, dynamic>? geometry) {
+List<List<LatLng>> _extractLineSegments(
+  Map<String, dynamic>? geometry, {
+  required bool decimate,
+}) {
   if (geometry == null) return [];
   final type = geometry['type'] as String?;
   final coordinates = geometry['coordinates'];
@@ -128,7 +155,7 @@ List<List<LatLng>> _extractLineSegments(Map<String, dynamic>? geometry) {
       }
       points.add(LatLng(latitude, longitude));
     }
-    return _decimateSegment(points);
+    return decimate ? _decimateSegment(points) : points;
   }
 
   if (type == 'LineString') {
@@ -233,6 +260,327 @@ class SkiMapFeature {
   );
 }
 
+class _NetworkLine {
+  const _NetworkLine(this.fragmentIndex, this.points);
+  final int fragmentIndex;
+  final List<LatLng> points;
+}
+
+class _NetworkSample {
+  const _NetworkSample(this.line, this.x, this.y);
+  final int line;
+  final double x;
+  final double y;
+}
+
+String? _officialSilvrettaRef(SkiMapFragment fragment) {
+  final pisteRef = fragment.pisteRef?.trim();
+  final ref = pisteRef != null && pisteRef.isNotEmpty
+      ? pisteRef
+      : fragment.ref?.trim();
+  if (ref == null) return null;
+  final match = _silvrettaRefPattern.firstMatch(ref);
+  if (match == null || int.parse(match.group(1)!) > 81) return null;
+  return ref.toLowerCase();
+}
+
+List<SkiMapFragment> _silvrettaNetwork(List<SkiMapFragment> fragments) {
+  final lines = <_NetworkLine>[];
+  for (var index = 0; index < fragments.length; index++) {
+    final fragment = fragments[index];
+    if (_outsideSilvrettaArea.hasMatch(fragment.name ?? '') ||
+        _outsideSilvrettaArea.hasMatch(fragment.sector ?? '')) {
+      continue;
+    }
+    for (final segment in fragment.segments) {
+      final intersectsBounds =
+          segment.map((p) => p.latitude).reduce(math.min) <= 47.03 &&
+          segment.map((p) => p.latitude).reduce(math.max) >= 46.92 &&
+          segment.map((p) => p.longitude).reduce(math.min) <= 10.39 &&
+          segment.map((p) => p.longitude).reduce(math.max) >= 10.22;
+      if (!intersectsBounds || _nearMathon(segment)) continue;
+      lines.add(_NetworkLine(index, segment));
+    }
+  }
+  if (lines.isEmpty) {
+    throw const FormatException('No Silvretta ski routes found.');
+  }
+
+  final parents = List<int>.generate(lines.length, (index) => index);
+  int root(int index) {
+    while (parents[index] != index) {
+      parents[index] = parents[parents[index]];
+      index = parents[index];
+    }
+    return index;
+  }
+
+  final grid = <(int, int), List<_NetworkSample>>{};
+  var nearestAnchorDistance = double.infinity;
+  var anchorLine = -1;
+  final anchorX = _idalp.longitude * _longitudeMeters;
+  final anchorY = _idalp.latitude * _latitudeMeters;
+  final maxDistanceSquared =
+      _silvrettaConnectionMeters * _silvrettaConnectionMeters;
+  for (var index = 0; index < lines.length; index++) {
+    final points = lines[index].points;
+    for (var pointIndex = 1; pointIndex < points.length; pointIndex++) {
+      final a = points[pointIndex - 1];
+      final b = points[pointIndex];
+      final ax = a.longitude * _longitudeMeters;
+      final ay = a.latitude * _latitudeMeters;
+      final dx = (b.longitude - a.longitude) * _longitudeMeters;
+      final dy = (b.latitude - a.latitude) * _latitudeMeters;
+      final steps = math.max(
+        1,
+        (math.sqrt(dx * dx + dy * dy) / _silvrettaSampleMeters).ceil(),
+      );
+      for (var step = 0; step <= steps; step++) {
+        final x = ax + dx * step / steps;
+        final y = ay + dy * step / steps;
+        final anchorDistance =
+            (x - anchorX) * (x - anchorX) + (y - anchorY) * (y - anchorY);
+        if (anchorDistance < nearestAnchorDistance) {
+          nearestAnchorDistance = anchorDistance;
+          anchorLine = index;
+        }
+        final cellX = (x / _silvrettaConnectionMeters).floor();
+        final cellY = (y / _silvrettaConnectionMeters).floor();
+        for (var offsetX = -1; offsetX <= 1; offsetX++) {
+          for (var offsetY = -1; offsetY <= 1; offsetY++) {
+            for (final sample
+                in grid[(cellX + offsetX, cellY + offsetY)] ??
+                    const <_NetworkSample>[]) {
+              if (sample.line == index) continue;
+              final deltaX = sample.x - x;
+              final deltaY = sample.y - y;
+              if (deltaX * deltaX + deltaY * deltaY <= maxDistanceSquared) {
+                parents[root(index)] = root(sample.line);
+              }
+            }
+          }
+        }
+        grid
+            .putIfAbsent((cellX, cellY), () => [])
+            .add(_NetworkSample(index, x, y));
+      }
+    }
+  }
+  if (anchorLine < 0 || nearestAnchorDistance > 1000 * 1000) {
+    throw const FormatException('No ski network found near Idalp.');
+  }
+  final anchorRoot = root(anchorLine);
+  final kept = <int, List<List<LatLng>>>{};
+  for (var index = 0; index < lines.length; index++) {
+    if (root(index) == anchorRoot) {
+      kept
+          .putIfAbsent(lines[index].fragmentIndex, () => [])
+          .add(lines[index].points);
+    }
+  }
+  return [
+    for (final entry in kept.entries)
+      SkiMapFragment(
+        id: fragments[entry.key].id,
+        name: fragments[entry.key].name,
+        ref: fragments[entry.key].ref,
+        pisteRef: fragments[entry.key].pisteRef,
+        pisteType: fragments[entry.key].pisteType,
+        difficulty: fragments[entry.key].difficulty,
+        aerialway: fragments[entry.key].aerialway,
+        status: fragments[entry.key].status,
+        sector: fragments[entry.key].sector,
+        isLift: fragments[entry.key].isLift,
+        segments: entry.value,
+      ),
+  ];
+}
+
+bool _nearMathon(List<LatLng> points) {
+  const centerX = 10.2452 * _longitudeMeters;
+  const centerY = 46.9888 * _latitudeMeters;
+  for (var index = 1; index < points.length; index++) {
+    final a = points[index - 1];
+    final b = points[index];
+    final ax = a.longitude * _longitudeMeters;
+    final ay = a.latitude * _latitudeMeters;
+    final dx = (b.longitude - a.longitude) * _longitudeMeters;
+    final dy = (b.latitude - a.latitude) * _latitudeMeters;
+    final lengthSquared = dx * dx + dy * dy;
+    final fraction = lengthSquared == 0
+        ? 0.0
+        : (((centerX - ax) * dx + (centerY - ay) * dy) / lengthSquared).clamp(
+            0.0,
+            1.0,
+          );
+    final x = ax + fraction * dx - centerX;
+    final y = ay + fraction * dy - centerY;
+    if (x * x + y * y <= 700 * 700) return true;
+  }
+  return false;
+}
+
+class _PisteSegment {
+  _PisteSegment(this.points, this.difficulty);
+  final List<LatLng> points;
+  final String? difficulty;
+}
+
+List<_PisteSegment> _stitchPisteSegments(
+  List<List<LatLng>> segments,
+  List<String?> difficulties,
+) {
+  final seenEdges = <String>{};
+  final result = <_PisteSegment>[];
+  String pointKey(LatLng point) => '${point.latitude},${point.longitude}';
+  for (var index = 0; index < segments.length; index++) {
+    final segment = segments[index];
+    var pending = <LatLng>[];
+    void flush() {
+      if (pending.length >= 2) {
+        result.add(_PisteSegment(pending, difficulties[index]));
+      }
+      pending = [];
+    }
+
+    for (var pointIndex = 1; pointIndex < segment.length; pointIndex++) {
+      final first = segment[pointIndex - 1];
+      final second = segment[pointIndex];
+      final a = pointKey(first);
+      final b = pointKey(second);
+      if (a == b) continue;
+      final edge = a.compareTo(b) < 0 ? '$a|$b' : '$b|$a';
+      if (!seenEdges.add(edge)) {
+        flush();
+        continue;
+      }
+      if (pending.isEmpty) pending.add(first);
+      pending.add(second);
+    }
+    flush();
+  }
+  while (true) {
+    var bestDistance = _silvrettaConnectionMeters;
+    int? firstIndex;
+    int? secondIndex;
+    var reverseFirst = false;
+    var reverseSecond = false;
+    for (var i = 0; i < result.length; i++) {
+      for (var j = i + 1; j < result.length; j++) {
+        if (result[i].difficulty?.toLowerCase() !=
+            result[j].difficulty?.toLowerCase()) {
+          continue;
+        }
+        for (final firstReversed in [false, true]) {
+          for (final secondReversed in [false, true]) {
+            final first = firstReversed
+                ? result[i].points.first
+                : result[i].points.last;
+            final second = secondReversed
+                ? result[j].points.last
+                : result[j].points.first;
+            final distance = const Distance(roundResult: false)
+                .as(LengthUnit.Meter, first, second);
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              firstIndex = i;
+              secondIndex = j;
+              reverseFirst = firstReversed;
+              reverseSecond = secondReversed;
+            }
+          }
+        }
+      }
+    }
+    if (firstIndex == null || secondIndex == null) break;
+    final first = result[firstIndex];
+    final second = result[secondIndex];
+    final a = reverseFirst ? first.points.reversed.toList() : first.points;
+    final b = reverseSecond ? second.points.reversed.toList() : second.points;
+    result[firstIndex] = _PisteSegment([
+      ...a,
+      ...b.skip(a.last == b.first ? 1 : 0),
+    ], first.difficulty);
+    result.removeAt(secondIndex);
+  }
+  final candidates = <(double, int, bool, int, bool)>[];
+  final occupied = <(int, bool)>{};
+  for (var i = 0; i < result.length; i++) {
+    for (var j = i + 1; j < result.length; j++) {
+      for (final firstEnd in [false, true]) {
+        for (final secondEnd in [false, true]) {
+          final first = firstEnd
+              ? result[i].points.last
+              : result[i].points.first;
+          final second = secondEnd
+              ? result[j].points.last
+              : result[j].points.first;
+          final distance = const Distance(roundResult: false)
+              .as(LengthUnit.Meter, first, second);
+          if (distance <= 1) {
+            occupied.add((i, firstEnd));
+            occupied.add((j, secondEnd));
+          } else if (distance < _silvrettaConnectionMeters &&
+              result[i].difficulty?.toLowerCase() !=
+                  result[j].difficulty?.toLowerCase()) {
+            candidates.add((distance, i, firstEnd, j, secondEnd));
+          }
+        }
+      }
+    }
+  }
+  candidates.sort((a, b) => a.$1.compareTo(b.$1));
+  for (final candidate in candidates) {
+    final firstEnd = (candidate.$2, candidate.$3);
+    final secondEnd = (candidate.$4, candidate.$5);
+    if (occupied.contains(firstEnd) || occupied.contains(secondEnd)) continue;
+    occupied.add(firstEnd);
+    occupied.add(secondEnd);
+    final first = result[candidate.$2];
+    final second = result[candidate.$4];
+    result.add(
+      _PisteSegment([
+        candidate.$3 ? first.points.last : first.points.first,
+        candidate.$5 ? second.points.last : second.points.first,
+      ], first.difficulty),
+    );
+  }
+  return result;
+}
+
+LatLng? skiMapLabelPosition(SkiMapFeature feature) {
+  if (feature.segments.isEmpty) return null;
+  final distance = const Distance(roundResult: false);
+  List<LatLng>? longest;
+  var longestLength = 0.0;
+  for (final segment in feature.segments) {
+    var length = 0.0;
+    for (var i = 1; i < segment.length; i++) {
+      length += distance.as(LengthUnit.Meter, segment[i - 1], segment[i]);
+    }
+    if (length > longestLength) {
+      longestLength = length;
+      longest = segment;
+    }
+  }
+  if (longest == null) return feature.segments.first.first;
+  var covered = 0.0;
+  for (var i = 1; i < longest.length; i++) {
+    final start = longest[i - 1];
+    final end = longest[i];
+    final length = distance.as(LengthUnit.Meter, start, end);
+    if (covered + length >= longestLength / 2 && length > 0) {
+      final fraction = (longestLength / 2 - covered) / length;
+      return LatLng(
+        start.latitude + (end.latitude - start.latitude) * fraction,
+        start.longitude + (end.longitude - start.longitude) * fraction,
+      );
+    }
+    covered += length;
+  }
+  return longest.last;
+}
+
 List<SkiMapFeature> sortSkiMapFeatures(Iterable<SkiMapFeature> features) {
   final sorted = List<SkiMapFeature>.of(features);
   sorted.sort(_compareSkiMapFeatures);
@@ -245,7 +593,8 @@ int _compareSkiMapFeatures(SkiMapFeature first, SkiMapFeature second) {
   final firstNumber = first.numberRef;
   final secondNumber = second.numberRef;
   if (!first.isLift) {
-    final firstIsNumbered = firstNumber != null && RegExp(r'^\d').hasMatch(firstNumber);
+    final firstIsNumbered =
+        firstNumber != null && RegExp(r'^\d').hasMatch(firstNumber);
     final secondIsNumbered =
         secondNumber != null && RegExp(r'^\d').hasMatch(secondNumber);
     if (firstIsNumbered != secondIsNumbered) return firstIsNumbered ? -1 : 1;
@@ -284,9 +633,8 @@ int _compareNatural(String first, String second) {
     final firstIsNumber = RegExp(r'^\d+$').hasMatch(firstToken);
     final secondIsNumber = RegExp(r'^\d+$').hasMatch(secondToken);
     if (firstIsNumber && secondIsNumber) {
-      final numericOrder = BigInt.parse(firstToken).compareTo(
-        BigInt.parse(secondToken),
-      );
+      final numericOrder = BigInt.parse(firstToken)
+          .compareTo(BigInt.parse(secondToken));
       if (numericOrder != 0) return numericOrder;
       final lengthOrder = firstToken.length.compareTo(secondToken.length);
       if (lengthOrder != 0) return lengthOrder;
@@ -298,7 +646,10 @@ int _compareNatural(String first, String second) {
   return firstTokens.length.compareTo(secondTokens.length);
 }
 
-List<SkiMapFeature> groupSkiMapFragments(List<SkiMapFragment> fragments) {
+List<SkiMapFeature> groupSkiMapFragments(
+  List<SkiMapFragment> fragments, {
+  bool stitchSegments = false,
+}) {
   final numberedPistes = <String, _SkiMapFeatureBuilder>{};
   final numberedLifts = <String, _SkiMapFeatureBuilder>{};
   final namedUnnumberedPistes = <String, _SkiMapFeatureBuilder>{};
@@ -342,6 +693,31 @@ List<SkiMapFeature> groupSkiMapFragments(List<SkiMapFragment> fragments) {
     }
   }
 
+  if (stitchSegments) {
+    final attachedNames = <String>[];
+    for (final entry in namedUnnumberedPistes.entries) {
+      final name = entry.value.fragments.first.name!.trim().toLowerCase();
+      final matches = numberedPistes.values
+          .where(
+            (route) =>
+                (route.pisteType == null ||
+                    entry.value.pisteType == null ||
+                    route.pisteType == entry.value.pisteType) &&
+                route.fragments.any(
+                  (fragment) => fragment.name?.trim().toLowerCase() == name,
+                ),
+          )
+          .toList();
+      if (matches.length == 1) {
+        matches.single.addAll(entry.value.fragments);
+        attachedNames.add(entry.key);
+      }
+    }
+    for (final name in attachedNames) {
+      namedUnnumberedPistes.remove(name);
+    }
+  }
+
   final connectedPisteGroups = _connectedComponents(unnamedPistes);
   final standalonePistes = <_SkiMapFeatureBuilder>[];
   for (final component in connectedPisteGroups) {
@@ -361,11 +737,13 @@ List<SkiMapFeature> groupSkiMapFragments(List<SkiMapFragment> fragments) {
   }
 
   return [
-    ...numberedPistes.values,
-    ...namedUnnumberedPistes.values,
-    ...standalonePistes,
-    ...numberedLifts.values,
-  ].map((builder) => builder.build()).toList(growable: false);
+        ...numberedPistes.values,
+        ...namedUnnumberedPistes.values,
+        ...standalonePistes,
+        ...numberedLifts.values,
+      ]
+      .map((builder) => builder.build(stitchSegments: stitchSegments))
+      .toList(growable: false);
 }
 
 List<List<SkiMapFragment>> _connectedComponents(
@@ -458,14 +836,23 @@ class _SkiMapFeatureBuilder {
 
   Iterable<LatLng> get endpoints => fragments.expand(_endpoints);
 
-  SkiMapFeature build() {
-    final segments = <List<LatLng>>[];
-    final segmentDifficulties = <String?>[];
+  SkiMapFeature build({required bool stitchSegments}) {
+    var segments = <List<LatLng>>[];
+    var segmentDifficulties = <String?>[];
     for (final fragment in fragments) {
       for (final segment in fragment.segments) {
         segments.add(segment);
         segmentDifficulties.add(fragment.difficulty);
       }
+    }
+    if (stitchSegments && !isLift) {
+      final stitched = _stitchPisteSegments(segments, segmentDifficulties);
+      segments = stitched.map((segment) => segment.points).toList();
+      segmentDifficulties = stitched
+          .map((segment) => segment.difficulty)
+          .toList();
+    } else if (stitchSegments) {
+      segments = segments.map(_decimateSegment).toList();
     }
 
     var westOfSamnaun = false;

@@ -75,7 +75,7 @@ service cloud.firestore {
             'createdAt',
             'respondedAt'
           ]);
-        allow delete: if owns(uid) && resource.data.status == 'pending';
+        allow delete: if owns(uid);
       }
 
       match /presence/{presenceId} {

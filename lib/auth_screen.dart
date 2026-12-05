@@ -101,7 +101,7 @@ class _AuthScreenState extends State<AuthScreen> {
                         ),
                         const SizedBox(height: 14),
                         const Text(
-                          'ISCHGL // SILVRETTA',
+                          'Krvr',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: _authIvory,
@@ -114,7 +114,7 @@ class _AuthScreenState extends State<AuthScreen> {
                         Text(
                           _isRegistering
                               ? 'Create your skier account'
-                              : 'Sign in to your ski tracker',
+                              : 'Sign in to Krvr',
                           textAlign: TextAlign.center,
                           style: const TextStyle(color: _authMuted),
                         ),

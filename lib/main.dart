@@ -4,10 +4,11 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:battery_plus/battery_plus.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, ValueListenable, defaultTargetPlatform;
+    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart'
     show HapticFeedback, MissingPluginException, PlatformException, rootBundle;
@@ -18,81 +19,22 @@ import 'package:latlong2/latlong.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'auth_screen.dart';
 import 'firebase_options.dart';
 import 'firebase_ski_repository.dart';
 import 'github_update_service.dart';
+import 'screens/history_screen.dart';
+import 'screens/weather_screen.dart';
+import 'services/session_estimates.dart';
+import 'services/session_recording_service.dart';
+import 'services/ski_account_storage.dart';
+import 'services/weather_service.dart';
 import 'ski_map_data.dart';
 
-const _obsidian = Color(0xFF090B0F);
-const _charcoal = Color(0xFF101520);
-const _slatePanel = Color(0xFF161D2B);
-const _midnight = Color(0xFF0E131D);
-const _deepNight = Color(0xFF07090E);
-const _ivory = Color(0xFFF6F8FB);
-const _mutedSlate = Color(0xFF9AA6B8);
-const _champagne = Color(0xFFE2C792);
-const _warmAmber = Color(0xFFC89D54);
-const _glacierCyan = Color(0xFF5CE1E6);
-const _alpineBlue = Color(0xFF7DD3FC);
-const _easyBlue = Color(0xFF60A5FA);
-const _intermediateCoral = Color(0xFFF87171);
-const _friendPresenceFreshDuration = Duration(seconds: 30);
-const _friendPresenceRetentionDuration = Duration(minutes: 2);
-const _liveLocationHeartbeatInterval = Duration(seconds: 10);
-const _updateCheckCooldown = Duration(hours: 12);
-const _updateCheckRetryCooldown = Duration(minutes: 10);
-
-class _SkiZone {
-  final String id;
-  final String name;
-  final String region;
-  final String description;
-  final LatLng center;
-  final double zoom;
-  final String? geoJsonAsset;
-
-  const _SkiZone({
-    required this.id,
-    required this.name,
-    required this.region,
-    required this.description,
-    required this.center,
-    required this.zoom,
-    this.geoJsonAsset,
-  });
-}
-
-const _skiZones = [
-  _SkiZone(
-    id: 'ischgl',
-    name: 'Ischgl // Silvretta',
-    region: 'Austria / Switzerland',
-    description: 'Silvretta Arena piste and lift network',
-    center: LatLng(46.974, 10.279),
-    zoom: 11.5,
-    geoJsonAsset: 'assets/data/ischgl_slopes.geojson',
-  ),
-  _SkiZone(
-    id: 'sinaia',
-    name: 'Sinaia // Bucegi',
-    region: 'Romania',
-    description: 'Mapped Valea Dorului and Valea Soarelui ski sector',
-    center: LatLng(45.359, 25.495),
-    zoom: 12.4,
-    geoJsonAsset: 'assets/data/sinaia_slopes.geojson',
-  ),
-  _SkiZone(
-    id: 'bucharest_test',
-    name: 'Bucharest // Live Test',
-    region: 'Romania · GPS test',
-    description: 'Use real device GPS or the emulator location',
-    center: LatLng(44.4268, 26.1025),
-    zoom: 12.5,
-  ),
-];
+part 'models/app_constants.dart';
+part 'models/dashboard_models.dart';
+part 'services/session_data_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -106,7 +48,7 @@ class SkiTrackerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Ischgl Ski Tracker',
+      title: 'Krvr',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: _obsidian,
@@ -157,103 +99,6 @@ class _FirebaseStartupErrorScreen extends StatelessWidget {
   );
 }
 
-class _SkiSession {
-  final DateTime completedAt;
-  final String resortId;
-  final String zoneName;
-  final int durationSeconds;
-  final double averageSpeedKmh;
-  final double maxSpeedKmh;
-  final int verticalDropM;
-  final int liftsTaken;
-  final double downhillDistanceKm;
-  final List<LatLng> trackPoints;
-
-  const _SkiSession({
-    required this.completedAt,
-    required this.resortId,
-    required this.zoneName,
-    required this.durationSeconds,
-    required this.averageSpeedKmh,
-    required this.maxSpeedKmh,
-    required this.verticalDropM,
-    required this.liftsTaken,
-    required this.downhillDistanceKm,
-    required this.trackPoints,
-  });
-
-  Map<String, Object?> toJson() => {
-    'completedAt': completedAt.toIso8601String(),
-    'resortId': resortId,
-    'zoneName': zoneName,
-    'durationSeconds': durationSeconds,
-    'averageSpeedKmh': averageSpeedKmh,
-    'maxSpeedKmh': maxSpeedKmh,
-    'verticalDropM': verticalDropM,
-    'liftsTaken': liftsTaken,
-    'downhillDistanceKm': downhillDistanceKm,
-    'trackPoints': trackPoints
-        .map((point) => {'lat': point.latitude, 'lng': point.longitude})
-        .toList(growable: false),
-  };
-
-  static _SkiSession? fromJson(Object? value) {
-    if (value is! Map<String, dynamic>) return null;
-    final timestamp = value['completedAt'];
-    if (timestamp is! String) return null;
-    final completedAt = DateTime.tryParse(timestamp);
-    if (completedAt == null) return null;
-    return _SkiSession(
-      completedAt: completedAt,
-      resortId: value['resortId'] is String
-          ? value['resortId'] as String
-          : 'ischgl',
-      zoneName: value['zoneName'] is String
-          ? value['zoneName'] as String
-          : 'Ischgl // Silvretta',
-      durationSeconds: _jsonInt(value['durationSeconds']),
-      averageSpeedKmh: _jsonDouble(value['averageSpeedKmh']),
-      maxSpeedKmh: _jsonDouble(value['maxSpeedKmh']),
-      verticalDropM: _jsonInt(value['verticalDropM']),
-      liftsTaken: _jsonInt(value['liftsTaken']),
-      downhillDistanceKm: _jsonDouble(value['downhillDistanceKm']),
-      trackPoints: _decodeTrackPoints(value['trackPoints']),
-    );
-  }
-}
-
-class _Friend {
-  final String uid;
-  final String username;
-  final int avatarIndex;
-  final Uint8List? photoBytes;
-  final LatLng position;
-  final DateTime lastSeenAt;
-  final bool isLive;
-  final double speedKmh;
-  final String piste;
-  final int altitudeM;
-  final double downhillDistanceKm;
-  final int verticalDropM;
-  final double maxSpeedKmh;
-
-  const _Friend({
-    required this.uid,
-    required this.username,
-    required this.avatarIndex,
-    required this.photoBytes,
-    required this.position,
-    required this.lastSeenAt,
-    required this.isLive,
-    required this.speedKmh,
-    required this.piste,
-    required this.altitudeM,
-    required this.downhillDistanceKm,
-    required this.verticalDropM,
-    required this.maxSpeedKmh,
-  });
-}
-
 String _friendLocationStatus(_Friend? friend) {
   if (friend == null) return 'NOT SHARING LIVE LOCATION';
   if (friend.isLive) {
@@ -263,120 +108,6 @@ String _friendLocationStatus(_Friend? friend) {
   if (age <= const Duration(seconds: 45)) return 'Last seen just now';
   final minutes = (age.inSeconds + 59) ~/ 60;
   return 'Last seen $minutes min ago';
-}
-
-class _AccountProfile {
-  final String username;
-  final int avatarIndex;
-  final Uint8List? photoBytes;
-
-  const _AccountProfile({
-    required this.username,
-    required this.avatarIndex,
-    required this.photoBytes,
-  });
-}
-
-enum _CloudSyncStatus { checking, syncing, synced, issue }
-
-class _DailyStats {
-  final String dateKey;
-  final double downhillDistanceKm;
-  final int verticalDropM;
-  final double maxSpeedKmh;
-
-  const _DailyStats({
-    required this.dateKey,
-    required this.downhillDistanceKm,
-    required this.verticalDropM,
-    required this.maxSpeedKmh,
-  });
-
-  static _DailyStats emptyFor(DateTime date) => _DailyStats(
-    dateKey: _dateKey(date),
-    downhillDistanceKm: 0,
-    verticalDropM: 0,
-    maxSpeedKmh: 0,
-  );
-
-  Map<String, Object?> toJson() => {
-    'dateKey': dateKey,
-    'downhillDistanceKm': downhillDistanceKm,
-    'verticalDropM': verticalDropM,
-    'maxSpeedKmh': maxSpeedKmh,
-  };
-
-  static _DailyStats? fromJson(Object? value) {
-    if (value is! Map<String, dynamic> || value['dateKey'] is! String) {
-      return null;
-    }
-    return _DailyStats(
-      dateKey: value['dateKey'] as String,
-      downhillDistanceKm: _jsonDouble(value['downhillDistanceKm']),
-      verticalDropM: _jsonInt(value['verticalDropM']),
-      maxSpeedKmh: _jsonDouble(value['maxSpeedKmh']),
-    );
-  }
-}
-
-class _PersonalRecords {
-  final double bestAverageSpeedKmh;
-  final double bestMaxSpeedKmh;
-  final int greatestVerticalDropM;
-  final int mostLiftsTaken;
-  final double longestDownhillDistanceKm;
-
-  const _PersonalRecords({
-    required this.bestAverageSpeedKmh,
-    required this.bestMaxSpeedKmh,
-    required this.greatestVerticalDropM,
-    required this.mostLiftsTaken,
-    required this.longestDownhillDistanceKm,
-  });
-
-  static const empty = _PersonalRecords(
-    bestAverageSpeedKmh: 0,
-    bestMaxSpeedKmh: 0,
-    greatestVerticalDropM: 0,
-    mostLiftsTaken: 0,
-    longestDownhillDistanceKm: 0,
-  );
-
-  _PersonalRecords include(_SkiSession session) => _PersonalRecords(
-    bestAverageSpeedKmh: math
-        .max(bestAverageSpeedKmh, session.averageSpeedKmh)
-        .toDouble(),
-    bestMaxSpeedKmh: math.max(bestMaxSpeedKmh, session.maxSpeedKmh).toDouble(),
-    greatestVerticalDropM: math.max(
-      greatestVerticalDropM,
-      session.verticalDropM,
-    ),
-    mostLiftsTaken: math.max(mostLiftsTaken, session.liftsTaken),
-    longestDownhillDistanceKm: math
-        .max(longestDownhillDistanceKm, session.downhillDistanceKm)
-        .toDouble(),
-  );
-
-  Map<String, Object?> toJson() => {
-    'bestAverageSpeedKmh': bestAverageSpeedKmh,
-    'bestMaxSpeedKmh': bestMaxSpeedKmh,
-    'greatestVerticalDropM': greatestVerticalDropM,
-    'mostLiftsTaken': mostLiftsTaken,
-    'longestDownhillDistanceKm': longestDownhillDistanceKm,
-  };
-
-  static _PersonalRecords fromJson(Object? value) {
-    if (value is! Map<String, dynamic>) return empty;
-    return _PersonalRecords(
-      bestAverageSpeedKmh: _jsonDouble(value['bestAverageSpeedKmh']),
-      bestMaxSpeedKmh: _jsonDouble(value['bestMaxSpeedKmh']),
-      greatestVerticalDropM: _jsonInt(value['greatestVerticalDropM']),
-      mostLiftsTaken: _jsonInt(value['mostLiftsTaken']),
-      longestDownhillDistanceKm: _jsonDouble(
-        value['longestDownhillDistanceKm'],
-      ),
-    );
-  }
 }
 
 String _dateKey(DateTime date) =>
@@ -429,42 +160,6 @@ Uint8List? _decodePhotoBytes(Object? value) {
   }
 }
 
-class _LeaderboardEntry {
-  final String username;
-  final int avatarIndex;
-  final Uint8List? photoBytes;
-  final bool isCurrentUser;
-  final double downhillDistanceKm;
-  final int verticalDropM;
-  final double maxSpeedKmh;
-
-  const _LeaderboardEntry({
-    required this.username,
-    required this.avatarIndex,
-    required this.photoBytes,
-    required this.isCurrentUser,
-    required this.downhillDistanceKm,
-    required this.verticalDropM,
-    required this.maxSpeedKmh,
-  });
-}
-
-class _LiveMapSnapshot {
-  final LatLng? position;
-  final double? accuracyM;
-  final List<LatLng> trackPoints;
-  final String locationStatus;
-  final bool hasRealGpsFix;
-
-  const _LiveMapSnapshot({
-    required this.position,
-    required this.accuracyM,
-    required this.trackPoints,
-    required this.locationStatus,
-    required this.hasRealGpsFix,
-  });
-}
-
 typedef _MapFeature = SkiMapFeature;
 
 extension _MapFeaturePresentation on SkiMapFeature {
@@ -496,46 +191,6 @@ extension _MapFeaturePresentation on SkiMapFeature {
       : '${_difficultyLabel(difficulty)} · ${_pisteTypeLabel(pisteType)}';
 
   String get statusLabel => _featureStatusLabel(status);
-}
-
-class _FeatureApproach {
-  final _MapFeature feature;
-  final LatLng point;
-  final double distanceMeters;
-
-  const _FeatureApproach({
-    required this.feature,
-    required this.point,
-    required this.distanceMeters,
-  });
-}
-
-class _NavigationStep {
-  final String title;
-  final String detail;
-  final IconData icon;
-
-  const _NavigationStep({
-    required this.title,
-    required this.detail,
-    required this.icon,
-  });
-}
-
-class _NavigationPlan {
-  final String destinationName;
-  final double distanceMeters;
-  final List<_NavigationStep> steps;
-  final List<Polyline> polylines;
-  final List<Marker> markers;
-
-  const _NavigationPlan({
-    required this.destinationName,
-    required this.distanceMeters,
-    required this.steps,
-    required this.polylines,
-    required this.markers,
-  });
 }
 
 String _liftTypeLabel(String? aerialway) {
@@ -608,7 +263,7 @@ Color _colorForDifficulty(String? diff) {
     case 'advanced':
     case 'expert':
     case 'freeride':
-      return _ivory;
+      return _obsidian;
     default:
       return _alpineBlue;
   }
@@ -628,8 +283,7 @@ String _bearingLabel(LatLng from, LatLng to) {
       math.cos(latitude1) * math.sin(latitude2) -
       math.sin(latitude1) * math.cos(latitude2) * math.cos(longitudeDifference);
   final degrees = (math.atan2(y, x) * 180 / math.pi + 360) % 360;
-  const directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-  return directions[((degrees + 22.5) ~/ 45) % directions.length];
+  return _directions[((degrees + 22.5) ~/ 45) % _directions.length];
 }
 
 class LiveDashboardScreen extends StatefulWidget {
@@ -641,12 +295,14 @@ class LiveDashboardScreen extends StatefulWidget {
   State<LiveDashboardScreen> createState() => _LiveDashboardScreenState();
 }
 
+enum _HomeSection { friends, weather, account }
+
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     with WidgetsBindingObserver {
-  static const LatLng _ischglCenter = LatLng(46.975, 10.290);
   final FirebaseSkiRepository _repository = FirebaseSkiRepository();
 
   int _selectedTab = 0;
+  _HomeSection _selectedHomeSection = _HomeSection.friends;
   String _profileUsername = 'AlpineSkier';
   int _profileAvatarIndex = 0;
   Uint8List? _profilePhotoBytes;
@@ -656,9 +312,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   String get _backgroundLocationPromptPreferenceKey =>
       'background_location_prompted_$_activeAccountKey';
   late Future<void> _accountLoadFuture;
-  Future<void> _storageWriteQueue = Future<void>.value();
-  Future<void> _cloudAccountSaveQueue = Future<void>.value();
-  final Map<String, String> _memoryAccountStore = {};
+  final SkiAccountStorage _accountStorage = SkiAccountStorage();
   final List<Map<String, dynamic>> _cloudLeaderboard = [];
   final Set<String> _friendIds = {};
   final Map<String, Map<String, dynamic>?> _friendProfiles = {};
@@ -712,6 +366,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   StreamSubscription<User?>? _authStateSubscription;
   StreamSubscription<Position>? _positionSubscription;
   bool _explicitSignOutInProgress = false;
+  bool _accountDeletionInProgress = false;
+  bool _accountDeletionBusy = false;
   int _activeCloudAccountSaves = 0;
   DateTime? _lastCloudAccountSaveAt;
   bool _locationRequestStarted = false;
@@ -733,6 +389,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   String _locationStatus = 'GPS waiting';
   LatLng? _currentPosition;
   final List<LatLng> _currentTrackPoints = [];
+  final SessionRecordingService _sessionRecording = SessionRecordingService();
   DateTime? _lastAcceptedGpsTimestamp;
   double? _lastAcceptedGpsAccuracyM;
   int _publishedTrackPointCount = 0;
@@ -753,7 +410,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   double _maxSpeedKmh = 0.0;
   int _altitudeM = 2320;
   int _verticalDropM = 0;
-  final ValueNotifier<int> _batteryPercentNotifier = ValueNotifier(94);
+  final ValueNotifier<int?> _batteryPercentNotifier = ValueNotifier(null);
+  final Battery _battery = Battery();
+  Timer? _batteryTimer;
+  StreamSubscription<BatteryState>? _batterySubscription;
+  WeatherSnapshot? _recordingWeather;
+  int _recordingWeatherGeneration = 0;
   int _elapsedSeconds = 0;
   double _totalDistanceKm = 0;
   double _downhillDistanceKm = 0;
@@ -781,6 +443,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_refreshBattery());
+    _batteryTimer = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => unawaited(_refreshBattery()),
+    );
+    _batterySubscription = _battery.onBatteryStateChanged.listen(
+      (_) => unawaited(_refreshBattery()),
+      onError: (Object error) =>
+          debugPrint('Battery state unavailable: $error'),
+    );
     _authStateSubscription = FirebaseAuth.instance.authStateChanges().listen(
       (user) {
         final lastSaveAt = _lastCloudAccountSaveAt;
@@ -807,45 +479,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     unawaited(_checkForUpdates());
   }
 
-  Future<SharedPreferences?> _openPreferences() async {
-    try {
-      return await SharedPreferences.getInstance().timeout(
-        const Duration(seconds: 3),
-      );
-    } on MissingPluginException catch (error) {
-      debugPrint('Account storage unavailable: $error');
-    } on PlatformException catch (error) {
-      debugPrint('Account storage could not be opened: $error');
-    } on TimeoutException catch (error) {
-      debugPrint('Account storage did not respond: $error');
-    }
-    return null;
-  }
-
-  Future<Map<String, dynamic>?> _readAccountData(
-    String accountKey, {
-    SharedPreferences? preferences,
-  }) async {
-    final prefs = preferences ?? await _openPreferences();
-    final raw =
-        prefs?.getString('account_$accountKey') ??
-        _memoryAccountStore[accountKey];
-    if (raw == null) return null;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, dynamic>) return decoded;
-      debugPrint('Ignoring malformed account data for "$accountKey".');
-    } on FormatException catch (error) {
-      debugPrint('Ignoring invalid account data for "$accountKey": $error');
-    }
-    return null;
-  }
-
-  List<_SkiSession> _decodeSessions(Object? raw) {
-    if (raw is! List) return [];
-    return raw.map(_SkiSession.fromJson).whereType<_SkiSession>().toList();
-  }
-
   void _applySavedAccount(Map<String, dynamic> data) {
     final profile = data['profile'];
     if (profile is Map<String, dynamic>) {
@@ -860,19 +493,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     _sessions
       ..clear()
-      ..addAll(_decodeSessions(data['sessions']));
+      ..addAll(_SessionDataService.decodeSessions(data['sessions']));
     _personalRecords = _PersonalRecords.fromJson(data['personalRecords']);
     final loadedTodayStats = _DailyStats.fromJson(data['todayStats']);
     _todayStats =
         loadedTodayStats != null &&
             loadedTodayStats.dateKey == _dateKey(DateTime.now())
         ? loadedTodayStats
-        : _calculateDailyStats(DateTime.now());
+        : _SessionDataService.calculateDailyStats(_sessions, DateTime.now());
     _refreshAccountAggregates();
   }
 
   Future<void> _restoreActiveAccount() async {
-    final prefs = await _openPreferences();
+    final prefs = await _accountStorage.openPreferences();
     _backgroundLocationPermissionPrompted =
         prefs?.getBool(_backgroundLocationPromptPreferenceKey) ?? false;
     final sharingWasOptedIn =
@@ -888,25 +521,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       unawaited(_ensureLocationTracking());
     }
 
-    var accountData = await _readAccountData(
-      _activeAccountKey,
+    final accountData = await _accountStorage.loadAccount(
+      accountKey: _activeAccountKey,
       preferences: prefs,
+      loadFromCloud: () => _repository.loadAccount(widget.user.uid),
+      onCloudError: (error) => _reportCloudError('load account', error),
     );
-    try {
-      final cloudData = await _repository.loadAccount(widget.user.uid);
-      if (cloudData != null) {
-        final cloudProfile = cloudData['profile'];
-        final cachedProfile = accountData?['profile'];
-        if (cloudProfile is Map<String, dynamic> &&
-            cachedProfile is Map<String, dynamic> &&
-            cloudProfile['photoBytes'] == null) {
-          cloudProfile['photoBytes'] = cachedProfile['photoBytes'];
-        }
-        accountData = cloudData;
-      }
-    } on FirebaseException catch (error) {
-      _reportCloudError('load account', error);
-    }
 
     if (!mounted) return;
     setState(() {
@@ -922,35 +542,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     await _persistCurrentAccount();
   }
 
-  _DailyStats _calculateDailyStats(DateTime date) {
-    final todaySessions = _sessions.where((session) {
-      final completedAt = session.completedAt.toLocal();
-      return completedAt.year == date.year &&
-          completedAt.month == date.month &&
-          completedAt.day == date.day;
-    });
-    var distance = 0.0;
-    var verticalDrop = 0;
-    var maxSpeed = 0.0;
-    for (final session in todaySessions) {
-      distance += session.downhillDistanceKm;
-      verticalDrop += session.verticalDropM;
-      maxSpeed = math.max(maxSpeed, session.maxSpeedKmh).toDouble();
-    }
-    return _DailyStats(
-      dateKey: _dateKey(date),
-      downhillDistanceKm: distance,
-      verticalDropM: verticalDrop,
-      maxSpeedKmh: maxSpeed,
-    );
-  }
-
   void _refreshAccountAggregates() {
     final now = DateTime.now();
-    _todayStats = _calculateDailyStats(now);
-    for (final session in _sessions) {
-      _personalRecords = _personalRecords.include(session);
-    }
+    _todayStats = _SessionDataService.calculateDailyStats(_sessions, now);
+    _personalRecords = _SessionDataService.calculatePersonalRecords(
+      _sessions,
+      _personalRecords,
+    );
   }
 
   Map<String, Object?> _accountDataToJson() => {
@@ -1193,51 +791,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Future<void> _persistCurrentAccount() async {
-    final accountKey = _activeAccountKey;
-    late final Map<String, dynamic> accountData;
-    late final String encoded;
-    try {
-      accountData = sanitizeAccountData(_accountDataToJson());
-      encoded = jsonEncode(accountData);
-    } on Object catch (error, stackTrace) {
-      _setCloudSyncStatus(_CloudSyncStatus.issue);
-      _reportCloudError('save account', error, stackTrace);
-      return;
-    }
-    _memoryAccountStore[accountKey] = encoded;
-    _storageWriteQueue = _storageWriteQueue
-        .then((_) async {
-          final prefs = await _openPreferences();
-          if (prefs == null) return;
-          final accountSaved = await prefs
-              .setString('account_$accountKey', encoded)
-              .timeout(const Duration(seconds: 3));
-          if (!accountSaved) {
-            debugPrint('Account storage did not confirm saving "$accountKey".');
-          }
-        })
-        .catchError((Object error) {
-          if (error is MissingPluginException ||
-              error is PlatformException ||
-              error is TimeoutException) {
-            debugPrint('Could not persist account "$accountKey": $error');
-            return;
-          }
-          Error.throwWithStackTrace(error, StackTrace.current);
-        });
-    final pendingLocalWrite = _storageWriteQueue;
-    final cloudSave = _cloudAccountSaveQueue.then((_) async {
-      try {
-        await pendingLocalWrite;
-      } on Object catch (error, stackTrace) {
+    if (_accountDeletionInProgress) return;
+    await _accountStorage.saveAccount(
+      accountKey: _activeAccountKey,
+      accountData: _accountDataToJson,
+      saveToCloud: _saveAccountToCloud,
+      onError: (error, stackTrace) {
         _setCloudSyncStatus(_CloudSyncStatus.issue);
         _reportCloudError('save account', error, stackTrace);
-        return;
-      }
-      await _saveAccountToCloud(accountData);
-    });
-    _cloudAccountSaveQueue = cloudSave;
-    await cloudSave;
+      },
+    );
   }
 
   Future<void> _saveAccountToCloud(Map<String, Object?> accountData) async {
@@ -1277,7 +840,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool get _shouldTrackLocation =>
       _isRecording ||
       _shareLiveLocationEnabled ||
-      (_isAppInForeground && (_selectedTab == 1 || _selectedTab == 3));
+      (_isAppInForeground &&
+          (_selectedTab == 2 ||
+              (_selectedTab == 0 &&
+                  _selectedHomeSection == _HomeSection.friends)));
 
   bool get _hasRecentGpsFix {
     final timestamp = _lastAcceptedGpsTimestamp;
@@ -1290,6 +856,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground) unawaited(_refreshBattery());
     if (_isAppInForeground) unawaited(_checkForUpdates());
     if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_refreshBackgroundLocationPermission());
@@ -1367,7 +934,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         return;
       }
       final raw = await rootBundle.loadString(asset);
-      final parsed = await parseSkiMapGeoJsonInIsolate(raw);
+      final parsed = await parseSkiMapGeoJsonInIsolate(
+        raw,
+        silvrettaOnly: zone.id == 'ischgl',
+      );
       final mapFeatures = parsed.features;
       final glowPolylines = <Polyline>[];
       final pistePolylines = <Polyline<_MapFeature>>[];
@@ -1392,14 +962,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               color: color,
               strokeWidth: strokeWidth,
               borderStrokeWidth: 0.8,
-              borderColor: _obsidian,
+              borderColor: color == _obsidian ? _ivory : _obsidian,
               hitValue: feature,
             ),
           );
         }
       }
 
-      if (!mounted) return;
+      if (!mounted || zone.id != _selectedZone.id) return;
       setState(() {
         _pisteCount = parsed.pisteCount;
         _liftCount = parsed.liftCount;
@@ -1417,10 +987,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       });
       unawaited(_refreshMapLibreSources());
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || zone.id != _selectedZone.id) return;
       setState(() {
+        _pisteCount = 0;
+        _liftCount = 0;
+        _mapFeatures = [];
+        _mapGlowPolylines = [];
+        _mapPolylines = [];
+        _selectedMapFeature = null;
+        _selectedMapPolylines = [];
         _osmStatus = 'GeoJSON check: $e';
       });
+      unawaited(_refreshMapLibreSources());
     }
   }
 
@@ -1444,7 +1022,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     await _loadZoneGeoJson(zone);
     _publishLiveMapSnapshot();
     _moveMapLibreCamera(zone.center, zone.zoom);
-    if (_selectedTab == 1 && (!_useMapLibre || _mapLibreFailed)) {
+    if (_selectedTab == 2 && (!_useMapLibre || _mapLibreFailed)) {
       _mapController.move(zone.center, zone.zoom);
     }
     if (_shouldTrackLocation) unawaited(_ensureLocationTracking());
@@ -1534,7 +1112,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   String get _mapLibreStyleString {
     if (!_useSatelliteMap) {
-      return 'https://tiles.openfreemap.org/styles/dark';
+      return 'https://tiles.openfreemap.org/styles/liberty';
     }
     return jsonEncode(<String, Object>{
       'version': 8,
@@ -1562,12 +1140,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _toggleMapStyle() {
     if (_mapLibreFailed || !_useMapLibre) {
-      setState(() {
-        _mapLibreFailed = false;
-        _useMapLibre = true;
-        _mapLibreStyleReady = false;
-        _mapLibreController = null;
-      });
+      setState(() => _useSatelliteMap = !_useSatelliteMap);
       return;
     }
 
@@ -1601,26 +1174,107 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Map<String, dynamic> _skiMapGeoJson() => _geoJsonFeatureCollection([
     for (final feature in _mapFeatures)
-      <String, dynamic>{
-        'type': 'Feature',
-        'id': feature.id,
-        'properties': <String, dynamic>{
-          'featureId': feature.id,
-          'color': feature.isLift
-              ? '#D8B978'
-              : '#${_colorForDifficulty(feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
+      for (var index = 0; index < feature.segments.length; index++)
+        <String, dynamic>{
+          'type': 'Feature',
+          'id': '${feature.id}|$index',
+          'properties': <String, dynamic>{
+            'featureId': feature.id,
+            'color': feature.isLift
+                ? '#D8B978'
+                : '#${_colorForDifficulty(feature.segmentDifficulties[index] ?? feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
+            'outline':
+                !feature.isLift &&
+                    _colorForDifficulty(
+                          feature.segmentDifficulties[index] ??
+                              feature.difficulty,
+                        ) ==
+                        _obsidian
+                ? '#F6F8FB'
+                : '#101520',
+          },
+          'geometry': <String, dynamic>{
+            'type': 'LineString',
+            'coordinates': [
+              for (final point in feature.segments[index])
+                [point.longitude, point.latitude],
+            ],
+          },
         },
-        'geometry': <String, dynamic>{
-          'type': 'MultiLineString',
-          'coordinates': [
-            for (final segment in feature.segments)
-              [
-                for (final point in segment) [point.longitude, point.latitude],
-              ],
-          ],
-        },
-      },
   ]);
+
+  Map<String, dynamic> _skiLabelGeoJson() => _geoJsonFeatureCollection([
+    for (final feature in _mapFeatures)
+      if (!feature.isLift &&
+          (feature.numberRef != null ||
+              feature.name?.trim().isNotEmpty == true))
+        if (skiMapLabelPosition(feature) case final position?)
+          <String, dynamic>{
+            'type': 'Feature',
+            'id': feature.id,
+            'properties': {'label': feature.numberRef ?? feature.name!.trim()},
+            'geometry': {
+              'type': 'Point',
+              'coordinates': [position.longitude, position.latitude],
+            },
+          },
+  ]);
+
+  List<Marker> _skiLabelMarkers(MapCamera camera) {
+    if (camera.zoom < 12.5) return const [];
+    final markers = <Marker>[];
+    final occupied = <Rect>[];
+    for (final feature in sortSkiMapFeatures(_mapFeatures)) {
+      if (feature.isLift) continue;
+      final label = feature.numberRef ?? feature.name?.trim();
+      if (label == null || label.isEmpty) continue;
+      final position = skiMapLabelPosition(feature);
+      if (position == null) continue;
+      final projected = camera.project(position);
+      final width = math.min(100.0, math.max(24.0, label.length * 7.0 + 8));
+      final bounds = Rect.fromCenter(
+        center: Offset(projected.x, projected.y),
+        width: width + 6,
+        height: 24,
+      );
+      if (occupied.any(bounds.overlaps)) continue;
+      occupied.add(bounds);
+      markers.add(
+        Marker(
+          point: position,
+          width: width,
+          height: 24,
+          child: IgnorePointer(
+            child: Center(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: _obsidian.withValues(alpha: 0.8),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1,
+                  ),
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: _ivory,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return markers;
+  }
 
   Map<String, dynamic> _highlightGeoJson() {
     final feature = _selectedMapFeature;
@@ -1749,8 +1403,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         return;
       }
       if (layerId != 'ski-pistes') return;
+      final segmentId = id.toString();
+      final separator = segmentId.lastIndexOf('|');
+      final featureId = separator < 0
+          ? segmentId
+          : segmentId.substring(0, separator);
       for (final feature in _mapFeatures) {
-        if (feature.id == id) {
+        if (feature.id == featureId) {
           _selectMapFeature(feature);
           return;
         }
@@ -1768,6 +1427,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreLayersInstalling = true;
     try {
       await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
+      await controller.addGeoJsonSource('ski-label-source', _skiLabelGeoJson());
       await controller.addGeoJsonSource(
         'highlight-source',
         _highlightGeoJson(),
@@ -1779,6 +1439,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       await controller.addGeoJsonSource(
         'track-source',
         _trackGeoJson(_liveMapSnapshot.value),
+      );
+      await controller.addLineLayer(
+        'ski-source',
+        'ski-pistes-outline',
+        const maplibre.LineLayerProperties(
+          lineColor: ['get', 'outline'],
+          lineWidth: 5.2,
+          lineOpacity: 0.8,
+        ),
+        enableInteraction: false,
       );
       await controller.addLineLayer(
         'ski-source',
@@ -1797,6 +1467,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           lineWidth: 7,
           lineOpacity: 1,
         ),
+        enableInteraction: false,
+      );
+      await controller.addSymbolLayer(
+        'ski-label-source',
+        'ski-labels',
+        const maplibre.SymbolLayerProperties(
+          textField: ['get', 'label'],
+          textFont: ['Noto Sans Regular'],
+          textSize: 11,
+          textColor: '#F6F8FB',
+          textHaloColor: '#101520',
+          textHaloWidth: 1.5,
+          textAllowOverlap: false,
+        ),
+        minzoom: 12.5,
         enableInteraction: false,
       );
       await controller.addLineLayer(
@@ -1938,6 +1623,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (includeMap) {
         await controller.setGeoJsonSource('ski-source', _skiMapGeoJson());
         await controller.setGeoJsonSource(
+          'ski-label-source',
+          _skiLabelGeoJson(),
+        );
+        await controller.setGeoJsonSource(
           'highlight-source',
           _highlightGeoJson(),
         );
@@ -2007,7 +1696,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void _toggleRecording() {
     if (_isRecording) {
       _sessionTimer?.cancel();
+      _recordingWeatherGeneration++;
       if (_elapsedSeconds > 0) {
+        final points = _sessionRecording.snapshot();
+        final estimates = SessionEstimates.fromPoints(points);
         _sessions.insert(
           0,
           _SkiSession(
@@ -2019,6 +1711,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             liftsTaken: _liftsTaken,
             downhillDistanceKm: _downhillDistanceKm,
             trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
+            totalDistanceKm: _totalDistanceKm,
+            historyPoints: points,
+            runs: estimates.runs,
+            downhillSeconds: estimates.downhillSeconds,
+            movingSeconds: estimates.movingSeconds,
+            weather: _recordingWeather,
             resortId: (_recordingZone ?? _selectedZone).id,
             zoneName: (_recordingZone ?? _selectedZone).name,
           ),
@@ -2056,12 +1754,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _currentTrackPoints
         ..clear()
         ..addAll(_currentPosition == null ? [] : [_currentPosition!]);
+      _sessionRecording.start(DateTime.now());
     });
+    final weatherGeneration = ++_recordingWeatherGeneration;
+    _recordingWeather = null;
+    unawaited(_fetchRecordingWeather(_selectedZone, weatherGeneration));
     _publishLiveMapSnapshot();
 
     unawaited(_ensureLocationTracking());
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_selectedTab == 0) {
+      if (_selectedTab == 1) {
         setState(_advanceSessionClock);
       } else {
         _advanceSessionClock();
@@ -2134,7 +1836,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Future<bool> _saveLiveLocationOptIn(bool enabled) async {
-    final preferences = await _openPreferences();
+    final preferences = await _accountStorage.openPreferences();
     if (preferences == null) return false;
     try {
       return await preferences.setBool(
@@ -2148,7 +1850,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Future<void> _saveBackgroundLocationPrompted() async {
-    final preferences = await _openPreferences();
+    final preferences = await _accountStorage.openPreferences();
     if (preferences == null) return;
     try {
       await preferences.setBool(_backgroundLocationPromptPreferenceKey, true);
@@ -2188,8 +1890,52 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _advanceSessionClock() {
     _elapsedSeconds++;
-    if (_elapsedSeconds % 25 == 0 && _batteryPercentNotifier.value > 1) {
-      _batteryPercentNotifier.value--;
+  }
+
+  Future<void> _fetchRecordingWeather(_SkiZone zone, int generation) async {
+    try {
+      final weather = await const WeatherService().fetch(
+        zone.center.latitude,
+        zone.center.longitude,
+      );
+      if (mounted &&
+          _isRecording &&
+          generation == _recordingWeatherGeneration) {
+        _recordingWeather = weather;
+      }
+    } on Exception catch (error) {
+      debugPrint('Session weather unavailable: $error');
+    }
+  }
+
+  Future<void> _refreshBattery() async {
+    try {
+      if (kIsWeb &&
+          await _battery.batteryState.timeout(const Duration(seconds: 5)) ==
+              BatteryState.unknown) {
+        if (mounted) _batteryPercentNotifier.value = null;
+        return;
+      }
+      final level = await _battery.batteryLevel.timeout(
+        const Duration(seconds: 5),
+      );
+      if (mounted) {
+        _batteryPercentNotifier.value = level >= 0 && level <= 100
+            ? level
+            : null;
+      }
+    } on PlatformException catch (error) {
+      debugPrint('Battery unavailable: $error');
+      if (mounted) _batteryPercentNotifier.value = null;
+    } on MissingPluginException catch (error) {
+      debugPrint('Battery unavailable: $error');
+      if (mounted) _batteryPercentNotifier.value = null;
+    } on TimeoutException catch (error) {
+      debugPrint('Battery unavailable: $error');
+      if (mounted) _batteryPercentNotifier.value = null;
+    } on UnsupportedError catch (error) {
+      debugPrint('Battery unavailable: $error');
+      if (mounted) _batteryPercentNotifier.value = null;
     }
   }
 
@@ -2438,6 +2184,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         altitudeM: altitudeM,
         headingDegrees: headingDegrees,
       );
+      _sessionRecording.record(
+        isRecording: _isRecording,
+        position: position,
+        altitudeM: altitudeM,
+        speedKmh: 0,
+      );
       if (_shareLiveLocationEnabled) {
         unawaited(
           _publishCloudLocation(
@@ -2465,6 +2217,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       altitudeM: altitudeM,
       headingDegrees: headingDegrees,
     );
+    if (previousPosition == null ||
+        (movementMeters >= 2 && movementMeters <= 500)) {
+      _sessionRecording.record(
+        isRecording: _isRecording,
+        position: position,
+        altitudeM: altitudeM,
+        speedKmh: speedKmh,
+      );
+    }
     if (_shareLiveLocationEnabled) {
       unawaited(
         _publishCloudLocation(
@@ -2571,7 +2332,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _lastPresencePublishedAt = now;
     _lastPresencePublishedPosition = point;
 
-    final today = _calculateDailyStats(now);
+    final today = _SessionDataService.calculateDailyStats(_sessions, now);
     final currentStats = <String, Object?>{
       'dateKey': _dateKey(now),
       'downhillDistanceKm':
@@ -2653,12 +2414,133 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
+  Widget _buildAccountTab() => ListView(
+    padding: const EdgeInsets.fromLTRB(20, 24, 20, 112),
+    children: [
+      Text('Account', style: Theme.of(context).textTheme.headlineSmall),
+      ListTile(
+        title: Text(_profileUsername),
+        subtitle: Text(widget.user.email ?? ''),
+      ),
+      ListTile(
+        leading: const Icon(Icons.manage_accounts_outlined),
+        title: const Text('Profile and settings'),
+        onTap: _accountDeletionInProgress || _accountDeletionBusy
+            ? null
+            : _showMyAccount,
+      ),
+      ListTile(
+        leading: const Icon(Icons.logout),
+        title: const Text('Sign out'),
+        onTap: _accountDeletionBusy ? null : _signOut,
+      ),
+      ListTile(
+        leading: const Icon(
+          Icons.delete_forever_outlined,
+          color: Colors.redAccent,
+        ),
+        title: const Text(
+          'Delete Account',
+          style: TextStyle(color: Colors.redAccent),
+        ),
+        onTap: _accountDeletionBusy ? null : _deleteAccount,
+      ),
+      const Text(
+        'Deleting your account removes your accessible data. Friend references and sent invitations stored under other accounts cannot be removed by this app.',
+        style: TextStyle(color: Colors.white70),
+      ),
+    ],
+  );
+
+  Future<void> _deleteAccount() async {
+    if (_accountDeletionBusy) return;
+    final controller = TextEditingController();
+    final password = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete Account?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Your accessible account data and login will be deleted. Friend references and sent invitations in other accounts may remain. This cannot be undone. Enter your password to continue.',
+            ),
+            TextField(
+              controller: controller,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Password'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Delete Account'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (password == null || !mounted) return;
+    setState(() => _accountDeletionBusy = true);
+    try {
+      await _accountLoadFuture;
+      final email = widget.user.email;
+      if (email == null || email.isEmpty) {
+        throw StateError(
+          'This account has no email address for reauthentication.',
+        );
+      }
+      await widget.user.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: email, password: password),
+      );
+      if (!mounted) return;
+      setState(() {
+        _accountDeletionInProgress = true;
+        _selectedTab = 0;
+        _selectedHomeSection = _HomeSection.account;
+      });
+      _sessionTimer?.cancel();
+      _isRecording = false;
+      _shareLiveLocationEnabled = false;
+      _liveLocationHeartbeatTimer?.cancel();
+      _stopLocationTracking();
+      await _presenceWriteQueue;
+      await _accountStorage.clearAccount(
+        _activeAccountKey,
+        preferenceKeys: [
+          _liveLocationOptInPreferenceKey,
+          _backgroundLocationPromptPreferenceKey,
+        ],
+      );
+      await _repository.deleteOwnedData(widget.user.uid);
+      await widget.user.delete();
+    } on Object catch (error, stackTrace) {
+      debugPrint('Account deletion failed: $error\n$stackTrace');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Account deletion incomplete: $error. Retry or sign out; some data may already have been deleted.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _accountDeletionBusy = false);
+    }
+  }
+
   void _updateLocationState(
     VoidCallback update, {
     bool publishMapSnapshot = true,
   }) {
     if (!mounted) return;
-    if (_selectedTab == 0 || _selectedTab == 3) {
+    if (_selectedTab == 0 || _selectedTab == 1) {
       setState(update);
     } else {
       update();
@@ -2692,6 +2574,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_authStateSubscription?.cancel());
     _sessionTimer?.cancel();
+    _batteryTimer?.cancel();
+    unawaited(_batterySubscription?.cancel());
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
     _friendPresenceExpiryTimer?.cancel();
@@ -2725,24 +2609,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   String _formatSessionDate(DateTime dateTime) {
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
     final date = dateTime.toLocal();
     final hour = date.hour.toString().padLeft(2, '0');
     final minute = date.minute.toString().padLeft(2, '0');
-    return '${date.day} ${months[date.month - 1]} ${date.year} • $hour:$minute';
+    return '${date.day} ${_months[date.month - 1]} ${date.year} • $hour:$minute';
   }
 
   void _showSessionDetail(_SkiSession session) {
@@ -2797,7 +2667,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     _isCheckingForUpdates = true;
     try {
-      final preferences = await _openPreferences();
+      final preferences = await _accountStorage.openPreferences();
       if (!mounted) return;
 
       final now = DateTime.now();
@@ -3034,9 +2904,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _centerOnFriend(_Friend friend) {
-    final changingTab = _selectedTab != 1;
+    final changingTab = _selectedTab != 2;
     if (changingTab) {
-      setState(() => _selectedTab = 1);
+      setState(() => _selectedTab = 2);
       unawaited(_ensureLocationTracking());
     }
     if (_useMapLibre && !_mapLibreFailed) {
@@ -3057,8 +2927,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _navigateToFriend(_Friend friend) {
-    if (_selectedTab != 1) {
-      setState(() => _selectedTab = 1);
+    if (_selectedTab != 2) {
+      setState(() => _selectedTab = 2);
       unawaited(_ensureLocationTracking());
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _startNavigation(friend.position, friend.username);
@@ -3818,7 +3688,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'FRIENDS',
+                            'HOME',
                             style: TextStyle(
                               color: _ivory,
                               fontSize: 18,
@@ -3828,7 +3698,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                           ),
                           SizedBox(height: 4),
                           Text(
-                            'Today on Snow',
+                            'Friends · Today on Snow',
                             style: TextStyle(color: _mutedSlate, fontSize: 12),
                           ),
                         ],
@@ -4458,6 +4328,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     },
                   ),
                   children: [
+                    TileLayer(
+                      urlTemplate: _useSatelliteMap
+                          ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+                          : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      userAgentPackageName:
+                          'com.example.flutter_application_ski',
+                    ),
                     PolylineLayer(
                       polylines: _mapGlowPolylines,
                       simplificationTolerance: 0.8,
@@ -4474,6 +4351,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     PolylineLayer<_MapFeature>(
                       polylines: _selectedMapPolylines,
                       simplificationTolerance: 0.8,
+                    ),
+                    Builder(
+                      builder: (context) => MarkerLayer(
+                        markers: _skiLabelMarkers(MapCamera.of(context)),
+                      ),
                     ),
                     Positioned.fill(
                       child: ValueListenableBuilder<_LiveMapSnapshot>(
@@ -4598,17 +4480,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   ),
                 ),
                 _MapActionChip(
-                  icon: _mapLibreFailed
-                      ? Icons.refresh
-                      : _useSatelliteMap
+                  icon: _useSatelliteMap
                       ? Icons.satellite_alt
-                      : Icons.nightlight_round,
-                  label: _mapLibreFailed
-                      ? 'Retry map'
-                      : _useSatelliteMap
-                      ? 'Satellite'
-                      : 'Dark',
-                  active: _useSatelliteMap && !_mapLibreFailed,
+                      : Icons.map_outlined,
+                  label: _useSatelliteMap ? 'Satellite' : 'Light',
+                  active: _useSatelliteMap,
                   onTap: _toggleMapStyle,
                 ),
               ],
@@ -4687,7 +4563,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 children: [
                   _LegendItem(color: _easyBlue, label: 'Easy'),
                   _LegendItem(color: _intermediateCoral, label: 'Interm.'),
-                  _LegendItem(color: _ivory, label: 'Hard'),
+                  _LegendItem(color: _obsidian, label: 'Hard'),
                   _LegendItem(color: _champagne, label: 'Lifts'),
                 ],
               ),
@@ -4695,6 +4571,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
           Positioned(
             left: 16,
+            right: 16,
             bottom: 78,
             child: DecoratedBox(
               decoration: BoxDecoration(
@@ -4704,7 +4581,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 child: Text(
-                  '© OpenStreetMap contributors · ${_useSatelliteMap ? 'imagery © Esri' : 'map © OpenFreeMap'}',
+                  '© OpenStreetMap contributors${_useSatelliteMap ? ' · imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community' : (_useMapLibre && !_mapLibreFailed ? ' · © OpenMapTiles · OpenFreeMap' : '')}',
                   style: const TextStyle(color: _ivory, fontSize: 9),
                 ),
               ),
@@ -4715,11 +4592,109 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  Widget _buildHomeTab() => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        child: SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<_HomeSection>(
+            segments: const [
+              ButtonSegment(
+                value: _HomeSection.friends,
+                label: Text('Friends'),
+              ),
+              ButtonSegment(
+                value: _HomeSection.weather,
+                label: Text('Weather'),
+              ),
+              ButtonSegment(
+                value: _HomeSection.account,
+                label: Text('Account'),
+              ),
+            ],
+            selected: {_selectedHomeSection},
+            showSelectedIcon: false,
+            style: ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              padding: const WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 6),
+              ),
+              backgroundColor: WidgetStateProperty.resolveWith(
+                (states) => states.contains(WidgetState.selected)
+                    ? _champagne
+                    : _slatePanel,
+              ),
+              foregroundColor: WidgetStateProperty.resolveWith(
+                (states) =>
+                    states.contains(WidgetState.selected) ? _obsidian : _ivory,
+              ),
+              side: const WidgetStatePropertyAll(BorderSide(color: _champagne)),
+            ),
+            onSelectionChanged:
+                _accountDeletionInProgress || _accountDeletionBusy
+                ? null
+                : (selection) {
+                    if (selection.single == _selectedHomeSection) return;
+                    setState(() => _selectedHomeSection = selection.single);
+                    if (_shouldTrackLocation) {
+                      unawaited(_ensureLocationTracking());
+                    } else {
+                      _stopLocationTracking();
+                    }
+                  },
+          ),
+        ),
+      ),
+      Expanded(
+        child: switch (_selectedHomeSection) {
+          _HomeSection.friends => _buildFriendsTab(),
+          _HomeSection.weather => WeatherScreen(
+            name: _selectedZone.name,
+            latitude: _selectedZone.center.latitude,
+            longitude: _selectedZone.center.longitude,
+          ),
+          _HomeSection.account => _buildAccountTab(),
+        },
+      ),
+    ],
+  );
+
   Widget _buildAnimatedNonMapTab() {
     final tab = switch (_selectedTab) {
-      0 => _buildDashboardTab(),
-      2 => _buildHistoryTab(),
-      _ => _buildFriendsTab(),
+      0 => _buildHomeTab(),
+      1 => _buildDashboardTab(),
+      3 =>
+        _sessions.isEmpty
+            ? _buildHistoryTab()
+            : HistoryScreen(
+                sessions: _sessions
+                    .map(
+                      (session) => HistorySession(
+                        id: session.completedAt
+                            .toUtc()
+                            .microsecondsSinceEpoch
+                            .toString(),
+                        name: session.zoneName,
+                        dateLabel: _formatSessionDate(session.completedAt),
+                        durationLabel: _formatDuration(session.durationSeconds),
+                        distanceKm: session.totalDistanceKm,
+                        downhillDistanceKm: session.downhillDistanceKm,
+                        verticalDropM: session.verticalDropM,
+                        averageSpeedKmh: session.averageSpeedKmh,
+                        maxSpeedKmh: session.maxSpeedKmh,
+                        route: session.trackPoints,
+                        samples: session.historyPoints,
+                        runs: session.runs,
+                        downhillSeconds: session.downhillSeconds,
+                        movingSeconds: session.movingSeconds,
+                        weather: session.weather,
+                        onDetails: () => _showSessionDetail(session),
+                      ),
+                    )
+                    .toList(),
+              ),
+      _ => const SizedBox.shrink(),
     };
     return DecoratedBox(
       decoration: const BoxDecoration(
@@ -4830,10 +4805,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     color: _champagne,
                   ),
                   const SizedBox(width: 4),
-                  ValueListenableBuilder<int>(
+                  ValueListenableBuilder<int?>(
                     valueListenable: _batteryPercentNotifier,
                     builder: (context, batteryPercent, child) => Text(
-                      '$batteryPercent%',
+                      batteryPercent == null ? '--' : '$batteryPercent%',
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
@@ -4846,18 +4821,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
             ),
           ),
-          IconButton(
-            tooltip: 'My Account',
-            onPressed: _showMyAccount,
-            icon: const Icon(Icons.account_circle_outlined, color: _champagne),
-          ),
           const SizedBox(width: 8),
         ],
       ),
-      body: _selectedTab == 1 ? _buildMapTab() : _buildAnimatedNonMapTab(),
+      body: _selectedTab == 2 ? _buildMapTab() : _buildAnimatedNonMapTab(),
       bottomNavigationBar: _FloatingPillNavigationBar(
         selectedIndex: _selectedTab,
         destinations: const [
+          _PillNavItem(
+            icon: Icons.home_outlined,
+            selectedIcon: Icons.home,
+            label: 'Home',
+          ),
           _PillNavItem(
             icon: Icons.speed_outlined,
             selectedIcon: Icons.speed,
@@ -4866,20 +4841,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           _PillNavItem(
             icon: Icons.map_outlined,
             selectedIcon: Icons.map,
-            label: 'Ischgl Map',
+            label: 'Map',
           ),
           _PillNavItem(
             icon: Icons.history_outlined,
             selectedIcon: Icons.history,
             label: 'History',
           ),
-          _PillNavItem(
-            icon: Icons.people_outline,
-            selectedIcon: Icons.people,
-            label: 'Friends',
-          ),
         ],
         onSelected: (index) {
+          if (_accountDeletionInProgress || _accountDeletionBusy) return;
           if (index == _selectedTab) return;
           unawaited(HapticFeedback.selectionClick());
           setState(() {
@@ -4894,18 +4865,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       ),
     );
   }
-}
-
-class _PillNavItem {
-  final IconData icon;
-  final IconData selectedIcon;
-  final String label;
-
-  const _PillNavItem({
-    required this.icon,
-    required this.selectedIcon,
-    required this.label,
-  });
 }
 
 class _FloatingPillNavigationBar extends StatelessWidget {
@@ -5182,18 +5141,6 @@ class _MapActionChip extends StatelessWidget {
 }
 
 class _AlpineAvatar extends StatelessWidget {
-  static const _avatarColors = [
-    Color(0xFF31566A),
-    Color(0xFF66543B),
-    Color(0xFF554A70),
-    Color(0xFF3B5E52),
-  ];
-  static const _avatarIcons = [
-    Icons.downhill_skiing,
-    Icons.landscape,
-    Icons.snowboarding,
-  ];
-
   final String username;
   final int avatarIndex;
   final Uint8List? photoBytes;
@@ -6949,7 +6896,6 @@ InputDecoration _accountInputDecoration(String label, IconData icon) =>
     );
 
 class _AlpineReliefPainter extends CustomPainter {
-  static const double _step = 38;
   static final Paint _ridgePaint = Paint()
     ..style = PaintingStyle.stroke
     ..strokeWidth = 1.1
@@ -6976,7 +6922,11 @@ class _AlpineReliefPainter extends CustomPainter {
   static void _cachePaths(Size size) {
     final ridgePaths = <ui.Path>[];
     final secondaryRidgePaths = <ui.Path>[];
-    for (double y = -_step; y <= size.height + _step; y += _step) {
+    for (
+      double y = -_reliefStep;
+      y <= size.height + _reliefStep;
+      y += _reliefStep
+    ) {
       final path = ui.Path();
       final secondaryPath = ui.Path();
       for (double x = 0; x <= size.width; x += 16) {
@@ -6988,10 +6938,10 @@ class _AlpineReliefPainter extends CustomPainter {
             math.cos((x * 0.022) + (y * 0.011)) * 5;
         if (x == 0) {
           path.moveTo(x, y + wave);
-          secondaryPath.moveTo(x, y + _step / 2 + secondaryWave);
+          secondaryPath.moveTo(x, y + _reliefStep / 2 + secondaryWave);
         } else {
           path.lineTo(x, y + wave);
-          secondaryPath.lineTo(x, y + _step / 2 + secondaryWave);
+          secondaryPath.lineTo(x, y + _reliefStep / 2 + secondaryWave);
         }
       }
       ridgePaths.add(path);
@@ -7023,6 +6973,9 @@ class _LegendItem extends StatelessWidget {
           decoration: BoxDecoration(
             color: color,
             borderRadius: BorderRadius.circular(2),
+            border: color == _obsidian
+                ? Border.all(color: _ivory, width: 0.7)
+                : null,
           ),
         ),
         const SizedBox(width: 6),
