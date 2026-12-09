@@ -7,6 +7,9 @@ class _SkiZone {
   final String description;
   final LatLng center;
   final double zoom;
+  final LatLng weatherPoint;
+  final int weatherElevationM;
+  final String weatherLocation;
   final String? geoJsonAsset;
 
   const _SkiZone({
@@ -16,12 +19,16 @@ class _SkiZone {
     required this.description,
     required this.center,
     required this.zoom,
+    required this.weatherPoint,
+    required this.weatherElevationM,
+    required this.weatherLocation,
     this.geoJsonAsset,
   });
 }
 
 class _SkiSession {
   final DateTime completedAt;
+  final DateTime? startedAt;
   final String resortId;
   final String zoneName;
   final int durationSeconds;
@@ -37,6 +44,7 @@ class _SkiSession {
   final int? downhillSeconds;
   final int? movingSeconds;
   final WeatherSnapshot? weather;
+  final List<SkiActivitySegment> activitySegments;
 
   const _SkiSession({
     required this.completedAt,
@@ -49,16 +57,19 @@ class _SkiSession {
     required this.liftsTaken,
     required this.downhillDistanceKm,
     required this.trackPoints,
+    this.startedAt,
     this.totalDistanceKm,
     this.historyPoints = const [],
     this.runs,
     this.downhillSeconds,
     this.movingSeconds,
     this.weather,
+    this.activitySegments = const [],
   });
 
   Map<String, Object?> toJson() => {
     'completedAt': completedAt.toIso8601String(),
+    if (startedAt != null) 'startedAt': startedAt!.toIso8601String(),
     'resortId': resortId,
     'zoneName': zoneName,
     'durationSeconds': durationSeconds,
@@ -72,6 +83,10 @@ class _SkiSession {
     if (downhillSeconds != null) 'downhillSeconds': downhillSeconds,
     if (movingSeconds != null) 'movingSeconds': movingSeconds,
     if (weather != null) 'weather': weather!.toJson(),
+    if (activitySegments.isNotEmpty)
+      'activitySegments': activitySegments
+          .map((segment) => segment.toJson())
+          .toList(growable: false),
     if (historyPoints.isNotEmpty)
       'historyPointsGzip': encodeHistoryPoints(historyPoints),
     'trackPoints': trackPoints
@@ -87,6 +102,9 @@ class _SkiSession {
     if (completedAt == null) return null;
     return _SkiSession(
       completedAt: completedAt,
+      startedAt: value['startedAt'] is String
+          ? DateTime.tryParse(value['startedAt'] as String)
+          : null,
       resortId: value['resortId'] is String
           ? value['resortId'] as String
           : 'ischgl',
@@ -114,6 +132,12 @@ class _SkiSession {
           ? (value['movingSeconds'] as num).toInt()
           : null,
       weather: WeatherSnapshot.fromJson(value['weather']),
+      activitySegments: value['activitySegments'] is List
+          ? (value['activitySegments'] as List)
+                .map(SkiActivitySegment.fromJson)
+                .whereType<SkiActivitySegment>()
+                .toList()
+          : const [],
     );
   }
 }
@@ -205,6 +229,7 @@ class _DailyStats {
 class _PersonalRecords {
   final double bestAverageSpeedKmh;
   final double bestMaxSpeedKmh;
+  final double longestRunDistanceKm;
   final int greatestVerticalDropM;
   final int mostLiftsTaken;
   final double longestDownhillDistanceKm;
@@ -212,6 +237,7 @@ class _PersonalRecords {
   const _PersonalRecords({
     required this.bestAverageSpeedKmh,
     required this.bestMaxSpeedKmh,
+    required this.longestRunDistanceKm,
     required this.greatestVerticalDropM,
     required this.mostLiftsTaken,
     required this.longestDownhillDistanceKm,
@@ -220,29 +246,55 @@ class _PersonalRecords {
   static const empty = _PersonalRecords(
     bestAverageSpeedKmh: 0,
     bestMaxSpeedKmh: 0,
+    longestRunDistanceKm: 0,
     greatestVerticalDropM: 0,
     mostLiftsTaken: 0,
     longestDownhillDistanceKm: 0,
   );
 
-  _PersonalRecords include(_SkiSession session) => _PersonalRecords(
-    bestAverageSpeedKmh: math
-        .max(bestAverageSpeedKmh, session.averageSpeedKmh)
-        .toDouble(),
-    bestMaxSpeedKmh: math.max(bestMaxSpeedKmh, session.maxSpeedKmh).toDouble(),
-    greatestVerticalDropM: math.max(
-      greatestVerticalDropM,
-      session.verticalDropM,
-    ),
-    mostLiftsTaken: math.max(mostLiftsTaken, session.liftsTaken),
-    longestDownhillDistanceKm: math
-        .max(longestDownhillDistanceKm, session.downhillDistanceKm)
-        .toDouble(),
+  _PersonalRecords include(_SkiSession session) {
+    final downhillSegments = session.activitySegments.where(
+      (segment) => segment.type == SkiActivityType.downhill,
+    );
+    final longestSessionRun = downhillSegments.isEmpty
+        ? session.downhillDistanceKm
+        : downhillSegments
+              .map((segment) => segment.distanceKm)
+              .fold<double>(0, math.max);
+    return _PersonalRecords(
+      bestAverageSpeedKmh: math
+          .max(bestAverageSpeedKmh, session.averageSpeedKmh)
+          .toDouble(),
+      bestMaxSpeedKmh: math
+          .max(bestMaxSpeedKmh, session.maxSpeedKmh)
+          .toDouble(),
+      longestRunDistanceKm: math
+          .max(longestRunDistanceKm, longestSessionRun)
+          .toDouble(),
+      greatestVerticalDropM: math.max(
+        greatestVerticalDropM,
+        session.verticalDropM,
+      ),
+      mostLiftsTaken: math.max(mostLiftsTaken, session.liftsTaken),
+      longestDownhillDistanceKm: math
+          .max(longestDownhillDistanceKm, session.downhillDistanceKm)
+          .toDouble(),
+    );
+  }
+
+  _PersonalRecords includeVerticalDay(int verticalMeters) => _PersonalRecords(
+    bestAverageSpeedKmh: bestAverageSpeedKmh,
+    bestMaxSpeedKmh: bestMaxSpeedKmh,
+    longestRunDistanceKm: longestRunDistanceKm,
+    greatestVerticalDropM: math.max(greatestVerticalDropM, verticalMeters),
+    mostLiftsTaken: mostLiftsTaken,
+    longestDownhillDistanceKm: longestDownhillDistanceKm,
   );
 
   Map<String, Object?> toJson() => {
     'bestAverageSpeedKmh': bestAverageSpeedKmh,
     'bestMaxSpeedKmh': bestMaxSpeedKmh,
+    'longestRunDistanceKm': longestRunDistanceKm,
     'greatestVerticalDropM': greatestVerticalDropM,
     'mostLiftsTaken': mostLiftsTaken,
     'longestDownhillDistanceKm': longestDownhillDistanceKm,
@@ -253,6 +305,9 @@ class _PersonalRecords {
     return _PersonalRecords(
       bestAverageSpeedKmh: _jsonDouble(value['bestAverageSpeedKmh']),
       bestMaxSpeedKmh: _jsonDouble(value['bestMaxSpeedKmh']),
+      longestRunDistanceKm: value['longestRunDistanceKm'] is num
+          ? _jsonDouble(value['longestRunDistanceKm'])
+          : _jsonDouble(value['longestDownhillDistanceKm']),
       greatestVerticalDropM: _jsonInt(value['greatestVerticalDropM']),
       mostLiftsTaken: _jsonInt(value['mostLiftsTaken']),
       longestDownhillDistanceKm: _jsonDouble(
@@ -285,14 +340,16 @@ class _LeaderboardEntry {
 class _LiveMapSnapshot {
   final LatLng? position;
   final double? accuracyM;
-  final List<LatLng> trackPoints;
+  final List<List<LatLng>> trackSegments;
+  final int trackRevision;
   final String locationStatus;
   final bool hasRealGpsFix;
 
   const _LiveMapSnapshot({
     required this.position,
     required this.accuracyM,
-    required this.trackPoints,
+    required this.trackSegments,
+    required this.trackRevision,
     required this.locationStatus,
     required this.hasRealGpsFix,
   });

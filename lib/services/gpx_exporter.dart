@@ -14,9 +14,11 @@ class GpxExporter {
   String fromRoute({required String name, required List<LatLng> route}) {
     if (route.isEmpty) throw ArgumentError('At least one point is required.');
     final xml = _start(name);
+    xml.write('<trkseg>\n');
     for (final position in route) {
       _writePoint(xml, position);
     }
+    xml.write('</trkseg>\n');
     return _finish(xml);
   }
 
@@ -32,13 +34,17 @@ class GpxExporter {
       );
     }
     final xml = _start(name);
-    for (final point in points) {
-      _writePoint(
-        xml,
-        point.position,
-        altitude: point.altitude,
-        time: point.time,
-      );
+    for (final segment in splitHistoryTrack(points)) {
+      xml.write('<trkseg>\n');
+      for (final point in segment) {
+        _writePoint(
+          xml,
+          point.position,
+          altitude: point.altitude,
+          time: point.time,
+        );
+      }
+      xml.write('</trkseg>\n');
     }
     return _finish(xml);
   }
@@ -50,12 +56,12 @@ StringBuffer _start(String name) {
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     '<gpx version="1.1" creator="Krvr" '
     'xmlns="http://www.topografix.com/GPX/1/1">\n'
-    '<trk><name>${const HtmlEscape().convert(name)}</name><trkseg>\n',
+    '<trk><name>${const HtmlEscape().convert(name)}</name>\n',
   );
 }
 
 String _finish(StringBuffer xml) {
-  xml.write('</trkseg></trk></gpx>\n');
+  xml.write('</trk></gpx>\n');
   return xml.toString();
 }
 

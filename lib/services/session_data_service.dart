@@ -37,8 +37,19 @@ class _SessionDataService {
     _PersonalRecords initialRecords,
   ) {
     var records = initialRecords;
+    final verticalByDay = <String, int>{};
     for (final session in sessions) {
       records = records.include(session);
+      final completedAt = session.completedAt.toLocal();
+      final key = _dateKey(completedAt);
+      verticalByDay.update(
+        key,
+        (vertical) => vertical + session.verticalDropM,
+        ifAbsent: () => session.verticalDropM,
+      );
+    }
+    for (final verticalMeters in verticalByDay.values) {
+      records = records.includeVerticalDay(verticalMeters);
     }
     return records;
   }

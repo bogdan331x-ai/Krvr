@@ -61,6 +61,22 @@ void main() {
     );
   });
 
+  test('GPX exports GPS gaps as separate track segments', () {
+    final start = DateTime.utc(2026, 1, 2, 3);
+    final points = [
+      for (final second in [0, 5, 26])
+        HistoryPoint(
+          position: LatLng(46 + second / 111000, 10),
+          time: start.add(Duration(seconds: second)),
+        ),
+    ];
+
+    final gpx = const GpxExporter().fromPoints(name: 'Ski day', points: points);
+
+    expect(RegExp('<trkseg>').allMatches(gpx), hasLength(2));
+    expect(RegExp('</trkseg>').allMatches(gpx), hasLength(2));
+  });
+
   test('legacy routes export without invented timestamps or elevation', () {
     final gpx = const GpxExporter().fromRoute(
       name: 'Old & snow',

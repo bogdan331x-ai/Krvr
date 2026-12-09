@@ -164,6 +164,9 @@ class GitHubUpdateService {
       final partialFile = File('${apkFile.path}.part');
       final sink = partialFile.openWrite();
       var receivedBytes = 0;
+      final progressWatch = Stopwatch()..start();
+      var lastReportedBytes = 0;
+      var lastReportedMs = 0;
 
       try {
         await for (final chunk in response.timeout(_requestTimeout)) {
@@ -174,8 +177,16 @@ class GitHubUpdateService {
             );
           }
           sink.add(chunk);
-          onProgress(receivedBytes, totalBytes);
+          final elapsedMs = progressWatch.elapsedMilliseconds;
+          final step = totalBytes > 0 ? totalBytes ~/ 100 : 512 * 1024;
+          if (elapsedMs - lastReportedMs >= 150 &&
+              receivedBytes - lastReportedBytes >= step) {
+            lastReportedMs = elapsedMs;
+            lastReportedBytes = receivedBytes;
+            onProgress(receivedBytes, totalBytes);
+          }
         }
+        onProgress(receivedBytes, totalBytes);
         await sink.flush();
         await sink.close();
         if (receivedBytes == 0 ||
@@ -254,8 +265,10 @@ class GitHubUpdateService {
     return _ParsedVersion(core: core, preRelease: preRelease);
   }
 
-  static HttpClient _newClient() =>
-      HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  static HttpClient _newClient() => HttpClient()
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 8;
 
   static Future<_GitHubResponse> _getJson(String url) async {
     final client = _newClient();

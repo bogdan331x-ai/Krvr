@@ -82,6 +82,7 @@ class HistoryScreen extends StatelessWidget {
                   child: IgnorePointer(
                     child: _RouteMap(
                       route: session.route,
+                      segments: _routeSegments(session),
                       tileProvider: tileProvider,
                     ),
                   ),
@@ -187,6 +188,7 @@ class _HistoryDetailState extends State<_HistoryDetail> {
             child: _RouteMap(
               key: ValueKey(session.id),
               route: session.route,
+              segments: _routeSegments(session),
               selected: selectedPoint?.position,
               tileProvider: widget.tileProvider,
             ),
@@ -364,31 +366,37 @@ class _RouteMap extends StatelessWidget {
   const _RouteMap({
     super.key,
     required this.route,
+    this.segments,
     this.selected,
     this.tileProvider,
   });
   final List<LatLng> route;
+  final List<List<LatLng>>? segments;
   final LatLng? selected;
   final TileProvider? tileProvider;
 
   @override
   Widget build(BuildContext context) {
-    if (route.isEmpty) {
+    final routeSegments = segments ?? [route];
+    final mapRoute = route.isNotEmpty
+        ? route
+        : routeSegments.expand((segment) => segment).toList();
+    if (mapRoute.isEmpty) {
       return const ColoredBox(
         color: Color(0xff161d2b),
         child: Center(child: Text('No recorded route is available')),
       );
     }
-    final distinct = route.any((point) => point != route.first);
+    final distinct = mapRoute.any((point) => point != mapRoute.first);
     return ClipRRect(
       borderRadius: BorderRadius.circular(14),
       child: FlutterMap(
         options: MapOptions(
-          initialCenter: route.first,
+          initialCenter: mapRoute.first,
           initialZoom: 15,
           initialCameraFit: distinct
               ? CameraFit.bounds(
-                  bounds: LatLngBounds.fromPoints(route),
+                  bounds: LatLngBounds.fromPoints(mapRoute),
                   padding: const EdgeInsets.all(32),
                   maxZoom: 17,
                 )
@@ -400,20 +408,22 @@ class _RouteMap extends StatelessWidget {
             userAgentPackageName: 'com.example.flutter_application_ski',
             tileProvider: tileProvider,
           ),
-          if (route.length > 1)
+          if (routeSegments.any((segment) => segment.length > 1))
             PolylineLayer(
               polylines: [
-                Polyline(
-                  points: route,
-                  color: const Color(0xffe2c792),
-                  strokeWidth: 4,
-                ),
+                for (final segment in routeSegments)
+                  if (segment.length > 1)
+                    Polyline(
+                      points: segment,
+                      color: const Color(0xffe2c792),
+                      strokeWidth: 4,
+                    ),
               ],
             ),
           MarkerLayer(
             markers: [
               Marker(
-                point: route.first,
+                point: mapRoute.first,
                 width: 32,
                 height: 32,
                 child: const Icon(
@@ -422,9 +432,9 @@ class _RouteMap extends StatelessWidget {
                   size: 30,
                 ),
               ),
-              if (route.length > 1)
+              if (mapRoute.length > 1)
                 Marker(
-                  point: route.last,
+                  point: mapRoute.last,
                   width: 32,
                   height: 32,
                   child: const Icon(
@@ -453,6 +463,13 @@ class _RouteMap extends StatelessWidget {
       ),
     );
   }
+}
+
+List<List<LatLng>> _routeSegments(HistorySession session) {
+  if (session.samples.isNotEmpty) {
+    return historyRouteSegments(session.samples);
+  }
+  return session.route.isEmpty ? const [] : [session.route];
 }
 
 class _Chart extends StatelessWidget {

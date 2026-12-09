@@ -26,9 +26,11 @@ import 'firebase_ski_repository.dart';
 import 'github_update_service.dart';
 import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
+import 'services/gps_fix_filter.dart';
 import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
 import 'services/ski_account_storage.dart';
+import 'services/ski_activity_analyzer.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
 
@@ -295,14 +297,16 @@ class LiveDashboardScreen extends StatefulWidget {
   State<LiveDashboardScreen> createState() => _LiveDashboardScreenState();
 }
 
-enum _HomeSection { friends, weather, account }
+enum _HomeSection { home, friends, weather, me }
+
+enum _MapStyleMode { ski, satellite, light }
 
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     with WidgetsBindingObserver {
   final FirebaseSkiRepository _repository = FirebaseSkiRepository();
 
   int _selectedTab = 0;
-  _HomeSection _selectedHomeSection = _HomeSection.friends;
+  _HomeSection _selectedHomeSection = _HomeSection.home;
   String _profileUsername = 'AlpineSkier';
   int _profileAvatarIndex = 0;
   Uint8List? _profilePhotoBytes;
@@ -347,7 +351,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     const _LiveMapSnapshot(
       position: null,
       accuracyM: null,
-      trackPoints: <LatLng>[],
+      trackSegments: <List<LatLng>>[],
+      trackRevision: 0,
       locationStatus: 'GPS waiting',
       hasRealGpsFix: false,
     ),
@@ -355,6 +360,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final ValueNotifier<_NavigationPlan?> _navigationPlanNotifier =
       ValueNotifier<_NavigationPlan?>(null);
   bool _isRecording = false;
+  DateTime? _sessionStartedAt;
+  late Future<WeatherSnapshot> _homeWeatherFuture;
   bool _shareLiveLocationEnabled = false;
   bool _liveLocationSyncError = false;
   _SkiZone _selectedZone = _skiZones.first;
@@ -386,23 +393,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _mapLibreFailed = false;
   bool _mapLibreStyleReady = false;
   bool _mapLibreLayersInstalling = false;
+  final Set<String> _mapLibreSourceIds = {};
+  bool _mapLibreRefreshing = false;
+  bool _mapLibreRefreshPending = false;
+  bool _mapLibreRefreshPendingMap = false;
+  int _mapLibreRefreshToken = 0;
+  static const _dynamicMapLibreSources = {
+    'ski-source',
+    'ski-label-source',
+    'highlight-source',
+    'live-source',
+    'track-source',
+  };
   String _locationStatus = 'GPS waiting';
   LatLng? _currentPosition;
   final List<LatLng> _currentTrackPoints = [];
+  final List<List<LatLng>> _currentTrackSegments = [];
+  int _trackRevision = 0;
   final SessionRecordingService _sessionRecording = SessionRecordingService();
   DateTime? _lastAcceptedGpsTimestamp;
   double? _lastAcceptedGpsAccuracyM;
-  int _publishedTrackPointCount = 0;
+  DateTime? _lastTrackAnchorTimestamp;
+  double? _lastTrackAnchorAccuracyM;
   double? _lastAltitudeM;
 
   bool _showReliefContours = true;
   bool _useMapLibre = true;
-  bool _useSatelliteMap = true;
+  _MapStyleMode _mapStyleMode = _MapStyleMode.ski;
+  bool _is3DEnabled = true;
   final MapController _mapController = MapController();
   maplibre.MapLibreMapController? _mapLibreController;
   DateTime? _lastMapFollowAt;
   LatLng? _lastMapFollowPosition;
   LatLng _mapViewCenter = _ischglCenter;
+  double? _mapViewZoom;
+  double _mapViewBearing = 0;
   LatLng? _pendingFriendFocus;
 
   double _currentSpeedKmh = 0.0;
@@ -472,6 +497,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       },
     );
     _refreshAccountAggregates();
+    _homeWeatherFuture = _fetchHomeWeather(_selectedZone);
     _friendMarkersNotifier.value = _createFriendMarkers();
     _startCloudSubscriptions();
     _accountLoadFuture = _restoreActiveAccount();
@@ -549,6 +575,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _sessions,
       _personalRecords,
     );
+  }
+
+  Future<WeatherSnapshot> _fetchHomeWeather(_SkiZone zone) =>
+      const WeatherService().fetch(
+        zone.weatherPoint.latitude,
+        zone.weatherPoint.longitude,
+        elevationM: zone.weatherElevationM,
+      );
+
+  ({int verticalMeters, int runs}) _currentSeasonSummary() {
+    final now = DateTime.now();
+    final seasonStart = DateTime(now.month >= 7 ? now.year : now.year - 1, 7);
+    final sessions = _sessions.where(
+      (session) =>
+          !session.completedAt.isBefore(seasonStart) &&
+          !session.completedAt.isAfter(now),
+    );
+    var verticalMeters = 0;
+    var runs = 0;
+    for (final session in sessions) {
+      verticalMeters += session.verticalDropM;
+      final analyzedRuns = session.activitySegments
+          .where((segment) => segment.type == SkiActivityType.downhill)
+          .length;
+      runs += analyzedRuns > 0 ? analyzedRuns : session.runs ?? 0;
+    }
+    return (verticalMeters: verticalMeters, runs: runs);
+  }
+
+  void _startSessionFromHome() {
+    if (_isRecording) {
+      setState(() => _selectedTab = 1);
+      return;
+    }
+    _toggleRecording();
   }
 
   Map<String, Object?> _accountDataToJson() => {
@@ -1006,15 +1067,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (_isRecording || zone.id == _selectedZone.id) return;
     setState(() {
       _selectedZone = zone;
+      _homeWeatherFuture = _fetchHomeWeather(zone);
       _mapViewCenter = zone.center;
+      _mapViewZoom = zone.zoom;
+      _mapViewBearing = 0;
       _selectedMapFeature = null;
       _selectedMapPolylines = [];
       _isFollowingGps = zone.id == 'bucharest_test';
       _recordingZone = null;
       _currentPosition = null;
       _currentTrackPoints.clear();
+      _currentTrackSegments.clear();
+      _trackRevision++;
       _lastAcceptedGpsTimestamp = null;
       _lastAcceptedGpsAccuracyM = null;
+      _lastTrackAnchorTimestamp = null;
+      _lastTrackAnchorAccuracyM = null;
       _hasRealGpsFix = false;
       _locationStatus = 'GPS waiting';
     });
@@ -1111,47 +1179,127 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   String get _mapLibreStyleString {
-    if (!_useSatelliteMap) {
-      return 'https://tiles.openfreemap.org/styles/liberty';
-    }
-    return jsonEncode(<String, Object>{
-      'version': 8,
-      'glyphs': 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-      'sources': <String, Object>{
-        'esri-world-imagery': <String, Object>{
-          'type': 'raster',
-          'tiles': <String>[
-            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    switch (_mapStyleMode) {
+      case _MapStyleMode.ski:
+        return 'https://tiles.openfreemap.org/styles/liberty';
+      case _MapStyleMode.light:
+        return 'https://tiles.openfreemap.org/styles/positron';
+      case _MapStyleMode.satellite:
+        return jsonEncode(<String, Object>{
+          'version': 8,
+          'glyphs':
+              'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+          'sources': <String, Object>{
+            'esri-world-imagery': <String, Object>{
+              'type': 'raster',
+              'tiles': <String>[
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+              ],
+              'tileSize': 256,
+              'maxzoom': 23,
+              'attribution': 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+            },
+          },
+          'layers': <Map<String, Object>>[
+            <String, Object>{
+              'id': 'esri-world-imagery-layer',
+              'type': 'raster',
+              'source': 'esri-world-imagery',
+            },
           ],
-          'tileSize': 256,
-          'maxzoom': 23,
-          'attribution': 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-        },
-      },
-      'layers': <Map<String, Object>>[
-        <String, Object>{
-          'id': 'esri-world-imagery-layer',
-          'type': 'raster',
-          'source': 'esri-world-imagery',
-        },
-      ],
-    });
+        });
+    }
   }
 
-  void _toggleMapStyle() {
-    if (_mapLibreFailed || !_useMapLibre) {
-      setState(() => _useSatelliteMap = !_useSatelliteMap);
-      return;
-    }
-
-    setState(() => _useSatelliteMap = !_useSatelliteMap);
+  void _selectMapStyle(_MapStyleMode mode) {
+    if (_mapStyleMode == mode) return;
+    _rememberMapLibreCamera();
+    setState(() => _mapStyleMode = mode);
+    if (_mapLibreFailed || !_useMapLibre) return;
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
+    _mapLibreSourceIds.clear();
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
     _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
       if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
     });
+  }
+
+  void _rememberMapLibreCamera() {
+    final position = _mapLibreController?.cameraPosition;
+    if (position == null) return;
+    _mapViewCenter = LatLng(
+      position.target.latitude,
+      position.target.longitude,
+    );
+    _mapViewZoom = position.zoom;
+    _mapViewBearing = position.bearing;
+  }
+
+  void _handleMapLibreCameraMove(maplibre.CameraPosition position) {
+    if (!_mapLibreStyleReady) return;
+    _mapViewCenter = LatLng(
+      position.target.latitude,
+      position.target.longitude,
+    );
+    _mapViewZoom = position.zoom;
+    _mapViewBearing = position.bearing;
+  }
+
+  void _handleMapLibreCameraIdle() {
+    if (!_mapLibreStyleReady) return;
+    final position = _mapLibreController?.cameraPosition;
+    if (position == null) return;
+    _handleMapLibreCameraMove(position);
+    final cameraIs3D = position.tilt >= 30;
+    if (_is3DEnabled != cameraIs3D && mounted) {
+      setState(() => _is3DEnabled = cameraIs3D);
+    }
+  }
+
+  Future<void> _toggleMapPerspective() async {
+    if (_mapLibreFailed || !_useMapLibre) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('3D view requires the MapLibre map.')),
+      );
+      return;
+    }
+    final enabled = !_is3DEnabled;
+    setState(() => _is3DEnabled = enabled);
+    final controller = _mapLibreController;
+    if (kIsWeb && _mapLibreStyleReady && controller != null) {
+      try {
+        await controller.setTerrain(
+          enabled
+              ? const maplibre.TerrainProperties(
+                  source: 'terrain-dem',
+                  exaggeration: 1.15,
+                )
+              : null,
+        );
+      } on Object catch (error, stackTrace) {
+        debugPrint('MapLibre terrain toggle failed: $error\n$stackTrace');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('3D terrain could not be updated.')),
+          );
+        }
+      }
+    }
+    _moveMapLibreCamera(
+      _mapViewCenter,
+      _mapViewZoom ?? _selectedZone.zoom,
+      tilt: enabled ? 60 : 0,
+    );
+  }
+
+  void _resetMapBearing() {
+    _moveMapLibreCamera(
+      _mapViewCenter,
+      _mapViewZoom ?? _selectedZone.zoom,
+      bearing: 0,
+    );
   }
 
   void _centerOnActiveZone() {
@@ -1366,27 +1514,62 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Map<String, dynamic> _trackGeoJson(_LiveMapSnapshot live) {
-    if (live.trackPoints.length < 2) return _geoJsonFeatureCollection(const []);
-    return _geoJsonFeatureCollection([
-      {
-        'type': 'Feature',
-        'id': 'live-track',
-        'properties': const <String, dynamic>{},
-        'geometry': {
-          'type': 'LineString',
-          'coordinates': [
-            for (final point in live.trackPoints)
-              [point.longitude, point.latitude],
-          ],
+    final segments = live.trackSegments
+        .where((segment) => segment.length > 1)
+        .toList(growable: false);
+    if (segments.isEmpty) return _geoJsonFeatureCollection(const []);
+    final features = <Map<String, dynamic>>[
+      for (var index = 0; index < segments.length; index++)
+        {
+          'type': 'Feature',
+          'id': 'live-track-$index',
+          'properties': const <String, dynamic>{'kind': 'route-line'},
+          'geometry': {
+            'type': 'LineString',
+            'coordinates': [
+              for (final point in segments[index])
+                [point.longitude, point.latitude],
+            ],
+          },
         },
-      },
-    ]);
+    ];
+    final start = segments.first.first;
+    final finish = segments.last.last;
+    features
+      ..add({
+        'type': 'Feature',
+        'id': 'route-start',
+        'properties': const <String, dynamic>{
+          'kind': 'route-start',
+          'label': 'START',
+          'color': '#F0D8A5',
+        },
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [start.longitude, start.latitude],
+        },
+      })
+      ..add({
+        'type': 'Feature',
+        'id': 'route-finish',
+        'properties': const <String, dynamic>{
+          'kind': 'route-finish',
+          'label': 'FINISH',
+          'color': '#E88D78',
+        },
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [finish.longitude, finish.latitude],
+        },
+      });
+    return _geoJsonFeatureCollection([...features]);
   }
 
   void _handleMapLibreCreated(maplibre.MapLibreMapController controller) {
     _mapLibreController = controller;
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
+    _mapLibreSourceIds.clear();
     controller.onFeatureTapped.add((
       point,
       coordinates,
@@ -1426,6 +1609,51 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (controller == null || _mapLibreLayersInstalling) return;
     _mapLibreLayersInstalling = true;
     try {
+      final existing = await controller.getSourceIds();
+      if (!identical(controller, _mapLibreController)) return;
+      if (existing.contains('track-source')) {
+        // Layers already installed for this style; avoid duplicate adds.
+        _mapLibreSourceIds
+          ..clear()
+          ..addAll(_dynamicMapLibreSources);
+        _mapLibreStyleReady = true;
+        _mapLibreLoadTimeout?.cancel();
+        _startMapLibreLiveUpdates();
+        unawaited(_refreshMapLibreSources());
+        return;
+      }
+      _mapLibreSourceIds.clear();
+      await controller.addSource(
+        'terrain-dem',
+        const maplibre.RasterDemSourceProperties(
+          tiles: [
+            'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
+          ],
+          tileSize: 256,
+          maxzoom: 15,
+          encoding: 'terrarium',
+          attribution: 'Elevation © AWS Terrain Tiles / Mapzen',
+        ),
+      );
+      final hillshadeStrength = switch (_mapStyleMode) {
+        _MapStyleMode.ski => 0.38,
+        _MapStyleMode.satellite => 0.14,
+        _MapStyleMode.light => 0.24,
+      };
+      await controller.addHillshadeLayer(
+        'terrain-dem',
+        'terrain-hillshade',
+        maplibre.HillshadeLayerProperties(
+          hillshadeIlluminationAnchor: 'map',
+          hillshadeIlluminationDirection: 315,
+          hillshadeIlluminationAltitude: 48,
+          hillshadeExaggeration: hillshadeStrength,
+          hillshadeShadowColor: '#25313D',
+          hillshadeHighlightColor: '#D5C9AE',
+          hillshadeAccentColor: '#8195A7',
+          hillshadeMethod: 'igor',
+        ),
+      );
       await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
       await controller.addGeoJsonSource('ski-label-source', _skiLabelGeoJson());
       await controller.addGeoJsonSource(
@@ -1492,6 +1720,81 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           lineWidth: 4,
           lineOpacity: 0.95,
         ),
+        enableInteraction: false,
+      );
+      await controller.addSymbolLayer(
+        'track-source',
+        'recorded-track-direction',
+        const maplibre.SymbolLayerProperties(
+          symbolPlacement: 'line',
+          symbolSpacing: 88,
+          textField: '›',
+          textFont: ['Noto Sans Regular'],
+          textSize: 17,
+          textColor: '#F0D8A5',
+          textHaloColor: '#10151C',
+          textHaloWidth: 1.5,
+          textRotationAlignment: 'map',
+          textPitchAlignment: 'map',
+          textKeepUpright: true,
+        ),
+        filter: const [
+          '==',
+          ['geometry-type'],
+          'LineString',
+        ],
+        enableInteraction: false,
+      );
+      await controller.addCircleLayer(
+        'track-source',
+        'recorded-track-endpoints',
+        const maplibre.CircleLayerProperties(
+          circleRadius: 5,
+          circleColor: ['get', 'color'],
+          circleStrokeColor: '#10151C',
+          circleStrokeWidth: 1.5,
+        ),
+        filter: const [
+          'any',
+          [
+            '==',
+            ['get', 'kind'],
+            'route-start',
+          ],
+          [
+            '==',
+            ['get', 'kind'],
+            'route-finish',
+          ],
+        ],
+        enableInteraction: false,
+      );
+      await controller.addSymbolLayer(
+        'track-source',
+        'recorded-track-endpoint-labels',
+        const maplibre.SymbolLayerProperties(
+          textField: ['get', 'label'],
+          textFont: ['Noto Sans Regular'],
+          textSize: 9,
+          textColor: '#F6F8FB',
+          textHaloColor: '#10151C',
+          textHaloWidth: 1.4,
+          textOffset: [0, 1.2],
+          textAllowOverlap: false,
+        ),
+        filter: const [
+          'any',
+          [
+            '==',
+            ['get', 'kind'],
+            'route-start',
+          ],
+          [
+            '==',
+            ['get', 'kind'],
+            'route-finish',
+          ],
+        ],
         enableInteraction: false,
       );
       await controller.addFillLayer(
@@ -1586,6 +1889,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: true,
       );
+      if (kIsWeb && _is3DEnabled) {
+        await controller.setTerrain(
+          const maplibre.TerrainProperties(
+            source: 'terrain-dem',
+            exaggeration: 1.15,
+          ),
+        );
+      }
+      _mapLibreSourceIds.addAll(_dynamicMapLibreSources);
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
       _mapLibreFailed = false;
@@ -1594,11 +1906,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       final pendingFriendFocus = _pendingFriendFocus;
       _pendingFriendFocus = null;
       _moveMapLibreCamera(
-        pendingFriendFocus ??
-            (_currentPosition != null && _selectedZone.id == 'bucharest_test'
-                ? _currentPosition!
-                : _selectedZone.center),
-        pendingFriendFocus == null ? _selectedZone.zoom : 15,
+        pendingFriendFocus ?? _mapViewCenter,
+        pendingFriendFocus == null ? (_mapViewZoom ?? _selectedZone.zoom) : 15,
       );
     } on Object catch (error, stackTrace) {
       debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
@@ -1618,22 +1927,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _refreshMapLibreSources({bool includeMap = true}) async {
     final controller = _mapLibreController;
-    if (!_mapLibreStyleReady || controller == null) return;
+    if (!mounted || !_mapLibreStyleReady || controller == null) return;
+    if (!_mapLibreSourceIds.containsAll(_dynamicMapLibreSources)) {
+      // Style was swapped and sources are gone: rebuild instead of updating.
+      _mapLibreStyleReady = false;
+      unawaited(_handleMapLibreStyleLoaded());
+      return;
+    }
+    if (_mapLibreRefreshing) {
+      // Coalesce overlapping calls into one follow-up refresh.
+      _mapLibreRefreshPending = true;
+      _mapLibreRefreshPendingMap = _mapLibreRefreshPendingMap || includeMap;
+      return;
+    }
+    _mapLibreRefreshing = true;
+    final token = ++_mapLibreRefreshToken;
+    bool stale() =>
+        !mounted ||
+        token != _mapLibreRefreshToken ||
+        !_mapLibreStyleReady ||
+        !identical(controller, _mapLibreController);
     try {
+      Future<void> update(String id, Map<String, dynamic> data) async {
+        if (stale() || !_mapLibreSourceIds.contains(id)) return;
+        await controller.setGeoJsonSource(id, data);
+      }
+
       if (includeMap) {
-        await controller.setGeoJsonSource('ski-source', _skiMapGeoJson());
-        await controller.setGeoJsonSource(
-          'ski-label-source',
-          _skiLabelGeoJson(),
-        );
-        await controller.setGeoJsonSource(
-          'highlight-source',
-          _highlightGeoJson(),
-        );
+        await update('ski-source', _skiMapGeoJson());
+        await update('ski-label-source', _skiLabelGeoJson());
+        await update('highlight-source', _highlightGeoJson());
       }
       final live = _liveMapSnapshot.value;
-      await controller.setGeoJsonSource('live-source', _liveMapGeoJson(live));
-      await controller.setGeoJsonSource('track-source', _trackGeoJson(live));
+      await update('live-source', _liveMapGeoJson(live));
+      await update('track-source', _trackGeoJson(live));
+      if (stale()) return;
       if (_isFollowingGps &&
           _selectedZone.id == 'bucharest_test' &&
           live.position != null) {
@@ -1654,21 +1982,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         }
       }
     } on Object catch (error, stackTrace) {
-      debugPrint('Updating MapLibre sources failed: $error\n$stackTrace');
-      _fallbackFromMapLibre('Map connection was lost');
+      // Local refresh errors are transient (style/screen transitions); only
+      // tile/network load failures should switch to the offline map.
+      debugPrint('[KrvrMapRefresh] error: $error\n$stackTrace');
+    } finally {
+      _mapLibreRefreshing = false;
+      if (_mapLibreRefreshPending && mounted) {
+        final withMap = _mapLibreRefreshPendingMap;
+        _mapLibreRefreshPending = false;
+        _mapLibreRefreshPendingMap = false;
+        unawaited(_refreshMapLibreSources(includeMap: withMap));
+      }
     }
   }
 
-  void _moveMapLibreCamera(LatLng target, double zoom) {
+  void _moveMapLibreCamera(
+    LatLng target,
+    double zoom, {
+    double? bearing,
+    double? tilt,
+  }) {
     final controller = _mapLibreController;
     if (!_mapLibreStyleReady || controller == null) return;
+    final nextBearing = bearing ?? _mapViewBearing;
+    final nextTilt = tilt ?? (_is3DEnabled ? 60 : 0);
+    _mapViewCenter = target;
+    _mapViewZoom = zoom;
+    _mapViewBearing = nextBearing;
     unawaited(
       controller.animateCamera(
         maplibre.CameraUpdate.newCameraPosition(
           maplibre.CameraPosition(
             target: maplibre.LatLng(target.latitude, target.longitude),
             zoom: zoom,
-            tilt: 0,
+            bearing: nextBearing,
+            tilt: nextTilt,
           ),
         ),
         duration: const Duration(milliseconds: 450),
@@ -1700,23 +2048,53 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (_elapsedSeconds > 0) {
         final points = _sessionRecording.snapshot();
         final estimates = SessionEstimates.fromPoints(points);
+        final activitySegments = const SkiActivityAnalyzer().analyze(
+          points,
+          _mapFeatures,
+        );
+        final downhillSegments = activitySegments.where(
+          (segment) => segment.type == SkiActivityType.downhill,
+        );
+        final ascentSegments = activitySegments.where(
+          (segment) => segment.type == SkiActivityType.ascent,
+        );
+        final hasAnalyzedDownhill = downhillSegments.isNotEmpty;
+        final downhillDistanceKm = hasAnalyzedDownhill
+            ? downhillSegments
+                  .map((segment) => segment.distanceKm)
+                  .fold<double>(0, (total, distance) => total + distance)
+            : _downhillDistanceKm;
+        final verticalDropM = hasAnalyzedDownhill
+            ? downhillSegments.fold<int>(
+                0,
+                (total, segment) => total + segment.verticalMeters,
+              )
+            : _verticalDropM;
+        final mappedLifts = ascentSegments
+            .where((segment) => segment.liftName != null)
+            .length;
+        final completedAt = DateTime.now();
         _sessions.insert(
           0,
           _SkiSession(
-            completedAt: DateTime.now(),
+            completedAt: completedAt,
+            startedAt: _sessionStartedAt,
             durationSeconds: _elapsedSeconds,
             averageSpeedKmh: _averageSpeedKmh,
             maxSpeedKmh: _maxSpeedKmh,
-            verticalDropM: _verticalDropM,
-            liftsTaken: _liftsTaken,
-            downhillDistanceKm: _downhillDistanceKm,
+            verticalDropM: verticalDropM,
+            liftsTaken: mappedLifts > 0 ? mappedLifts : _liftsTaken,
+            downhillDistanceKm: downhillDistanceKm,
             trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
             totalDistanceKm: _totalDistanceKm,
             historyPoints: points,
-            runs: estimates.runs,
+            runs: hasAnalyzedDownhill
+                ? downhillSegments.length
+                : estimates.runs,
             downhillSeconds: estimates.downhillSeconds,
             movingSeconds: estimates.movingSeconds,
             weather: _recordingWeather,
+            activitySegments: activitySegments,
             resortId: (_recordingZone ?? _selectedZone).id,
             zoneName: (_recordingZone ?? _selectedZone).name,
           ),
@@ -1725,6 +2103,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() {
         _isRecording = false;
         _recordingZone = null;
+        _sessionStartedAt = null;
         _currentSpeedKmh = 0;
         _isUphill = false;
         _uphillSegmentMeters = 0;
@@ -1737,8 +2116,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
 
+    final startedAt = DateTime.now();
     setState(() {
       _recordingZone = _selectedZone;
+      _sessionStartedAt = startedAt;
+      _selectedTab = 1;
       _isRecording = true;
       _lastPresencePublishedAt = null;
       _lastPresencePublishedPosition = null;
@@ -1754,7 +2136,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _currentTrackPoints
         ..clear()
         ..addAll(_currentPosition == null ? [] : [_currentPosition!]);
-      _sessionRecording.start(DateTime.now());
+      _currentTrackSegments
+        ..clear()
+        ..addAll(
+          _currentPosition == null
+              ? []
+              : [
+                  [_currentPosition!],
+                ],
+        );
+      _trackRevision++;
+      _sessionRecording.start(startedAt);
     });
     final weatherGeneration = ++_recordingWeatherGeneration;
     _recordingWeather = null;
@@ -1895,8 +2287,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Future<void> _fetchRecordingWeather(_SkiZone zone, int generation) async {
     try {
       final weather = await const WeatherService().fetch(
-        zone.center.latitude,
-        zone.center.longitude,
+        zone.weatherPoint.latitude,
+        zone.weatherPoint.longitude,
+        elevationM: zone.weatherElevationM,
       );
       if (mounted &&
           _isRecording &&
@@ -2134,61 +2527,37 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _handlePosition(Position position) {
-    if (!position.latitude.isFinite ||
-        !position.longitude.isFinite ||
-        position.latitude < -90 ||
-        position.latitude > 90 ||
-        position.longitude < -180 ||
-        position.longitude > 180 ||
-        !position.accuracy.isFinite ||
-        (position.accuracy > 0 && position.accuracy > 25)) {
-      return;
-    }
-
     final point = LatLng(position.latitude, position.longitude);
     final previousPosition = _currentPosition;
-    final movementMeters = previousPosition == null
-        ? 0.0
-        : const Distance().as(LengthUnit.Meter, previousPosition, point);
     final previousTimestamp = _lastAcceptedGpsTimestamp;
-    if (previousTimestamp != null) {
-      final elapsedSeconds =
-          position.timestamp.difference(previousTimestamp).inMilliseconds /
-          1000;
-      if (elapsedSeconds <= 0) return;
-      if (previousPosition != null) {
-        final currentAccuracyAllowance = position.accuracy > 0
-            ? math.min(position.accuracy, 25)
-            : 8.0;
-        final previousAccuracyAllowance = (_lastAcceptedGpsAccuracyM ?? 0) > 0
-            ? math.min(_lastAcceptedGpsAccuracyM!, 25)
-            : 8.0;
-        final accuracyAllowance =
-            (currentAccuracyAllowance + previousAccuracyAllowance) * 0.5;
-        final maximumMovement = (45 * elapsedSeconds) + accuracyAllowance + 8;
-        if (movementMeters > maximumMovement) return;
-      }
-    }
+    final assessment = assessGpsFix(
+      point: point,
+      timestamp: position.timestamp,
+      accuracyMeters: position.accuracy,
+      previousPoint: previousPosition,
+      previousTimestamp: _lastTrackAnchorTimestamp,
+      previousFixTimestamp: previousTimestamp,
+      previousAnchorAccuracyMeters: _lastTrackAnchorAccuracyM,
+    );
+    if (!assessment.accepted) return;
 
     _gpsFallbackTimer?.cancel();
     final altitudeM = position.altitude.isFinite ? position.altitude : null;
     final headingDegrees = position.heading.isFinite
         ? position.heading
         : _currentHeadingDegrees;
-    if (previousPosition != null && movementMeters < 2) {
-      _lastAcceptedGpsTimestamp = position.timestamp;
-      _lastAcceptedGpsAccuracyM = position.accuracy;
+    _lastAcceptedGpsTimestamp = position.timestamp;
+    _lastAcceptedGpsAccuracyM = position.accuracy;
+    if (!assessment.isStationary) {
+      _lastTrackAnchorTimestamp = position.timestamp;
+      _lastTrackAnchorAccuracyM = position.accuracy;
+    }
+    if (assessment.isStationary) {
       _applyLiveLocationSample(
-        point: previousPosition,
+        point: previousPosition!,
         speedKmh: 0,
-        altitudeM: altitudeM,
+        altitudeM: null,
         headingDegrees: headingDegrees,
-      );
-      _sessionRecording.record(
-        isRecording: _isRecording,
-        position: position,
-        altitudeM: altitudeM,
-        speedKmh: 0,
       );
       if (_shareLiveLocationEnabled) {
         unawaited(
@@ -2203,34 +2572,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
 
-    final reportedSpeedKmh = position.speed.isFinite && position.speed >= 0
-        ? position.speed * 3.6
-        : 0.0;
-    final speedKmh = movementMeters >= 2 && reportedSpeedKmh <= 140
-        ? reportedSpeedKmh
-        : 0.0;
-    _lastAcceptedGpsTimestamp = position.timestamp;
-    _lastAcceptedGpsAccuracyM = position.accuracy;
     _applyLiveLocationSample(
       point: point,
-      speedKmh: speedKmh,
+      speedKmh: assessment.speedKmh,
       altitudeM: altitudeM,
       headingDegrees: headingDegrees,
+      startsNewTrackSegment: assessment.startsNewSegment,
     );
     if (previousPosition == null ||
-        (movementMeters >= 2 && movementMeters <= 500)) {
+        assessment.startsNewSegment ||
+        assessment.movementMeters > 0) {
       _sessionRecording.record(
         isRecording: _isRecording,
         position: position,
         altitudeM: altitudeM,
-        speedKmh: speedKmh,
+        speedKmh: assessment.speedKmh,
       );
     }
     if (_shareLiveLocationEnabled) {
       unawaited(
         _publishCloudLocation(
           point: point,
-          speedKmh: speedKmh,
+          speedKmh: assessment.speedKmh,
           altitudeM: altitudeM?.round() ?? _altitudeM,
           headingDegrees: headingDegrees,
         ),
@@ -2262,11 +2625,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double speedKmh,
     required double? altitudeM,
     required double headingDegrees,
+    bool startsNewTrackSegment = false,
   }) {
     if (!mounted) return;
     final previousPosition = _currentPosition;
     final previousAltitudeM = _lastAltitudeM;
-    final movementMeters = previousPosition == null
+    final movementMeters = previousPosition == null || startsNewTrackSegment
         ? 0.0
         : const Distance().as(LengthUnit.Meter, previousPosition, point);
 
@@ -2279,8 +2643,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (altitudeM != null) _altitudeM = altitudeM.round();
 
       if (_isRecording) {
-        if (_currentTrackPoints.isEmpty) _currentTrackPoints.add(point);
-        if (movementMeters >= 2 && movementMeters <= 500) {
+        if (_currentTrackSegments.isEmpty || startsNewTrackSegment) {
+          _currentTrackSegments.add([point]);
+          _currentTrackPoints.add(point);
+          _trackRevision++;
+        } else if (movementMeters > 0) {
           _totalDistanceKm += movementMeters / 1000;
           if (altitudeM != null && previousAltitudeM != null) {
             final elevationChange = altitudeM - previousAltitudeM;
@@ -2299,7 +2666,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           } else if (speedKmh > 2) {
             _downhillDistanceKm += movementMeters / 1000;
           }
+          _currentTrackSegments.last.add(point);
           _currentTrackPoints.add(point);
+          _trackRevision++;
         }
 
         if (_currentSpeedKmh > _maxSpeedKmh) {
@@ -2414,43 +2783,172 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  Widget _buildAccountTab() => ListView(
-    padding: const EdgeInsets.fromLTRB(20, 24, 20, 112),
-    children: [
-      Text('Account', style: Theme.of(context).textTheme.headlineSmall),
-      ListTile(
-        title: Text(_profileUsername),
-        subtitle: Text(widget.user.email ?? ''),
-      ),
-      ListTile(
-        leading: const Icon(Icons.manage_accounts_outlined),
-        title: const Text('Profile and settings'),
-        onTap: _accountDeletionInProgress || _accountDeletionBusy
-            ? null
-            : _showMyAccount,
-      ),
-      ListTile(
-        leading: const Icon(Icons.logout),
-        title: const Text('Sign out'),
-        onTap: _accountDeletionBusy ? null : _signOut,
-      ),
-      ListTile(
-        leading: const Icon(
-          Icons.delete_forever_outlined,
-          color: Colors.redAccent,
+  Widget _buildAccountTab() {
+    final season = _currentSeasonSummary();
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 24, 20, 112),
+      children: [
+        const Text(
+          'ME',
+          style: TextStyle(
+            color: _champagne,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.1,
+          ),
         ),
-        title: const Text(
-          'Delete Account',
-          style: TextStyle(color: Colors.redAccent),
+        const SizedBox(height: 12),
+        const Text(
+          'PERSONAL RECORDS',
+          style: TextStyle(
+            color: _ivory,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.9,
+          ),
         ),
-        onTap: _accountDeletionBusy ? null : _deleteAccount,
-      ),
-      const Text(
-        'Deleting your account removes your accessible data. Friend references and sent invitations stored under other accounts cannot be removed by this app.',
-        style: TextStyle(color: Colors.white70),
-      ),
-    ],
-  );
+        const SizedBox(height: 9),
+        GridView.count(
+          crossAxisCount: 2,
+          crossAxisSpacing: 10,
+          mainAxisSpacing: 10,
+          childAspectRatio: 1.65,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          children: [
+            _PersonalRecordTile(
+              icon: Icons.bolt,
+              label: 'MAX SPEED',
+              value:
+                  '${_personalRecords.bestMaxSpeedKmh.toStringAsFixed(1)} km/h',
+            ),
+            _PersonalRecordTile(
+              icon: Icons.route,
+              label: 'LONGEST RUN',
+              value:
+                  '${_personalRecords.longestRunDistanceKm.toStringAsFixed(2)} km',
+            ),
+            _PersonalRecordTile(
+              icon: Icons.south_east,
+              label: 'BIGGEST VERTICAL DAY',
+              value: '${_personalRecords.greatestVerticalDropM} m',
+            ),
+            _PersonalRecordTile(
+              icon: Icons.landscape_outlined,
+              label: 'SEASON VERTICAL · RUNS',
+              value: '${season.verticalMeters} m · ${season.runs}',
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Container(
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              colors: [_slatePanel, _midnight],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: _champagne.withValues(alpha: 0.25)),
+          ),
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 8,
+            ),
+            leading: CircleAvatar(
+              backgroundColor: _champagne.withValues(alpha: 0.16),
+              foregroundColor: _champagne,
+              child: const Icon(Icons.person_outline),
+            ),
+            title: Text(
+              _profileUsername,
+              style: const TextStyle(
+                color: _ivory,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            subtitle: Text(
+              widget.user.email ?? '',
+              style: const TextStyle(color: _mutedSlate),
+            ),
+            trailing: const Icon(Icons.chevron_right, color: _champagne),
+            onTap: _accountDeletionInProgress || _accountDeletionBusy
+                ? null
+                : _showMyAccount,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          decoration: BoxDecoration(
+            color: _slatePanel,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+          ),
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(
+                  Icons.manage_accounts_outlined,
+                  color: _champagne,
+                ),
+                title: const Text(
+                  'Profile and settings',
+                  style: TextStyle(color: _ivory),
+                ),
+                trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
+                onTap: _accountDeletionInProgress || _accountDeletionBusy
+                    ? null
+                    : _showMyAccount,
+              ),
+              Divider(height: 1, color: Colors.white.withValues(alpha: 0.07)),
+              ListTile(
+                leading: const Icon(Icons.logout, color: _mutedSlate),
+                title: const Text('Sign out', style: TextStyle(color: _ivory)),
+                trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
+                onTap: _accountDeletionBusy ? null : _signOut,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF21191A),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.redAccent.withValues(alpha: 0.32)),
+          ),
+          child: ListTile(
+            leading: const Icon(
+              Icons.delete_forever_outlined,
+              color: Colors.redAccent,
+            ),
+            title: const Text(
+              'Delete Account',
+              style: TextStyle(
+                color: Colors.redAccent,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            subtitle: const Text(
+              'Permanently remove your account and accessible data',
+              style: TextStyle(color: _mutedSlate, fontSize: 11),
+            ),
+            trailing: const Icon(Icons.chevron_right, color: Colors.redAccent),
+            onTap: _accountDeletionBusy ? null : _deleteAccount,
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 4),
+          child: Text(
+            'Deleting your account removes your accessible data. Friend references and sent invitations stored under other accounts cannot be removed by this app.',
+            style: TextStyle(color: _mutedSlate, fontSize: 11, height: 1.4),
+          ),
+        ),
+      ],
+    );
+  }
 
   Future<void> _deleteAccount() async {
     if (_accountDeletionBusy) return;
@@ -2458,27 +2956,45 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final password = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Delete Account?'),
+        backgroundColor: _slatePanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.4)),
+        ),
+        title: const Text('Delete Account?', style: TextStyle(color: _ivory)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
               'Your accessible account data and login will be deleted. Friend references and sent invitations in other accounts may remain. This cannot be undone. Enter your password to continue.',
+              style: TextStyle(color: _mutedSlate),
             ),
             TextField(
               controller: controller,
               obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password'),
+              style: const TextStyle(color: _ivory),
+              decoration: const InputDecoration(
+                labelText: 'Password',
+                labelStyle: TextStyle(color: _mutedSlate),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: _mutedSlate),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: _champagne),
+                ),
+              ),
             ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
+            style: TextButton.styleFrom(foregroundColor: _mutedSlate),
             child: const Text('Cancel'),
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, controller.text),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
             child: const Text('Delete Account'),
           ),
         ],
@@ -2502,7 +3018,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() {
         _accountDeletionInProgress = true;
         _selectedTab = 0;
-        _selectedHomeSection = _HomeSection.account;
+        _selectedHomeSection = _HomeSection.me;
       });
       _sessionTimer?.cancel();
       _isRecording = false;
@@ -2550,20 +3066,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _publishLiveMapSnapshot() {
     final previous = _liveMapSnapshot.value;
-    final trackPointCount = _currentTrackPoints.length;
     final accuracyM = _hasRealGpsFix ? _lastAcceptedGpsAccuracyM : null;
     if (previous.position == _currentPosition &&
         previous.accuracyM == accuracyM &&
         previous.locationStatus == _locationStatus &&
         previous.hasRealGpsFix == _hasRealGpsFix &&
-        _publishedTrackPointCount == trackPointCount) {
+        previous.trackRevision == _trackRevision) {
       return;
     }
-    _publishedTrackPointCount = trackPointCount;
     _liveMapSnapshot.value = _LiveMapSnapshot(
       position: _currentPosition,
       accuracyM: accuracyM,
-      trackPoints: _currentTrackPoints,
+      trackSegments: _currentTrackSegments,
+      trackRevision: _trackRevision,
       locationStatus: _locationStatus,
       hasRealGpsFix: _hasRealGpsFix,
     );
@@ -2593,6 +3108,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     for (final subscription in _friendPresenceSubscriptions.values) {
       unawaited(subscription.cancel());
     }
+    _mapLibreStyleReady = false;
+    _mapLibreSourceIds.clear();
     _liveMapSnapshot.dispose();
     _navigationPlanNotifier.dispose();
     _friendMarkersNotifier.dispose();
@@ -3543,7 +4060,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ),
                     const SizedBox(width: 9),
                     Text(
-                      _isRecording ? 'END SESSION' : 'START SKI SESSION',
+                      _isRecording ? 'END SESSION' : 'START SESSION',
                       style: TextStyle(
                         color: _isRecording ? _ivory : _obsidian,
                         fontSize: 13,
@@ -3663,6 +4180,265 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  Widget _buildHomeOverviewTab() {
+    final hour = DateTime.now().hour;
+    final greeting = hour < 5
+        ? 'Good night, skier'
+        : hour < 12
+        ? 'Good morning, skier'
+        : hour < 17
+        ? 'Good afternoon, skier'
+        : hour < 21
+        ? 'Good evening, skier'
+        : 'Good night, skier';
+    final todayDistance =
+        _todayStats.downhillDistanceKm +
+        (_isRecording ? _downhillDistanceKm : 0);
+    final todayVertical =
+        _todayStats.verticalDropM + (_isRecording ? _verticalDropM : 0);
+    final todayMaxSpeed = math.max(
+      _todayStats.maxSpeedKmh,
+      _isRecording ? _maxSpeedKmh : 0,
+    );
+    final latestSession = _sessions.isEmpty ? null : _sessions.first;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
+      children: [
+        Text(
+          greeting,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 25,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.5,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _selectedZone.name,
+          style: const TextStyle(color: _mutedSlate, fontSize: 12),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF243449), _slatePanel, _midnight],
+            ),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: _champagne.withValues(alpha: 0.3)),
+          ),
+          child: FutureBuilder<WeatherSnapshot>(
+            future: _homeWeatherFuture,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return Row(
+                  children: [
+                    const Icon(Icons.cloud_off_outlined, color: _mutedSlate),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Mountain weather unavailable',
+                        style: TextStyle(color: _ivory),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Retry weather',
+                      onPressed: () => setState(
+                        () => _homeWeatherFuture = _fetchHomeWeather(
+                          _selectedZone,
+                        ),
+                      ),
+                      icon: const Icon(Icons.refresh, color: _champagne),
+                    ),
+                  ],
+                );
+              }
+              final weather = snapshot.data;
+              return Row(
+                children: [
+                  const Icon(Icons.terrain, color: _champagne, size: 23),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'MOUNTAIN CONDITIONS · ${_selectedZone.weatherLocation}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: _mutedSlate,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.65,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        if (weather == null)
+                          const SizedBox(
+                            height: 24,
+                            width: 24,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: _champagne,
+                            ),
+                          )
+                        else
+                          Text(
+                            '${weather.condition}  ·  ${weather.snowDepth == null ? '—' : '${(weather.snowDepth! * 100).round()} cm snow'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: _ivory,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    weather?.temperature == null
+                        ? '—°'
+                        : '${weather!.temperature!.round()}°',
+                    style: const TextStyle(
+                      color: _ivory,
+                      fontSize: 34,
+                      fontWeight: FontWeight.w300,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 14),
+        _LuxuryScaleButton(
+          onTap: _startSessionFromHome,
+          child: Container(
+            height: 60,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: _isRecording
+                    ? const [Color(0xFF293C4C), _alpineBlue]
+                    : const [_champagne, _warmAmber],
+              ),
+              borderRadius: BorderRadius.circular(19),
+              boxShadow: [
+                BoxShadow(
+                  color: _champagne.withValues(alpha: 0.16),
+                  blurRadius: 18,
+                  offset: const Offset(0, 7),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  _isRecording ? Icons.speed : Icons.play_arrow_rounded,
+                  color: _isRecording ? _ivory : _obsidian,
+                  size: 24,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  _isRecording ? 'VIEW LIVE TELEMETRY' : 'START SESSION',
+                  style: TextStyle(
+                    color: _isRecording ? _ivory : _obsidian,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.7,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        const Text(
+          "TODAY'S ACTIVITY",
+          style: TextStyle(
+            color: _champagne,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.9,
+          ),
+        ),
+        const SizedBox(height: 9),
+        Container(
+          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
+          decoration: BoxDecoration(
+            color: _slatePanel,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+          ),
+          child: Row(
+            children: [
+              _HomeActivityValue(
+                icon: Icons.route,
+                value: '${todayDistance.toStringAsFixed(2)} km',
+                label: 'DOWNHILL',
+              ),
+              _HomeActivityValue(
+                icon: Icons.south_east,
+                value: '$todayVertical m',
+                label: 'VERTICAL',
+              ),
+              _HomeActivityValue(
+                icon: Icons.bolt,
+                value: '${todayMaxSpeed.toStringAsFixed(0)} km/h',
+                label: 'TOP SPEED',
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: _slatePanel,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'LATEST SESSION',
+                style: TextStyle(
+                  color: _champagne,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.8,
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (latestSession == null)
+                const Text(
+                  'Your first recorded run will appear here.',
+                  style: TextStyle(color: _mutedSlate, fontSize: 12),
+                )
+              else
+                Text(
+                  '${latestSession.zoneName} · ${latestSession.downhillDistanceKm.toStringAsFixed(2)} km downhill · ${latestSession.verticalDropM} m vertical',
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildFriendsTab() {
     final leaderboard = _buildDailyLeaderboard();
     final friendIds = _friendIds.toList()
@@ -3688,7 +4464,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'HOME',
+                            'FRIENDS',
                             style: TextStyle(
                               color: _ivory,
                               fontSize: 18,
@@ -4294,7 +5070,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                           _selectedZone.center.longitude,
                         ),
                         zoom: _selectedZone.zoom,
-                        tilt: 0,
+                        bearing: _mapViewBearing,
+                        tilt: _is3DEnabled ? 60 : 0,
                       ),
                       styleString: _mapLibreStyleString,
                       minMaxZoomPreference: const maplibre.MinMaxZoomPreference(
@@ -4302,12 +5079,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         23,
                       ),
                       rotateGesturesEnabled: true,
-                      tiltGesturesEnabled: false,
+                      tiltGesturesEnabled: true,
                       onMapCreated: _handleMapLibreCreated,
                       onStyleLoadedCallback: _handleMapLibreStyleLoaded,
+                      onCameraMove: _handleMapLibreCameraMove,
+                      onCameraIdle: _handleMapLibreCameraIdle,
                       trackCameraPosition: true,
                       logoEnabled: false,
-                      compassEnabled: true,
+                      compassEnabled: false,
                     ),
                   )
                 : const SizedBox.shrink(),
@@ -4329,9 +5108,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   ),
                   children: [
                     TileLayer(
-                      urlTemplate: _useSatelliteMap
-                          ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-                          : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      urlTemplate: switch (_mapStyleMode) {
+                        _MapStyleMode.satellite => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                        _MapStyleMode.light => 'https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
+                        _MapStyleMode.ski =>
+                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                      },
                       userAgentPackageName:
                           'com.example.flutter_application_ski',
                     ),
@@ -4363,20 +5145,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         builder: (context, live, child) => Stack(
                           fit: StackFit.expand,
                           children: [
-                            if (live.trackPoints.length > 1)
+                            if (live.trackSegments.any(
+                              (segment) => segment.length > 1,
+                            ))
                               PolylineLayer(
                                 simplificationTolerance: 0.8,
                                 polylines: [
-                                  Polyline(
-                                    points: live.trackPoints,
-                                    color: _champagne.withValues(alpha: 0.3),
-                                    strokeWidth: 8,
-                                  ),
-                                  Polyline(
-                                    points: live.trackPoints,
-                                    color: _champagne,
-                                    strokeWidth: 4,
-                                  ),
+                                  for (final segment in live.trackSegments)
+                                    if (segment.length > 1)
+                                      Polyline(
+                                        points: segment,
+                                        color: _champagne.withValues(
+                                          alpha: 0.3,
+                                        ),
+                                        strokeWidth: 8,
+                                      ),
+                                  for (final segment in live.trackSegments)
+                                    if (segment.length > 1)
+                                      Polyline(
+                                        points: segment,
+                                        color: _champagne,
+                                        strokeWidth: 4,
+                                      ),
                                 ],
                               ),
                             if (live.position != null && live.accuracyM != null)
@@ -4468,26 +5258,82 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             top: 12,
             left: 16,
             right: 16,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                _MapActionChip(
-                  icon: Icons.terrain,
-                  label: _showReliefContours ? 'Contours: ON' : 'Contours: OFF',
-                  active: _showReliefContours,
-                  onTap: () => setState(
-                    () => _showReliefContours = !_showReliefContours,
+            child: FittedBox(
+              alignment: Alignment.centerLeft,
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SegmentedButton<_MapStyleMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: _MapStyleMode.ski,
+                        label: Text('Ski Map'),
+                        tooltip: 'Ski Map',
+                      ),
+                      ButtonSegment(
+                        value: _MapStyleMode.satellite,
+                        label: Text('Satellite'),
+                        tooltip: 'Satellite imagery',
+                      ),
+                      ButtonSegment(
+                        value: _MapStyleMode.light,
+                        label: Text('Light Map'),
+                        tooltip: 'Light Map',
+                      ),
+                    ],
+                    selected: {_mapStyleMode},
+                    showSelectedIcon: false,
+                    onSelectionChanged: (selection) =>
+                        _selectMapStyle(selection.single),
+                    style: ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      padding: const WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                      ),
+                      textStyle: const WidgetStatePropertyAll(
+                        TextStyle(fontSize: 10, fontWeight: FontWeight.w700),
+                      ),
+                      backgroundColor: WidgetStateProperty.resolveWith(
+                        (states) => states.contains(WidgetState.selected)
+                            ? _champagne
+                            : _charcoal.withValues(alpha: 0.9),
+                      ),
+                      foregroundColor: WidgetStateProperty.resolveWith(
+                        (states) => states.contains(WidgetState.selected)
+                            ? _obsidian
+                            : _ivory,
+                      ),
+                      side: WidgetStateProperty.resolveWith(
+                        (states) => BorderSide(
+                          color: states.contains(WidgetState.selected)
+                              ? _champagne
+                              : Colors.white.withValues(alpha: 0.14),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-                _MapActionChip(
-                  icon: _useSatelliteMap
-                      ? Icons.satellite_alt
-                      : Icons.map_outlined,
-                  label: _useSatelliteMap ? 'Satellite' : 'Light',
-                  active: _useSatelliteMap,
-                  onTap: _toggleMapStyle,
-                ),
-              ],
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: kIsWeb
+                        ? 'Toggle real DEM terrain and camera pitch'
+                        : 'Toggle pitch and DEM hillshade; native MapLibre terrain meshes are not available',
+                    child: _MapActionChip(
+                      icon: Icons.view_in_ar,
+                      label: _is3DEnabled ? '3D' : '2D',
+                      active: _is3DEnabled,
+                      onTap: () => unawaited(_toggleMapPerspective()),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  _MapActionChip(
+                    icon: Icons.explore,
+                    label: 'N',
+                    active: false,
+                    onTap: _resetMapBearing,
+                  ),
+                ],
+              ),
             ),
           ),
           Positioned(
@@ -4529,6 +5375,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               onTap: _showPisteLiftStatus,
             ),
           ),
+          if (!_useMapLibre || _mapLibreFailed)
+            Positioned(
+              top: 108,
+              right: 16,
+              child: _MapActionChip(
+                icon: Icons.terrain,
+                label: _showReliefContours ? 'Contours ON' : 'Contours OFF',
+                active: _showReliefContours,
+                onTap: () =>
+                    setState(() => _showReliefContours = !_showReliefContours),
+              ),
+            ),
           if (_selectedMapFeature != null)
             Positioned(
               top: 152,
@@ -4581,7 +5439,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 child: Text(
-                  '© OpenStreetMap contributors${_useSatelliteMap ? ' · imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community' : (_useMapLibre && !_mapLibreFailed ? ' · © OpenMapTiles · OpenFreeMap' : '')}',
+                  '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen${_mapStyleMode == _MapStyleMode.satellite
+                      ? ' · Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community'
+                      : _mapStyleMode == _MapStyleMode.light && (!_useMapLibre || _mapLibreFailed)
+                      ? ' · © CARTO'
+                      : ' · © OpenFreeMap / OpenMapTiles'}',
                   style: const TextStyle(color: _ivory, fontSize: 9),
                 ),
               ),
@@ -4595,66 +5457,91 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Widget _buildHomeTab() => Column(
     children: [
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
         child: SizedBox(
           width: double.infinity,
-          child: SegmentedButton<_HomeSection>(
-            segments: const [
-              ButtonSegment(
-                value: _HomeSection.friends,
-                label: Text('Friends'),
-              ),
-              ButtonSegment(
-                value: _HomeSection.weather,
-                label: Text('Weather'),
-              ),
-              ButtonSegment(
-                value: _HomeSection.account,
-                label: Text('Account'),
-              ),
-            ],
-            selected: {_selectedHomeSection},
-            showSelectedIcon: false,
-            style: ButtonStyle(
-              visualDensity: VisualDensity.compact,
-              padding: const WidgetStatePropertyAll(
-                EdgeInsets.symmetric(horizontal: 6),
-              ),
-              backgroundColor: WidgetStateProperty.resolveWith(
-                (states) => states.contains(WidgetState.selected)
-                    ? _champagne
-                    : _slatePanel,
-              ),
-              foregroundColor: WidgetStateProperty.resolveWith(
-                (states) =>
-                    states.contains(WidgetState.selected) ? _obsidian : _ivory,
-              ),
-              side: const WidgetStatePropertyAll(BorderSide(color: _champagne)),
+          child: Container(
+            height: 48,
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: _deepNight,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: _champagne.withValues(alpha: 0.22)),
             ),
-            onSelectionChanged:
-                _accountDeletionInProgress || _accountDeletionBusy
-                ? null
-                : (selection) {
-                    if (selection.single == _selectedHomeSection) return;
-                    setState(() => _selectedHomeSection = selection.single);
-                    if (_shouldTrackLocation) {
-                      unawaited(_ensureLocationTracking());
-                    } else {
-                      _stopLocationTracking();
-                    }
-                  },
+            child: SegmentedButton<_HomeSection>(
+              segments: const [
+                ButtonSegment(value: _HomeSection.home, label: Text('Home')),
+                ButtonSegment(
+                  value: _HomeSection.friends,
+                  label: Text('Friends'),
+                ),
+                ButtonSegment(
+                  value: _HomeSection.weather,
+                  label: Text('Weather'),
+                ),
+                ButtonSegment(value: _HomeSection.me, label: Text('Me')),
+              ],
+              selected: {_selectedHomeSection},
+              showSelectedIcon: false,
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                padding: const WidgetStatePropertyAll(
+                  EdgeInsets.symmetric(horizontal: 6),
+                ),
+                backgroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? _champagne
+                      : Colors.transparent,
+                ),
+                foregroundColor: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.selected)
+                      ? _obsidian
+                      : _mutedSlate,
+                ),
+                textStyle: WidgetStateProperty.resolveWith(
+                  (states) => TextStyle(
+                    fontSize: 12,
+                    fontWeight: states.contains(WidgetState.selected)
+                        ? FontWeight.w700
+                        : FontWeight.w500,
+                    letterSpacing: 0.15,
+                  ),
+                ),
+                side: const WidgetStatePropertyAll(BorderSide.none),
+                shape: WidgetStatePropertyAll(
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+              ),
+              onSelectionChanged:
+                  _accountDeletionInProgress || _accountDeletionBusy
+                  ? null
+                  : (selection) {
+                      if (selection.single == _selectedHomeSection) return;
+                      setState(() => _selectedHomeSection = selection.single);
+                      if (_shouldTrackLocation) {
+                        unawaited(_ensureLocationTracking());
+                      } else {
+                        _stopLocationTracking();
+                      }
+                    },
+            ),
           ),
         ),
       ),
       Expanded(
         child: switch (_selectedHomeSection) {
+          _HomeSection.home => _buildHomeOverviewTab(),
           _HomeSection.friends => _buildFriendsTab(),
           _HomeSection.weather => WeatherScreen(
             name: _selectedZone.name,
-            latitude: _selectedZone.center.latitude,
-            longitude: _selectedZone.center.longitude,
+            location: _selectedZone.weatherLocation,
+            latitude: _selectedZone.weatherPoint.latitude,
+            longitude: _selectedZone.weatherPoint.longitude,
+            elevationM: _selectedZone.weatherElevationM,
           ),
-          _HomeSection.account => _buildAccountTab(),
+          _HomeSection.me => _buildAccountTab(),
         },
       ),
     ],
@@ -6049,6 +6936,7 @@ class _MyAccountScreen extends StatefulWidget {
 
 class _MyAccountScreenState extends State<_MyAccountScreen> {
   late _AccountProfile _profile = widget.profile;
+  final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
 
   Future<void> _editProfile() async {
     final updatedProfile = await widget.onEditProfile();
@@ -6307,11 +7195,11 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                           size: 20,
                         ),
                         const SizedBox(width: 11),
-                        const Expanded(
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
+                              const Text(
                                 'CHECK FOR UPDATES',
                                 style: TextStyle(
                                   color: _ivory,
@@ -6320,12 +7208,17 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                                   letterSpacing: 0.6,
                                 ),
                               ),
-                              SizedBox(height: 4),
-                              Text(
-                                'Check GitHub Releases for a newer APK',
-                                style: TextStyle(
-                                  color: _mutedSlate,
-                                  fontSize: 10,
+                              const SizedBox(height: 4),
+                              FutureBuilder<PackageInfo>(
+                                future: _packageInfo,
+                                builder: (context, snapshot) => Text(
+                                  snapshot.hasData
+                                      ? 'Krvr v${snapshot.data!.version} · check GitHub Releases'
+                                      : 'Check GitHub Releases for a newer APK',
+                                  style: const TextStyle(
+                                    color: _mutedSlate,
+                                    fontSize: 10,
+                                  ),
                                 ),
                               ),
                             ],
@@ -7050,6 +7943,105 @@ class _MetricTile extends StatelessWidget {
   }
 }
 
+class _HomeActivityValue extends StatelessWidget {
+  const _HomeActivityValue({
+    required this.icon,
+    required this.value,
+    required this.label,
+  });
+
+  final IconData icon;
+  final String value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Expanded(
+    child: Column(
+      children: [
+        Icon(icon, size: 17, color: _champagne),
+        const SizedBox(height: 7),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          label,
+          style: const TextStyle(
+            color: _mutedSlate,
+            fontSize: 8,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.6,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _PersonalRecordTile extends StatelessWidget {
+  const _PersonalRecordTile({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  final IconData icon;
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(13),
+    decoration: BoxDecoration(
+      color: _slatePanel,
+      borderRadius: BorderRadius.circular(18),
+      border: Border.all(color: _champagne.withValues(alpha: 0.15)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Row(
+          children: [
+            Icon(icon, color: _champagne, size: 16),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: _mutedSlate,
+                  fontSize: 8,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.35,
+                ),
+              ),
+            ),
+          ],
+        ),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 class _FrostedGlass extends StatelessWidget {
   final Widget child;
   final BorderRadius borderRadius;
@@ -7396,7 +8388,27 @@ class _SessionDetailSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final points = session.trackPoints;
+    final trackSegments = session.historyPoints.isEmpty
+        ? (session.trackPoints.isEmpty
+              ? const <List<LatLng>>[]
+              : [session.trackPoints])
+        : historyRouteSegments(session.historyPoints);
+    final points = trackSegments.expand((segment) => segment).toList();
+    final startedAt =
+        session.startedAt ??
+        (session.historyPoints.isNotEmpty
+            ? session.historyPoints.first.time
+            : session.completedAt.subtract(
+                Duration(seconds: session.durationSeconds),
+              ));
+    final timeline = _buildSessionTimeline(session, startedAt);
+    final downhillRunNumber = <SkiActivitySegment, int>{};
+    var runNumber = 0;
+    for (final segment in session.activitySegments) {
+      if (segment.type == SkiActivityType.downhill) {
+        downhillRunNumber[segment] = ++runNumber;
+      }
+    }
     Future<void> confirmDelete() async {
       final shouldDelete = await showDialog<bool>(
         context: context,
@@ -7528,20 +8540,28 @@ class _SessionDetailSheet extends StatelessWidget {
                               backgroundColor: Colors.transparent,
                             ),
                             children: [
-                              if (points.length > 1)
+                              if (trackSegments.any(
+                                (segment) => segment.length > 1,
+                              ))
                                 PolylineLayer(
                                   simplificationTolerance: 0.8,
                                   polylines: [
-                                    Polyline(
-                                      points: points,
-                                      color: _champagne.withValues(alpha: 0.3),
-                                      strokeWidth: 8,
-                                    ),
-                                    Polyline(
-                                      points: points,
-                                      color: _champagne,
-                                      strokeWidth: 4,
-                                    ),
+                                    for (final segment in trackSegments)
+                                      if (segment.length > 1)
+                                        Polyline(
+                                          points: segment,
+                                          color: _champagne.withValues(
+                                            alpha: 0.3,
+                                          ),
+                                          strokeWidth: 8,
+                                        ),
+                                    for (final segment in trackSegments)
+                                      if (segment.length > 1)
+                                        Polyline(
+                                          points: segment,
+                                          color: _champagne,
+                                          strokeWidth: 4,
+                                        ),
                                   ],
                                 ),
                               if (points.isNotEmpty)
@@ -7583,37 +8603,66 @@ class _SessionDetailSheet extends StatelessWidget {
               ),
               const SizedBox(height: 14),
               Expanded(
-                child: GridView.count(
-                  crossAxisCount: 2,
-                  childAspectRatio: 2.4,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 8,
+                child: ListView(
                   children: [
-                    _HistoryMetric(
-                      label: 'AVERAGE SPEED',
-                      value:
-                          '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
-                    ),
-                    _HistoryMetric(
-                      label: 'MAX SPEED',
-                      value: '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
-                    ),
-                    _HistoryMetric(
-                      label: 'VERTICAL DROP',
-                      value: '${session.verticalDropM} m',
-                    ),
-                    _HistoryMetric(
-                      label: 'LIFTS TAKEN',
-                      value: '${session.liftsTaken}',
-                    ),
-                    _HistoryMetric(
-                      label: 'DOWNHILL DISTANCE',
-                      value:
-                          '${session.downhillDistanceKm.toStringAsFixed(2)} km',
-                    ),
-                    _HistoryMetric(
-                      label: 'DURATION',
-                      value: _formatSessionDuration(session.durationSeconds),
+                    const _SessionSectionTitle(title: 'SPLITS / RUNS'),
+                    if (session.activitySegments.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 10),
+                        child: Text(
+                          'Run splits will appear when GPS altitude and piste data are available.',
+                          style: TextStyle(color: _mutedSlate, fontSize: 11),
+                        ),
+                      )
+                    else
+                      for (final segment in session.activitySegments)
+                        _ActivitySegmentTile(
+                          segment: segment,
+                          runNumber: downhillRunNumber[segment],
+                        ),
+                    const SizedBox(height: 10),
+                    const _SessionSectionTitle(title: 'ACTIVITY TIMELINE'),
+                    for (final event in timeline)
+                      _SessionTimelineTile(event: event),
+                    const SizedBox(height: 10),
+                    GridView.count(
+                      crossAxisCount: 2,
+                      childAspectRatio: 2.4,
+                      crossAxisSpacing: 12,
+                      mainAxisSpacing: 8,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      children: [
+                        _HistoryMetric(
+                          label: 'AVERAGE SPEED',
+                          value:
+                              '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
+                        ),
+                        _HistoryMetric(
+                          label: 'MAX SPEED',
+                          value:
+                              '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                        ),
+                        _HistoryMetric(
+                          label: 'VERTICAL DROP',
+                          value: '${session.verticalDropM} m',
+                        ),
+                        _HistoryMetric(
+                          label: 'LIFTS TAKEN',
+                          value: '${session.liftsTaken}',
+                        ),
+                        _HistoryMetric(
+                          label: 'DOWNHILL DISTANCE',
+                          value:
+                              '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                        ),
+                        _HistoryMetric(
+                          label: 'DURATION',
+                          value: _formatSessionDuration(
+                            session.durationSeconds,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -7632,6 +8681,206 @@ class _SessionDetailSheet extends StatelessWidget {
       ),
     );
   }
+}
+
+List<_SessionTimelineEvent> _buildSessionTimeline(
+  _SkiSession session,
+  DateTime startedAt,
+) {
+  final events = <_SessionTimelineEvent>[
+    _SessionTimelineEvent(
+      time: startedAt,
+      title: 'Start',
+      detail: session.zoneName,
+      icon: Icons.play_circle_outline,
+      color: _champagne,
+    ),
+  ];
+  for (final segment in session.activitySegments) {
+    final isDownhill = segment.type == SkiActivityType.downhill;
+    events.add(
+      _SessionTimelineEvent(
+        time: segment.startedAt,
+        title: isDownhill ? 'Downhill' : (segment.liftName ?? 'Uphill'),
+        detail: isDownhill
+            ? (segment.pisteName ?? 'Unmapped piste')
+            : '${segment.distanceKm.toStringAsFixed(2)} km ascent',
+        icon: isDownhill ? Icons.downhill_skiing : Icons.cable,
+        color: isDownhill ? _alpineBlue : _champagne,
+      ),
+    );
+  }
+  for (var index = 1; index < session.historyPoints.length; index++) {
+    final previous = session.historyPoints[index - 1];
+    final point = session.historyPoints[index];
+    final gap = point.time.difference(previous.time);
+    if (gap > const Duration(minutes: 1)) {
+      events.add(
+        _SessionTimelineEvent(
+          time: previous.time,
+          title: 'Pause',
+          detail: '${gap.inMinutes} min gap in recorded activity',
+          icon: Icons.pause_circle_outline,
+          color: _mutedSlate,
+        ),
+      );
+    }
+  }
+  events
+    ..add(
+      _SessionTimelineEvent(
+        time: session.completedAt,
+        title: 'Finish',
+        detail: _formatSessionDuration(session.durationSeconds),
+        icon: Icons.flag_outlined,
+        color: _intermediateCoral,
+      ),
+    )
+    ..sort((first, second) => first.time.compareTo(second.time));
+  return events;
+}
+
+class _SessionTimelineEvent {
+  const _SessionTimelineEvent({
+    required this.time,
+    required this.title,
+    required this.detail,
+    required this.icon,
+    required this.color,
+  });
+
+  final DateTime time;
+  final String title;
+  final String detail;
+  final IconData icon;
+  final Color color;
+}
+
+class _SessionSectionTitle extends StatelessWidget {
+  const _SessionSectionTitle({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 7),
+    child: Text(
+      title,
+      style: const TextStyle(
+        color: _champagne,
+        fontSize: 10,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.9,
+      ),
+    ),
+  );
+}
+
+class _ActivitySegmentTile extends StatelessWidget {
+  const _ActivitySegmentTile({required this.segment, this.runNumber});
+
+  final SkiActivitySegment segment;
+  final int? runNumber;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDownhill = segment.type == SkiActivityType.downhill;
+    final title = isDownhill
+        ? 'Run ${runNumber ?? ''}${segment.pisteRef == null ? '' : ' · ${segment.pisteRef}'}'
+        : (segment.liftName ?? 'Uphill');
+    final detail = isDownhill
+        ? (segment.pisteName ?? 'Piste not matched')
+        : 'Ascent segment';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 7),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: _slatePanel,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isDownhill ? Icons.downhill_skiing : Icons.cable,
+            color: isDownhill ? _alpineBlue : _champagne,
+            size: 18,
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: _mutedSlate, fontSize: 9),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '${segment.distanceKm.toStringAsFixed(2)} km\n${segment.verticalMeters} m',
+            textAlign: TextAlign.end,
+            style: const TextStyle(
+              color: _champagne,
+              fontSize: 9,
+              height: 1.4,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SessionTimelineTile extends StatelessWidget {
+  const _SessionTimelineTile({required this.event});
+
+  final _SessionTimelineEvent event;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 5),
+    child: Row(
+      children: [
+        SizedBox(
+          width: 42,
+          child: Text(
+            '${event.time.hour.toString().padLeft(2, '0')}:${event.time.minute.toString().padLeft(2, '0')}',
+            style: const TextStyle(
+              color: _mutedSlate,
+              fontSize: 9,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+        Icon(event.icon, color: event.color, size: 15),
+        const SizedBox(width: 7),
+        Expanded(
+          child: Text(
+            '${event.title} · ${event.detail}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: _ivory, fontSize: 10),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 String _formatSessionDuration(int totalSeconds) {

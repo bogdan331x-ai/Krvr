@@ -9,12 +9,65 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter_application_ski/services/session_recording_service.dart';
 import 'package:flutter_application_ski/services/session_estimates.dart';
+import 'package:flutter_application_ski/services/gps_fix_filter.dart';
 import 'package:flutter_application_ski/services/ski_account_storage.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
 import 'package:flutter_application_ski/models/history_models.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('GPS fixes reject noise, implausible speed, and poor accuracy', () {
+    final time = DateTime.utc(2026, 1, 1);
+    const origin = LatLng(46, 10);
+    GpsFixAssessment assess({
+      required double offsetMeters,
+      required int seconds,
+      double accuracy = 5,
+    }) => assessGpsFix(
+      point: LatLng(46 + offsetMeters / 111000, 10),
+      timestamp: time.add(Duration(seconds: seconds)),
+      accuracyMeters: accuracy,
+      previousPoint: origin,
+      previousTimestamp: time,
+      previousFixTimestamp: time,
+      previousAnchorAccuracyMeters: 5,
+    );
+
+    expect(assess(offsetMeters: 3, seconds: 1).isStationary, isTrue);
+    expect(assess(offsetMeters: 100, seconds: 1).accepted, isFalse);
+    expect(
+      assess(offsetMeters: 10, seconds: 1, accuracy: 26).accepted,
+      isFalse,
+    );
+    final gap = assess(offsetMeters: 1000, seconds: 21);
+    expect(gap.accepted, isTrue);
+    expect(gap.startsNewSegment, isTrue);
+    expect(gap.movementMeters, 0);
+    final moving = assess(offsetMeters: 15, seconds: 2);
+    expect(moving.accepted, isTrue);
+    expect(moving.isStationary, isFalse);
+    expect(moving.speedKmh, inInclusiveRange(20, 35));
+  });
+
+  test('history samples split into separate segments after GPS gaps', () {
+    final start = DateTime.utc(2026, 1, 1);
+    final points = [
+      for (final second in [0, 5, 26])
+        HistoryPoint(
+          position: LatLng(46 + second / 111000, 10),
+          time: start.add(Duration(seconds: second)),
+          altitude: 1000,
+          speed: 10,
+        ),
+    ];
+
+    final segments = splitHistoryTrack(points);
+
+    expect(segments, hasLength(2));
+    expect(segments.first, hasLength(2));
+    expect(segments.last, hasLength(1));
+  });
 
   test('records timestamped samples only for the current session', () {
     final service = SessionRecordingService();
@@ -64,7 +117,7 @@ void main() {
     expect(saved.first.altitude, 1234);
     expect(saved.first.speed, 14.4);
     expect(saved.last.altitude, isNull);
-    expect(saved.last.speed, isNull);
+    expect(saved.last.speed, 0);
     service.start(start.add(const Duration(hours: 1)));
     expect(service.snapshot(), isEmpty);
     expect(saved, hasLength(2));

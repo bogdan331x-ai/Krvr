@@ -27,6 +27,9 @@ const _skiZones = [
     description: 'Silvretta Arena piste and lift network',
     center: LatLng(46.974, 10.279),
     zoom: 11.5,
+    weatherPoint: LatLng(46.9823, 10.3374),
+    weatherElevationM: 2320,
+    weatherLocation: 'Idalp · 2,320 m',
     geoJsonAsset: 'assets/data/ischgl_slopes.geojson',
   ),
   _SkiZone(
@@ -36,6 +39,9 @@ const _skiZones = [
     description: 'Mapped Valea Dorului and Valea Soarelui ski sector',
     center: LatLng(45.359, 25.495),
     zoom: 12.4,
+    weatherPoint: LatLng(45.3534, 25.4898),
+    weatherElevationM: 2000,
+    weatherLocation: 'Cota 2000 · 2,000 m',
     geoJsonAsset: 'assets/data/sinaia_slopes.geojson',
   ),
   _SkiZone(
@@ -45,6 +51,9 @@ const _skiZones = [
     description: 'Use real device GPS or the emulator location',
     center: LatLng(44.4268, 26.1025),
     zoom: 12.5,
+    weatherPoint: LatLng(44.4268, 26.1025),
+    weatherElevationM: 80,
+    weatherLocation: 'Test point · 80 m',
   ),
 ];
 

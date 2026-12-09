@@ -2,6 +2,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../models/history_models.dart';
+import 'gps_fix_filter.dart';
 
 class SessionRecordingService {
   final List<HistoryPoint> _points = [];
@@ -21,7 +22,19 @@ class SessionRecordingService {
     final startedAt = _startedAt;
     if (!isRecording ||
         startedAt == null ||
-        position.timestamp.isBefore(startedAt)) {
+        position.timestamp.isBefore(startedAt) ||
+        !position.latitude.isFinite ||
+        position.latitude < -90 ||
+        position.latitude > 90 ||
+        !position.longitude.isFinite ||
+        position.longitude < -180 ||
+        position.longitude > 180 ||
+        !position.accuracy.isFinite ||
+        position.accuracy < 0 ||
+        position.accuracy > gpsMaximumAccuracyMeters ||
+        !speedKmh.isFinite ||
+        speedKmh < 0 ||
+        speedKmh > gpsMaximumSpeedKmh) {
       return;
     }
     _points.add(
@@ -29,7 +42,7 @@ class SessionRecordingService {
         position: LatLng(position.latitude, position.longitude),
         time: position.timestamp,
         altitude: altitudeM,
-        speed: position.speed.isFinite && position.speed >= 0 ? speedKmh : null,
+        speed: speedKmh,
       ),
     );
   }

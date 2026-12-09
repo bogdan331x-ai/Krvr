@@ -3,6 +3,28 @@ import 'package:latlong2/latlong.dart';
 
 import '../services/weather_service.dart';
 
+const historyTrackSegmentGap = Duration(seconds: 20);
+
+List<List<HistoryPoint>> splitHistoryTrack(List<HistoryPoint> points) {
+  final segments = <List<HistoryPoint>>[];
+  for (final point in points) {
+    if (segments.isEmpty ||
+        point.time.difference(segments.last.last.time) <= Duration.zero ||
+        point.time.difference(segments.last.last.time) >
+            historyTrackSegmentGap) {
+      segments.add([point]);
+    } else {
+      segments.last.add(point);
+    }
+  }
+  return segments;
+}
+
+List<List<LatLng>> historyRouteSegments(List<HistoryPoint> points) =>
+    splitHistoryTrack(points)
+        .map((segment) => segment.map((point) => point.position).toList())
+        .toList();
+
 class HistoryPoint {
   const HistoryPoint({
     required this.position,
@@ -51,6 +73,89 @@ class HistoryPoint {
       time: parsedTime,
       altitude: finite(value['altitude']),
       speed: finite(value['speed']),
+    );
+  }
+}
+
+enum SkiActivityType { ascent, downhill }
+
+class SkiActivitySegment {
+  const SkiActivitySegment({
+    required this.type,
+    required this.startedAt,
+    required this.endedAt,
+    required this.distanceKm,
+    required this.verticalMeters,
+    required this.averageSpeedKmh,
+    required this.maxSpeedKmh,
+    this.pisteRef,
+    this.pisteName,
+    this.liftName,
+  });
+
+  final SkiActivityType type;
+  final DateTime startedAt;
+  final DateTime endedAt;
+  final double distanceKm;
+  final int verticalMeters;
+  final double averageSpeedKmh;
+  final double maxSpeedKmh;
+  final String? pisteRef;
+  final String? pisteName;
+  final String? liftName;
+
+  Map<String, Object?> toJson() => {
+    'type': type.name,
+    'startedAt': startedAt.toUtc().toIso8601String(),
+    'endedAt': endedAt.toUtc().toIso8601String(),
+    'distanceKm': distanceKm,
+    'verticalMeters': verticalMeters,
+    'averageSpeedKmh': averageSpeedKmh,
+    'maxSpeedKmh': maxSpeedKmh,
+    if (pisteRef != null) 'pisteRef': pisteRef,
+    if (pisteName != null) 'pisteName': pisteName,
+    if (liftName != null) 'liftName': liftName,
+  };
+
+  static SkiActivitySegment? fromJson(Object? value) {
+    if (value is! Map ||
+        value['type'] is! String ||
+        value['startedAt'] is! String ||
+        value['endedAt'] is! String) {
+      return null;
+    }
+    SkiActivityType? type;
+    for (final entry in SkiActivityType.values) {
+      if (entry.name == value['type']) {
+        type = entry;
+        break;
+      }
+    }
+    final startedAt = DateTime.tryParse(value['startedAt'] as String);
+    final endedAt = DateTime.tryParse(value['endedAt'] as String);
+    if (type == null || startedAt == null || endedAt == null) return null;
+    double number(String key) {
+      final item = value[key];
+      return item is num && item.toDouble().isFinite ? item.toDouble() : 0;
+    }
+
+    return SkiActivitySegment(
+      type: type,
+      startedAt: startedAt,
+      endedAt: endedAt,
+      distanceKm: number('distanceKm'),
+      verticalMeters: number('verticalMeters').round(),
+      averageSpeedKmh: number('averageSpeedKmh'),
+      maxSpeedKmh: number('maxSpeedKmh'),
+      pisteRef: value['pisteRef'] is String
+          ? value['pisteRef'] as String
+          : null,
+      pisteName: value['pisteName'] is String
+          ? value['pisteName'] as String
+          : null,
+      liftName: value['liftName'] is String
+          ? value['liftName'] as String
+          : null,
     );
   }
 }
