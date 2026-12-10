@@ -6,14 +6,14 @@ import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/weather_service.dart';
+import '../theme/space_theme.dart';
 
-const _weatherInk = Color(0xFF090B0F);
-const _weatherNight = Color(0xFF101725);
-const _weatherCard = Color(0xFF161D2B);
-const _weatherGold = Color(0xFFE2C792);
-const _weatherBlue = Color(0xFF7DD3FC);
-const _weatherMuted = Color(0xFF9AA6B8);
-const _weatherText = Color(0xFFF6F8FB);
+const _weatherInk = SpacePalette.background;
+const _weatherCard = Color(0xB8141B2D);
+const _weatherGold = SpacePalette.orange;
+const _weatherBlue = SpacePalette.blue;
+const _weatherMuted = SpacePalette.muted;
+const _weatherText = SpacePalette.text;
 
 class WeatherScreen extends StatefulWidget {
   const WeatherScreen({
@@ -94,97 +94,42 @@ class _WeatherScreenState extends State<WeatherScreen> {
     },
   );
 
-  Widget _buildWeather(WeatherSnapshot weather) => LayoutBuilder(
-    builder: (context, constraints) {
-      final width = constraints.maxWidth;
-      final cardWidth = (width - 10) / 2;
-      return ListView(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
-        children: [
-          _buildCurrentWeather(weather),
-          const SizedBox(height: 12),
-          _buildHourlyCard(weather),
-          const SizedBox(height: 12),
-          _buildDailyCard(weather),
-          const SizedBox(height: 12),
-          _buildSnowAndMapCard(weather),
-          const SizedBox(height: 12),
-          for (final pair in [
-            [
-              _MetricCard(
-                width: cardWidth,
-                icon: Icons.wb_sunny_outlined,
-                label: 'UV INDEX',
-                value: _format(weather.uvIndex, ''),
-                detail: _uvDescription(weather.uvIndex),
-                color: _weatherGold,
-              ),
-              _MetricCard(
-                width: cardWidth,
-                icon: Icons.water_drop_outlined,
-                label: 'HUMIDITY',
-                value: _format(weather.humidity, '%', decimals: 0),
-                detail: 'Relative humidity',
-                color: _weatherBlue,
-              ),
-            ],
-            [
-              _WindCard(width: cardWidth, weather: weather),
-              _PressureCard(width: cardWidth, pressure: weather.pressure),
-            ],
-            [
-              _MetricCard(
-                width: cardWidth,
-                icon: Icons.visibility_outlined,
-                label: 'VISIBILITY',
-                value: weather.visibility == null
-                    ? '—'
-                    : '${(weather.visibility! / 1000).toStringAsFixed(1)} km',
-                detail: 'Mountain visibility',
-                color: _weatherBlue,
-              ),
-              _MetricCard(
-                width: cardWidth,
-                icon: Icons.grain,
-                label: 'PRECIPITATION',
-                value: _format(weather.precipitation, ' mm'),
-                detail: 'Current hour',
-                color: _weatherGold,
-              ),
-            ],
-          ]) ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: pair,
-            ),
-            const SizedBox(height: 10),
-          ],
-          const SizedBox(height: 10),
-          _SunCard(
-            sunrise: weather.sunrise,
-            sunset: weather.sunset,
-            date: weather.sunrise ?? DateTime.now(),
-          ),
-          const SizedBox(height: 12),
-          const Center(
-            child: Text(
-              'Live mountain forecast · Open-Meteo',
-              style: TextStyle(color: _weatherMuted, fontSize: 11),
-            ),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => setState(_load),
-            icon: const Icon(Icons.refresh),
-            label: const Text('Refresh forecast'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: _weatherGold,
-              side: BorderSide(color: _weatherGold.withValues(alpha: 0.55)),
-            ),
-          ),
-        ],
-      );
-    },
+  Widget _buildWeather(WeatherSnapshot weather) => ListView(
+    padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
+    children: [
+      _buildCurrentWeather(weather),
+      const SizedBox(height: 12),
+      _buildHourlyCard(weather),
+      const SizedBox(height: 12),
+      _buildDailyCard(weather),
+      const SizedBox(height: 12),
+      _buildSnowAndMapCard(weather),
+      const SizedBox(height: 12),
+      WeatherMetrics(weather: weather),
+      const SizedBox(height: 10),
+      _SunCard(
+        sunrise: weather.sunrise,
+        sunset: weather.sunset,
+        date: weather.sunrise ?? DateTime.now(),
+      ),
+      const SizedBox(height: 12),
+      const Center(
+        child: Text(
+          'Live mountain forecast · Open-Meteo',
+          style: TextStyle(color: _weatherMuted, fontSize: 11),
+        ),
+      ),
+      const SizedBox(height: 10),
+      OutlinedButton.icon(
+        onPressed: () => setState(_load),
+        icon: const Icon(Icons.refresh),
+        label: const Text('Refresh forecast'),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: _weatherGold,
+          side: BorderSide(color: _weatherGold.withValues(alpha: 0.55)),
+        ),
+      ),
+    ],
   );
 
   Widget _buildCurrentWeather(WeatherSnapshot weather) => Container(
@@ -193,11 +138,16 @@ class _WeatherScreenState extends State<WeatherScreen> {
       gradient: const LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: [Color(0xFF263449), _weatherNight, _weatherInk],
-        stops: [0, 0.48, 1],
+        colors: [
+          Color(0xE0263E6C),
+          Color(0xD914203B),
+          Color(0xDE101525),
+          Color(0xE0241720),
+        ],
+        stops: [0, 0.35, 0.72, 1],
       ),
       borderRadius: BorderRadius.circular(26),
-      border: Border.all(color: _weatherGold.withValues(alpha: 0.34)),
+      border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
       boxShadow: [
         BoxShadow(
           color: _weatherBlue.withValues(alpha: 0.08),
@@ -533,7 +483,7 @@ class _WeatherPanel extends StatelessWidget {
     decoration: BoxDecoration(
       color: _weatherCard,
       borderRadius: BorderRadius.circular(22),
-      border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+      border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -578,9 +528,72 @@ class _WeatherPanel extends StatelessWidget {
   );
 }
 
+class WeatherMetrics extends StatelessWidget {
+  const WeatherMetrics({super.key, required this.weather});
+
+  final WeatherSnapshot weather;
+
+  @override
+  Widget build(BuildContext context) {
+    final pairs = <List<Widget>>[
+      [
+        _MetricCard(
+          icon: Icons.wb_sunny_outlined,
+          label: 'UV INDEX',
+          value: _format(weather.uvIndex, ''),
+          detail: _uvDescription(weather.uvIndex),
+          color: _weatherGold,
+        ),
+        _MetricCard(
+          icon: Icons.water_drop_outlined,
+          label: 'HUMIDITY',
+          value: _format(weather.humidity, '%', decimals: 0),
+          detail: 'Relative humidity',
+          color: _weatherBlue,
+        ),
+      ],
+      [_WindCard(weather: weather), _PressureCard(pressure: weather.pressure)],
+      [
+        _MetricCard(
+          icon: Icons.visibility_outlined,
+          label: 'VISIBILITY',
+          value: weather.visibility == null
+              ? '—'
+              : '${(weather.visibility! / 1000).toStringAsFixed(1)} km',
+          detail: 'Mountain visibility',
+          color: _weatherBlue,
+        ),
+        _MetricCard(
+          icon: Icons.grain,
+          label: 'PRECIPITATION',
+          value: _format(weather.precipitation, ' mm'),
+          detail: 'Current hour',
+          color: _weatherGold,
+        ),
+      ],
+    ];
+    return Column(
+      children: [
+        for (final pair in pairs) ...[
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: pair[0]),
+                const SizedBox(width: 12),
+                Expanded(child: pair[1]),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+      ],
+    );
+  }
+}
+
 class _MetricCard extends StatelessWidget {
   const _MetricCard({
-    required this.width,
     required this.icon,
     required this.label,
     required this.value,
@@ -588,7 +601,6 @@ class _MetricCard extends StatelessWidget {
     required this.color,
   });
 
-  final double width;
   final IconData icon;
   final String label;
   final String value;
@@ -597,13 +609,12 @@ class _MetricCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    width: width,
-    height: 142,
+    constraints: const BoxConstraints(minHeight: 142),
     padding: const EdgeInsets.all(14),
     decoration: BoxDecoration(
       color: _weatherCard,
       borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+      border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -628,14 +639,17 @@ class _MetricCard extends StatelessWidget {
           ],
         ),
         const Spacer(),
-        Text(
-          value,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            color: _weatherText,
-            fontSize: 23,
-            fontWeight: FontWeight.w600,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: const TextStyle(
+              color: _weatherText,
+              fontSize: 23,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
         const SizedBox(height: 4),
@@ -651,20 +665,18 @@ class _MetricCard extends StatelessWidget {
 }
 
 class _WindCard extends StatelessWidget {
-  const _WindCard({required this.width, required this.weather});
+  const _WindCard({required this.weather});
 
-  final double width;
   final WeatherSnapshot weather;
 
   @override
   Widget build(BuildContext context) => Container(
-    width: width,
-    height: 142,
+    constraints: const BoxConstraints(minHeight: 142),
     padding: const EdgeInsets.all(14),
     decoration: BoxDecoration(
       color: _weatherCard,
       borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+      border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -673,13 +685,17 @@ class _WindCard extends StatelessWidget {
           children: [
             Icon(Icons.air, size: 17, color: _weatherBlue),
             SizedBox(width: 7),
-            Text(
-              'WIND',
-              style: TextStyle(
-                color: _weatherMuted,
-                fontSize: 9,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.65,
+            Expanded(
+              child: Text(
+                'WIND',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: _weatherMuted,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.65,
+                ),
               ),
             ),
           ],
@@ -730,22 +746,20 @@ class _WindCard extends StatelessWidget {
 }
 
 class _PressureCard extends StatelessWidget {
-  const _PressureCard({required this.width, required this.pressure});
+  const _PressureCard({required this.pressure});
 
-  final double width;
   final double? pressure;
 
   @override
   Widget build(BuildContext context) {
     final pressureValue = pressure;
     return Container(
-      width: width,
-      height: 142,
+      constraints: const BoxConstraints(minHeight: 142),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: _weatherCard,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -754,44 +768,60 @@ class _PressureCard extends StatelessWidget {
             children: [
               Icon(Icons.speed, size: 17, color: _weatherGold),
               SizedBox(width: 7),
-              Text(
-                'PRESSURE',
-                style: TextStyle(
-                  color: _weatherMuted,
-                  fontSize: 9,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.65,
+              Expanded(
+                child: Text(
+                  'PRESSURE',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: _weatherMuted,
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.65,
+                  ),
                 ),
               ),
             ],
           ),
           const Spacer(),
           Center(
-            child: SizedBox(
-              width: 60,
-              height: 60,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CircularProgressIndicator(
-                    value: pressureValue == null
-                        ? null
-                        : ((pressureValue - 900) / 150).clamp(0, 1).toDouble(),
-                    strokeWidth: 5,
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    valueColor: const AlwaysStoppedAnimation(_weatherGold),
-                  ),
-                  Text(
-                    pressureValue == null
-                        ? '—'
-                        : pressureValue.round().toString(),
-                    style: const TextStyle(
-                      color: _weatherText,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: SizedBox(
+                width: 60,
+                height: 60,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    CircularProgressIndicator(
+                      value: pressureValue == null
+                          ? null
+                          : ((pressureValue - 900) / 150)
+                                .clamp(0, 1)
+                                .toDouble(),
+                      strokeWidth: 5,
+                      backgroundColor: Colors.white.withValues(alpha: 0.1),
+                      valueColor: const AlwaysStoppedAnimation(_weatherGold),
                     ),
-                  ),
-                ],
+                    Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          pressureValue == null
+                              ? '—'
+                              : pressureValue.round().toString(),
+                          maxLines: 1,
+                          style: const TextStyle(
+                            color: _weatherText,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -799,6 +829,8 @@ class _PressureCard extends StatelessWidget {
           const Center(
             child: Text(
               'hPa · sea-level',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(color: _weatherMuted, fontSize: 10),
             ),
           ),
@@ -1110,7 +1142,7 @@ class _SunArcPainter extends CustomPainter {
       9,
       Paint()
         ..shader =
-            const RadialGradient(colors: [_weatherGold, Color(0x00E2C792)])
+            const RadialGradient(colors: [_weatherGold, Color(0x00FFAD70)])
                 .createShader(
                   Rect.fromCircle(
                     center: Offset(sunX, size.height * 0.7),

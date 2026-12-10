@@ -82,6 +82,11 @@ service cloud.firestore {
         allow read: if owns(uid) || ownerHasAddedViewer(uid);
         allow write: if owns(uid);
       }
+
+      match /friendProfile/{documentId} {
+        allow read: if owns(uid) || ownerHasAddedViewer(uid);
+        allow write: if owns(uid);
+      }
     }
   }
 }

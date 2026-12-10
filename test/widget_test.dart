@@ -10,7 +10,7 @@ void main() {
   ) async {
     await tester.pumpWidget(const MaterialApp(home: AuthScreen()));
 
-    expect(find.text('Sign in to your ski tracker'), findsOneWidget);
+    expect(find.text('Sign in to Krvr'), findsOneWidget);
     expect(find.text('Sign in'), findsOneWidget);
     expect(find.byType(TextFormField), findsNWidgets(2));
 

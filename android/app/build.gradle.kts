@@ -5,6 +5,20 @@ val releaseKeyProperties = Properties()
 if (releaseKeyPropertiesFile.exists()) {
     releaseKeyPropertiesFile.inputStream().use(releaseKeyProperties::load)
 }
+val releaseStoreFile = releaseKeyProperties.getProperty("storeFile")
+    ?: System.getenv("ANDROID_KEYSTORE_PATH")
+val releaseStorePassword = releaseKeyProperties.getProperty("storePassword")
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = releaseKeyProperties.getProperty("keyAlias")
+    ?: System.getenv("ANDROID_KEY_ALIAS")
+val releaseKeyPassword = releaseKeyProperties.getProperty("keyPassword")
+    ?: System.getenv("ANDROID_KEY_PASSWORD")
+val releaseSigningConfigured = listOf(
+    releaseStoreFile,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { !it.isNullOrBlank() }
 
 plugins {
     id("com.android.application")
@@ -39,26 +53,31 @@ android {
     }
 
     signingConfigs {
-        if (releaseKeyPropertiesFile.exists()) {
+        if (releaseSigningConfigured) {
             create("release") {
-                keyAlias = releaseKeyProperties.getProperty("keyAlias")
-                keyPassword = releaseKeyProperties.getProperty("keyPassword")
-                storeFile = file(
-                    requireNotNull(releaseKeyProperties.getProperty("storeFile")) {
-                        "storeFile must be set in android/key.properties"
-                    },
-                )
-                storePassword = releaseKeyProperties.getProperty("storePassword")
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                storeFile = file(requireNotNull(releaseStoreFile))
+                storePassword = releaseStorePassword
             }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = if (releaseKeyPropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "preReleaseBuild") {
+        doFirst {
+            check(releaseSigningConfigured) {
+                "Release signing is not configured. Set android/key.properties or the ANDROID_KEYSTORE_* and ANDROID_KEY_* environment variables."
+            }
+            check(file(requireNotNull(releaseStoreFile)).isFile) {
+                "The configured Android release keystore does not exist."
             }
         }
     }

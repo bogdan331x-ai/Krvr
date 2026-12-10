@@ -1,16 +1,16 @@
 part of '../main.dart';
 
-const _obsidian = Color(0xFF090B0F);
-const _charcoal = Color(0xFF101520);
-const _slatePanel = Color(0xFF161D2B);
-const _midnight = Color(0xFF0E131D);
-const _deepNight = Color(0xFF07090E);
-const _ivory = Color(0xFFF6F8FB);
-const _mutedSlate = Color(0xFF9AA6B8);
-const _champagne = Color(0xFFE2C792);
-const _warmAmber = Color(0xFFC89D54);
-const _glacierCyan = Color(0xFF5CE1E6);
-const _alpineBlue = Color(0xFF7DD3FC);
+const _obsidian = SpacePalette.background;
+const _charcoal = Color(0xFF101629);
+const _slatePanel = SpacePalette.surface;
+const _midnight = SpacePalette.night;
+const _deepNight = SpacePalette.background;
+const _ivory = SpacePalette.text;
+const _mutedSlate = SpacePalette.muted;
+const _champagne = SpacePalette.orange;
+const _warmAmber = SpacePalette.orangeDeep;
+const _glacierCyan = Color(0xFF659DFF);
+const _alpineBlue = SpacePalette.blue;
 const _easyBlue = Color(0xFF60A5FA);
 const _intermediateCoral = Color(0xFFF87171);
 const _friendPresenceFreshDuration = Duration(seconds: 30);

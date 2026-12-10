@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../models/history_models.dart';
 import '../services/gpx_exporter.dart';
+import '../theme/space_theme.dart';
 
 export '../models/history_models.dart';
 
@@ -179,7 +180,8 @@ class _HistoryDetailState extends State<_HistoryDetail> {
     final weather = session.weather;
     return Scaffold(
       appBar: AppBar(title: Text(session.name)),
-      body: ListView(
+      body: SpaceBackground(
+        child: ListView(
         key: const ValueKey('history-detail-list'),
         padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
         children: [
@@ -331,6 +333,7 @@ class _HistoryDetailState extends State<_HistoryDetail> {
           ),
         ],
       ),
+      ),
     );
   }
 }
@@ -345,8 +348,9 @@ class _Metric extends StatelessWidget {
     width: 150,
     padding: const EdgeInsets.all(12),
     decoration: BoxDecoration(
-      color: const Color(0xff161d2b),
+      color: SpacePalette.surface.withValues(alpha: 0.72),
       borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: SpacePalette.border),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -383,7 +387,7 @@ class _RouteMap extends StatelessWidget {
         : routeSegments.expand((segment) => segment).toList();
     if (mapRoute.isEmpty) {
       return const ColoredBox(
-        color: Color(0xff161d2b),
+        color: SpacePalette.surface,
         child: Center(child: Text('No recorded route is available')),
       );
     }
@@ -415,7 +419,7 @@ class _RouteMap extends StatelessWidget {
                   if (segment.length > 1)
                     Polyline(
                       points: segment,
-                      color: const Color(0xffe2c792),
+                      color: SpacePalette.orange,
                       strokeWidth: 4,
                     ),
               ],
@@ -589,7 +593,7 @@ class _ChartPainter extends CustomPainter {
     canvas.drawPath(
       path,
       Paint()
-        ..color = const Color(0xffe2c792)
+        ..color = SpacePalette.orange
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2,
     );

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing version tag to publish (for example v0.2.0)
+        description: Existing version tag to publish (for example v0.2.7)
         required: true
-        default: v0.2.0
+        default: v0.2.7
         type: string
 
 permissions:
@@ -23,6 +23,16 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Verify release version
+        run: |
+          version="$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml)"
+          test "${RELEASE_TAG}" = "v${version}" || {
+            echo "Release tag must match the version in pubspec.yaml." >&2
+            exit 1
+          }
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -40,12 +50,36 @@ jobs:
         run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Android release keystore secret is required}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
+          : "${ANDROID_KEY_ALIAS:?Android release key alias is required}"
+          : "${ANDROID_KEY_PASSWORD:?Android release key password is required}"
+          export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/krvr-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          flutter build apk --release
 
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/ski-app-${RELEASE_TAG}.apk"
 
-      - name: Publish APK to GitHub Release
+      - name: Publish v0.2.7 APK to GitHub Release
+        if: env.RELEASE_TAG == 'v0.2.7'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Ski Tracker ${{ env.RELEASE_TAG }}
+          body: New colors & Glass UI, map fixes, weather fixes
+          files: build/app/outputs/flutter-apk/ski-app-${{ env.RELEASE_TAG }}.apk
+          fail_on_unmatched_files: true
+
+      - name: Publish other APK to GitHub Release
+        if: env.RELEASE_TAG != 'v0.2.7'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}

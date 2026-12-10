@@ -4,10 +4,32 @@ Krvr is a Flutter ski tracking application.
 
 Friends, Weather and Account are available in the Home tab.
 
+## Android releases
+
+Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
+
+Release APKs require the same application ID and signing key as the installed
+version. An APK signed with a different key cannot update it; a replacement
+key cannot recover that compatibility. Keep the existing keystore and its
+credentials private and backed up. Do not uninstall the existing app merely to
+work around signing problems without first backing up its data.
+
+For local release builds, configure the ignored `android/key.properties` with
+`storeFile` (relative to `android/app` or absolute), `storePassword`, `keyAlias`
+and `keyPassword`. Alternatively, set `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
+Without these credentials, release builds fail; debug builds remain available.
+
+For the GitHub release workflow, configure repository secrets
+`ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
+The workflow builds the requested tag and refuses a tag that does not match the
+app version.
+
 ## Ski map data
 
-The map uses OpenFreeMap/OpenStreetMap for the light style and Esri World
-Imagery for satellite imagery, without a Google Maps API key. To merge updated
+The map uses OpenFreeMap for Light Map (OpenStreetMap tiles as a fallback) and
+Esri World Imagery for Satellite, without a Google Maps API key. To merge updated
 OpenStreetMap downhill pistes and lifts for Silvretta, including relations, run
 `python tool/update_ischgl_data.py`. The update retains existing features.
 
@@ -23,6 +45,13 @@ reference. Unreferenced segments can help identify the connected network but
 are not displayed or included in the count.
 The bundled OSM snapshot currently contains 77 matching references; coverage
 depends on the mapped data and is not an authoritative resort inventory.
+
+The map opens at the latest recent GPS fix, or the selected resort when no fix
+is available. Use My location to recenter; moving GPS fixes do not move the
+camera. Drag or scroll along a map edge to zoom. Friend profile thumbnails are
+shared only with users the owner has added as friends. Deploy the updated
+`firestore.rules` before using this feature; existing users publish their
+thumbnail on their next account save.
 
 ## Session history and GPX
 
@@ -40,7 +69,8 @@ vertical and speed calculations are unchanged.
 
 Weather is provided by Open-Meteo without an API key. A current weather snapshot
 is saved at the beginning of a new recording when available; older sessions
-show unavailable weather.
+show unavailable weather. Home conditions refresh every five minutes while the
+app is active, when returning to Home, and when the app resumes.
 
 ## Account deletion
 

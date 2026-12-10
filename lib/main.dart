@@ -33,6 +33,10 @@ import 'services/ski_account_storage.dart';
 import 'services/ski_activity_analyzer.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
+import 'theme/space_theme.dart';
+import 'widgets/accent_reflection.dart';
+import 'widgets/home_section_bar.dart';
+import 'widgets/map_edge_zoom.dart';
 
 part 'models/app_constants.dart';
 part 'models/dashboard_models.dart';
@@ -54,10 +58,21 @@ class SkiTrackerApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: _obsidian,
+        iconTheme: const IconThemeData(size: 20, weight: 400),
+        primaryIconTheme: const IconThemeData(size: 20, weight: 400),
+        cardTheme: CardThemeData(
+          color: _slatePanel.withValues(alpha: 0.72),
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: const BorderSide(color: SpacePalette.border),
+          ),
+        ),
         colorScheme: const ColorScheme.dark(
           primary: _alpineBlue,
           secondary: _champagne,
           surface: _slatePanel,
+          error: SpacePalette.red,
         ),
       ),
       home: StreamBuilder<User?>(
@@ -299,7 +314,7 @@ class LiveDashboardScreen extends StatefulWidget {
 
 enum _HomeSection { home, friends, weather, me }
 
-enum _MapStyleMode { ski, satellite, light }
+enum _MapStyleMode { satellite, light }
 
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     with WidgetsBindingObserver {
@@ -320,10 +335,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final List<Map<String, dynamic>> _cloudLeaderboard = [];
   final Set<String> _friendIds = {};
   final Map<String, Map<String, dynamic>?> _friendProfiles = {};
+  final Map<String, Map<String, dynamic>?> _friendPhotos = {};
   final Map<String, Map<String, dynamic>?> _friendPresences = {};
   final Map<String, StreamSubscription<Map<String, dynamic>?>>
   _friendProfileSubscriptions = {};
   final Map<String, StreamSubscription<bool>> _friendGrantSubscriptions = {};
+  final Map<String, StreamSubscription<Map<String, dynamic>?>>
+  _friendPhotoSubscriptions = {};
   final Map<String, StreamSubscription<Map<String, dynamic>?>>
   _friendPresenceSubscriptions = {};
   StreamSubscription<List<Map<String, dynamic>>>? _leaderboardSubscription;
@@ -362,6 +380,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _isRecording = false;
   DateTime? _sessionStartedAt;
   late Future<WeatherSnapshot> _homeWeatherFuture;
+  Timer? _homeWeatherTimer;
   bool _shareLiveLocationEnabled = false;
   bool _liveLocationSyncError = false;
   _SkiZone _selectedZone = _skiZones.first;
@@ -389,7 +408,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   DateTime? _lastUpdateAttemptAt;
   bool _isCheckingForUpdates = false;
   bool _isUpdateDialogShowing = false;
-  bool _isFollowingGps = false;
   bool _mapLibreFailed = false;
   bool _mapLibreStyleReady = false;
   bool _mapLibreLayersInstalling = false;
@@ -419,16 +437,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool _showReliefContours = true;
   bool _useMapLibre = true;
-  _MapStyleMode _mapStyleMode = _MapStyleMode.ski;
+  _MapStyleMode _mapStyleMode = _MapStyleMode.satellite;
   bool _is3DEnabled = true;
   final MapController _mapController = MapController();
   maplibre.MapLibreMapController? _mapLibreController;
-  DateTime? _lastMapFollowAt;
-  LatLng? _lastMapFollowPosition;
+  final Set<String> _mapLibreAvatarImages = {};
   LatLng _mapViewCenter = _ischglCenter;
   double? _mapViewZoom;
   double _mapViewBearing = 0;
   LatLng? _pendingFriendFocus;
+  LatLng? _pendingEntryCenter;
+  int _mapEntryGeneration = 0;
 
   double _currentSpeedKmh = 0.0;
   double _currentHeadingDegrees = 0.0;
@@ -498,6 +517,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     _refreshAccountAggregates();
     _homeWeatherFuture = _fetchHomeWeather(_selectedZone);
+    _homeWeatherTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (_isAppInForeground) _refreshHomeWeather();
+    });
     _friendMarkersNotifier.value = _createFriendMarkers();
     _startCloudSubscriptions();
     _accountLoadFuture = _restoreActiveAccount();
@@ -577,12 +599,51 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
-  Future<WeatherSnapshot> _fetchHomeWeather(_SkiZone zone) =>
-      const WeatherService().fetch(
-        zone.weatherPoint.latitude,
-        zone.weatherPoint.longitude,
-        elevationM: zone.weatherElevationM,
-      );
+  Future<WeatherSnapshot> _fetchHomeWeather(_SkiZone zone) {
+    final future = const WeatherService().fetch(
+      zone.weatherPoint.latitude,
+      zone.weatherPoint.longitude,
+      elevationM: zone.weatherElevationM,
+    );
+    unawaited(future.then<void>((_) {}, onError: (Object error, StackTrace stack) {
+      debugPrint('Home weather unavailable: $error\n$stack');
+    }));
+    return future;
+  }
+
+  void _refreshHomeWeather() {
+    if (mounted) {
+      setState(() => _homeWeatherFuture = _fetchHomeWeather(_selectedZone));
+    }
+  }
+
+  Future<String?> _friendPhotoThumbnail(Object? value) async {
+    final bytes = _decodePhotoBytes(value);
+    if (bytes == null) return null;
+    final codec = await ui.instantiateImageCodec(
+      bytes,
+      targetWidth: 96,
+      targetHeight: 96,
+    );
+    try {
+      final frame = await codec.getNextFrame();
+      try {
+        final data = await frame.image.toByteData(
+          format: ui.ImageByteFormat.png,
+        );
+        if (data == null) {
+          throw StateError('Could not encode profile thumbnail.');
+        }
+        return base64Encode(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+        );
+      } finally {
+        frame.image.dispose();
+      }
+    } finally {
+      codec.dispose();
+    }
+  }
 
   ({int verticalMeters, int runs}) _currentSeasonSummary() {
     final now = DateTime.now();
@@ -731,8 +792,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       unawaited(_friendProfileSubscriptions.remove(uid)?.cancel());
       unawaited(_friendGrantSubscriptions.remove(uid)?.cancel());
       unawaited(_friendPresenceSubscriptions.remove(uid)?.cancel());
+      unawaited(_friendPhotoSubscriptions.remove(uid)?.cancel());
       _friendProfiles.remove(uid);
       _friendPresences.remove(uid);
+      _friendPhotos.remove(uid);
     }
     if (removedIds.isNotEmpty && mounted) {
       setState(() {
@@ -763,10 +826,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               (sharingEnabled) {
                 if (!sharingEnabled) {
                   unawaited(_friendPresenceSubscriptions.remove(uid)?.cancel());
+                  unawaited(_friendPhotoSubscriptions.remove(uid)?.cancel());
                   _friendPresences[uid] = null;
+                  _friendPhotos.remove(uid);
                   _refreshFriendFromCloud(uid);
                   return;
                 }
+                _friendPhotoSubscriptions.putIfAbsent(
+                  uid,
+                  () => _repository.watchFriendProfile(uid).listen(
+                    (profile) {
+                      _friendPhotos[uid] = profile;
+                      _refreshFriendFromCloud(uid);
+                    },
+                    onError: (Object error) =>
+                        _reportStreamError('friend photo update', error),
+                  ),
+                );
                 if (_friendPresenceSubscriptions.containsKey(uid)) return;
                 _friendPresenceSubscriptions[uid] = _repository
                     .watchPresence(uid)
@@ -832,7 +908,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             uid: uid,
             username: username,
             avatarIndex: _jsonInt(publicData?['avatarIndex']),
-            photoBytes: null,
+            photoBytes: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
             position: position,
             lastSeenAt: lastSeenAt,
             isLive:
@@ -874,9 +950,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       '${FirebaseAuth.instance.currentUser?.uid == widget.user.uid}.',
     );
     try {
+      final profile = accountData['profile'];
+      final friendPhoto = await _friendPhotoThumbnail(
+        profile is Map ? profile['photoBytes'] : null,
+      );
       final savedUid = await _repository.saveAccount(
         accountData,
         expectedUid: widget.user.uid,
+        friendPhoto: friendPhoto,
       );
       _setCloudSyncStatus(_CloudSyncStatus.synced);
       debugPrint(
@@ -917,8 +998,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (!_isAppInForeground) _cancelMapEntryCentering();
     if (_isAppInForeground) unawaited(_refreshBattery());
     if (_isAppInForeground) unawaited(_checkForUpdates());
+    if (_isAppInForeground) _refreshHomeWeather();
     if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_refreshBackgroundLocationPermission());
     }
@@ -933,8 +1016,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       .map(
         (friend) => Marker(
           point: friend.position,
-          width: 152,
-          height: 108,
+          width: 128,
+          height: 96,
           alignment: Alignment.bottomCenter,
           child: _FriendMapMarker(
             friend: friend,
@@ -1073,7 +1156,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _mapViewBearing = 0;
       _selectedMapFeature = null;
       _selectedMapPolylines = [];
-      _isFollowingGps = zone.id == 'bucharest_test';
       _recordingZone = null;
       _currentPosition = null;
       _currentTrackPoints.clear();
@@ -1086,7 +1168,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _hasRealGpsFix = false;
       _locationStatus = 'GPS waiting';
     });
-    _lastMapFollowAt = null;
     await _loadZoneGeoJson(zone);
     _publishLiveMapSnapshot();
     _moveMapLibreCamera(zone.center, zone.zoom);
@@ -1136,31 +1217,34 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
               const SizedBox(height: 12),
               for (final zone in _skiZones)
-                ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                  leading: Icon(
-                    zone.id == 'bucharest_test'
-                        ? Icons.my_location
-                        : Icons.terrain,
-                    color: _champagne,
-                  ),
-                  title: Text(
-                    zone.name,
-                    style: const TextStyle(
-                      color: _ivory,
-                      fontWeight: FontWeight.w600,
+                Material(
+                  color: Colors.transparent,
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    leading: Icon(
+                      zone.id == 'bucharest_test'
+                          ? Icons.my_location
+                          : Icons.terrain,
+                      color: _champagne,
                     ),
+                    title: Text(
+                      zone.name,
+                      style: const TextStyle(
+                        color: _ivory,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    subtitle: Text(
+                      '${zone.region} · ${zone.description}',
+                      style: const TextStyle(color: _mutedSlate, fontSize: 11),
+                    ),
+                    trailing: zone.id == _selectedZone.id
+                        ? const Icon(Icons.check_circle, color: _champagne)
+                        : null,
+                    onTap: _isRecording
+                        ? null
+                        : () => Navigator.pop(context, zone),
                   ),
-                  subtitle: Text(
-                    '${zone.region} · ${zone.description}',
-                    style: const TextStyle(color: _mutedSlate, fontSize: 11),
-                  ),
-                  trailing: zone.id == _selectedZone.id
-                      ? const Icon(Icons.check_circle, color: _champagne)
-                      : null,
-                  onTap: _isRecording
-                      ? null
-                      : () => Navigator.pop(context, zone),
                 ),
               if (_isRecording)
                 const Padding(
@@ -1180,8 +1264,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   String get _mapLibreStyleString {
     switch (_mapStyleMode) {
-      case _MapStyleMode.ski:
-        return 'https://tiles.openfreemap.org/styles/liberty';
       case _MapStyleMode.light:
         return 'https://tiles.openfreemap.org/styles/positron';
       case _MapStyleMode.satellite:
@@ -1238,7 +1320,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _handleMapLibreCameraMove(maplibre.CameraPosition position) {
-    if (!_mapLibreStyleReady) return;
     _mapViewCenter = LatLng(
       position.target.latitude,
       position.target.longitude,
@@ -1303,13 +1384,98 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _centerOnActiveZone() {
-    final target = _selectedZone.id == 'bucharest_test' && _hasRealGpsFix
+    _cancelMapEntryCentering();
+    final target = _hasRecentGpsFix
         ? _currentPosition ?? _selectedZone.center
         : _selectedZone.center;
     if (_useMapLibre && !_mapLibreFailed) {
       _moveMapLibreCamera(target, _selectedZone.zoom);
     } else {
       _mapController.move(target, _selectedZone.zoom);
+    }
+  }
+
+  void _prepareMapEntry({LatLng? target}) {
+    _cancelMapEntryCentering();
+    _mapLibreStyleReady = false;
+    _mapLibreLayersInstalling = false;
+    _mapLibreController = null;
+    _pendingFriendFocus = null;
+    _mapViewCenter =
+        target ??
+        (_hasRecentGpsFix ? _currentPosition : null) ??
+        _selectedZone.center;
+    _mapViewZoom = target == null ? _selectedZone.zoom : 15;
+  }
+
+  void _cancelMapEntryCentering() {
+    _mapEntryGeneration++;
+    _pendingEntryCenter = null;
+  }
+
+  Future<void> _centerMapOnEntry() async {
+    if (_hasRecentGpsFix) return;
+    final generation = _mapEntryGeneration;
+    await _ensureLocationTracking();
+    if (!mounted ||
+        _selectedTab != 2 ||
+        generation != _mapEntryGeneration ||
+        !_locationRequestStarted) {
+      return;
+    }
+    try {
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 10),
+      );
+      if (!mounted || _selectedTab != 2 || generation != _mapEntryGeneration) {
+        return;
+      }
+      final target = _decodeLatLng({
+        'latitude': position.latitude,
+        'longitude': position.longitude,
+      });
+      if (target == null) {
+        debugPrint('Map entry location has invalid coordinates.');
+        return;
+      }
+      _mapViewCenter = target;
+      _mapViewZoom = _selectedZone.zoom;
+      if (_useMapLibre && !_mapLibreFailed) {
+        if (_mapLibreController == null) {
+          _pendingEntryCenter = target;
+        } else {
+          _moveMapLibreCamera(target, _selectedZone.zoom);
+        }
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              _selectedTab == 2 &&
+              generation == _mapEntryGeneration) {
+            _mapController.move(target, _selectedZone.zoom);
+          }
+        });
+      }
+    } on Object catch (error, stackTrace) {
+      debugPrint('Map entry location unavailable: $error\n$stackTrace');
+    }
+  }
+
+  void _zoomMap(double delta) {
+    final maxZoom = _useMapLibre && !_mapLibreFailed ? 23.0 : 17.5;
+    final zoom = mapZoomAfterDelta(
+      _mapViewZoom ?? _selectedZone.zoom,
+      delta,
+      maxZoom: maxZoom,
+    );
+    if (_useMapLibre && !_mapLibreFailed) {
+      _moveMapLibreCamera(
+        _mapViewCenter,
+        zoom,
+        duration: const Duration(milliseconds: 100),
+      );
+    } else {
+      _mapController.move(_mapViewCenter, zoom);
     }
   }
 
@@ -1329,7 +1495,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           'properties': <String, dynamic>{
             'featureId': feature.id,
             'color': feature.isLift
-                ? '#D8B978'
+                ? '#FFAD70'
                 : '#${_colorForDifficulty(feature.segmentDifficulties[index] ?? feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
             'outline':
                 !feature.isLift &&
@@ -1499,11 +1665,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
     }
     for (final friend in _friends) {
-      final label = '${friend.username}\n${_friendLocationStatus(friend)}';
       features.add({
         'type': 'Feature',
         'id': 'friend-${friend.uid}',
-        'properties': {'kind': 'friend', 'label': label},
+        'properties': {
+          'kind': 'friend',
+          'label': friend.username,
+          'avatar': _mapLibreAvatarId(friend),
+        },
         'geometry': {
           'type': 'Point',
           'coordinates': [friend.position.longitude, friend.position.latitude],
@@ -1511,6 +1680,95 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       });
     }
     return _geoJsonFeatureCollection(features);
+  }
+
+  String _mapLibreAvatarId(_Friend friend) =>
+      'avatar-${friend.uid}-${Object.hash(
+        friend.avatarIndex,
+        friend.username,
+        friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!),
+      )}';
+
+  Future<Uint8List> _renderMapLibreAvatar(_Friend friend) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    const center = Offset(32, 32);
+    canvas.drawCircle(center, 32, Paint()..color = _charcoal);
+    canvas.drawCircle(center, 30, Paint()..color = _champagne);
+    canvas.drawCircle(
+      center,
+      27,
+      Paint()..color = _avatarColors[friend.avatarIndex % _avatarColors.length],
+    );
+    final bytes = friend.photoBytes;
+    var drewPhoto = false;
+    if (bytes != null) {
+      try {
+        final codec = await ui.instantiateImageCodec(
+          bytes,
+          targetWidth: 64,
+          targetHeight: 64,
+        );
+        try {
+          final frame = await codec.getNextFrame();
+          try {
+            canvas.save();
+            canvas.clipPath(
+              ui.Path()..addOval(Rect.fromCircle(center: center, radius: 26)),
+            );
+            canvas.drawImageRect(
+              frame.image,
+              Rect.fromLTWH(
+                0,
+                0,
+                frame.image.width.toDouble(),
+                frame.image.height.toDouble(),
+              ),
+              const Rect.fromLTWH(6, 6, 52, 52),
+              Paint(),
+            );
+            canvas.restore();
+            drewPhoto = true;
+          } finally {
+            frame.image.dispose();
+          }
+        } finally {
+          codec.dispose();
+        }
+      } on Exception catch (error) {
+        debugPrint('Friend map photo could not be decoded: $error');
+      }
+    }
+    if (!drewPhoto) {
+      final initial = friend.username.trim().isEmpty
+          ? 'S'
+          : friend.username.trim().characters.first.toUpperCase();
+      final text = TextPainter(
+        text: TextSpan(
+          text: initial,
+          style: const TextStyle(
+            color: _ivory,
+            fontSize: 26,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      text.paint(canvas, Offset(32 - text.width / 2, 32 - text.height / 2));
+    }
+    final picture = recorder.endRecording();
+    try {
+      final image = await picture.toImage(64, 64);
+      try {
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) throw StateError('Could not encode map avatar.');
+        return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      } finally {
+        image.dispose();
+      }
+    } finally {
+      picture.dispose();
+    }
   }
 
   Map<String, dynamic> _trackGeoJson(_LiveMapSnapshot live) {
@@ -1542,7 +1800,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'properties': const <String, dynamic>{
           'kind': 'route-start',
           'label': 'START',
-          'color': '#F0D8A5',
+          'color': '#FFAD70',
         },
         'geometry': {
           'type': 'Point',
@@ -1567,9 +1825,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _handleMapLibreCreated(maplibre.MapLibreMapController controller) {
     _mapLibreController = controller;
+    _mapLibreAvatarImages.clear();
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
     _mapLibreSourceIds.clear();
+    final pendingFriendFocus = _pendingFriendFocus;
+    _pendingFriendFocus = null;
+    if (pendingFriendFocus != null) {
+      _moveMapLibreCamera(pendingFriendFocus, 15);
+    } else if (_pendingEntryCenter != null) {
+      final target = _pendingEntryCenter!;
+      _pendingEntryCenter = null;
+      _moveMapLibreCamera(target, _selectedZone.zoom);
+    }
     controller.onFeatureTapped.add((
       point,
       coordinates,
@@ -1623,6 +1891,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         return;
       }
       _mapLibreSourceIds.clear();
+      _mapLibreAvatarImages.clear();
       await controller.addSource(
         'terrain-dem',
         const maplibre.RasterDemSourceProperties(
@@ -1636,7 +1905,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
       );
       final hillshadeStrength = switch (_mapStyleMode) {
-        _MapStyleMode.ski => 0.38,
         _MapStyleMode.satellite => 0.14,
         _MapStyleMode.light => 0.24,
       };
@@ -1691,7 +1959,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'highlight-source',
         'selected-piste',
         const maplibre.LineLayerProperties(
-          lineColor: '#F0D8A5',
+          lineColor: '#FFAD70',
           lineWidth: 7,
           lineOpacity: 1,
         ),
@@ -1716,7 +1984,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'track-source',
         'recorded-track',
         const maplibre.LineLayerProperties(
-          lineColor: '#D8B978',
+          lineColor: '#FFAD70',
           lineWidth: 4,
           lineOpacity: 0.95,
         ),
@@ -1731,7 +1999,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           textField: '›',
           textFont: ['Noto Sans Regular'],
           textSize: 17,
-          textColor: '#F0D8A5',
+          textColor: '#FFAD70',
           textHaloColor: '#10151C',
           textHaloWidth: 1.5,
           textRotationAlignment: 'map',
@@ -1817,7 +2085,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'live-markers',
         const maplibre.CircleLayerProperties(
           circleRadius: 7,
-          circleColor: '#F0D8A5',
+          circleColor: '#FFAD70',
           circleStrokeColor: '#10151C',
           circleStrokeWidth: 2,
         ),
@@ -1836,14 +2104,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: false,
       );
-      await controller.addCircleLayer(
+      await controller.addSymbolLayer(
         'live-source',
         'friend-markers',
-        const maplibre.CircleLayerProperties(
-          circleRadius: 8,
-          circleColor: '#7DD3FC',
-          circleStrokeColor: '#10151C',
-          circleStrokeWidth: 2,
+        const maplibre.SymbolLayerProperties(
+          iconImage: ['get', 'avatar'],
+          iconSize: 0.85,
+          iconAnchor: 'bottom',
+          iconAllowOverlap: true,
         ),
         filter: const [
           'all',
@@ -1870,8 +2138,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           textColor: '#F6F8FB',
           textHaloColor: '#090B0F',
           textHaloWidth: 1.2,
-          textAnchor: 'bottom',
-          textOffset: [0, 1.1],
+          textAnchor: 'top',
+          textOffset: [0, 0.2],
           textAllowOverlap: true,
         ),
         filter: const [
@@ -1897,23 +2165,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
         );
       }
+      if (!mounted || !identical(controller, _mapLibreController)) return;
       _mapLibreSourceIds.addAll(_dynamicMapLibreSources);
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
       _mapLibreFailed = false;
       if (mounted) setState(() {});
       _startMapLibreLiveUpdates();
-      final pendingFriendFocus = _pendingFriendFocus;
-      _pendingFriendFocus = null;
-      _moveMapLibreCamera(
-        pendingFriendFocus ?? _mapViewCenter,
-        pendingFriendFocus == null ? (_mapViewZoom ?? _selectedZone.zoom) : 15,
-      );
+      unawaited(_refreshMapLibreSources());
     } on Object catch (error, stackTrace) {
       debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
-      _fallbackFromMapLibre('Map layers could not be loaded');
+      if (identical(controller, _mapLibreController)) {
+        _fallbackFromMapLibre('Map layers could not be loaded');
+      }
     } finally {
-      _mapLibreLayersInstalling = false;
+      if (identical(controller, _mapLibreController)) {
+        _mapLibreLayersInstalling = false;
+      }
     }
   }
 
@@ -1958,29 +2226,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         await update('ski-label-source', _skiLabelGeoJson());
         await update('highlight-source', _highlightGeoJson());
       }
+      for (final friend in List<_Friend>.of(_friends)) {
+        final id = _mapLibreAvatarId(friend);
+        if (_mapLibreAvatarImages.contains(id)) continue;
+        final image = await _renderMapLibreAvatar(friend);
+        if (stale()) return;
+        await controller.addImage(id, image);
+        if (stale()) return;
+        _mapLibreAvatarImages.add(id);
+      }
       final live = _liveMapSnapshot.value;
       await update('live-source', _liveMapGeoJson(live));
       await update('track-source', _trackGeoJson(live));
       if (stale()) return;
-      if (_isFollowingGps &&
-          _selectedZone.id == 'bucharest_test' &&
-          live.position != null) {
-        final now = DateTime.now();
-        final movedMeters = _lastMapFollowPosition == null
-            ? double.infinity
-            : const Distance().as(
-                LengthUnit.Meter,
-                _lastMapFollowPosition!,
-                live.position!,
-              );
-        if (_lastMapFollowAt == null ||
-            now.difference(_lastMapFollowAt!) >= const Duration(seconds: 8) ||
-            movedMeters > 25) {
-          _lastMapFollowAt = now;
-          _lastMapFollowPosition = live.position;
-          _moveMapLibreCamera(live.position!, 15.5);
-        }
-      }
     } on Object catch (error, stackTrace) {
       // Local refresh errors are transient (style/screen transitions); only
       // tile/network load failures should switch to the offline map.
@@ -2001,9 +2259,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     double zoom, {
     double? bearing,
     double? tilt,
+    Duration duration = const Duration(milliseconds: 450),
   }) {
     final controller = _mapLibreController;
-    if (!_mapLibreStyleReady || controller == null) return;
+    if (controller == null) return;
     final nextBearing = bearing ?? _mapViewBearing;
     final nextTilt = tilt ?? (_is3DEnabled ? 60 : 0);
     _mapViewCenter = target;
@@ -2019,7 +2278,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             tilt: nextTilt,
           ),
         ),
-        duration: const Duration(milliseconds: 450),
+        duration: duration,
       ),
     );
   }
@@ -2844,71 +3103,87 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         Container(
           decoration: BoxDecoration(
             gradient: const LinearGradient(
-              colors: [_slatePanel, _midnight],
+              colors: [Color(0xBE1B2845), Color(0xC40B0E1A)],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
             borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: _champagne.withValues(alpha: 0.25)),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
           ),
-          child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 18,
-              vertical: 8,
-            ),
-            leading: CircleAvatar(
-              backgroundColor: _champagne.withValues(alpha: 0.16),
-              foregroundColor: _champagne,
-              child: const Icon(Icons.person_outline),
-            ),
-            title: Text(
-              _profileUsername,
-              style: const TextStyle(
-                color: _ivory,
-                fontWeight: FontWeight.w700,
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(22),
+            clipBehavior: Clip.antiAlias,
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 18,
+                vertical: 8,
               ),
+              leading: CircleAvatar(
+                backgroundColor: _champagne.withValues(alpha: 0.16),
+                foregroundColor: _champagne,
+                child: const Icon(Icons.person_outline),
+              ),
+              title: Text(
+                _profileUsername,
+                style: const TextStyle(
+                  color: _ivory,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              subtitle: Text(
+                widget.user.email ?? '',
+                style: const TextStyle(color: _mutedSlate),
+              ),
+              trailing: const Icon(Icons.chevron_right, color: _champagne),
+              onTap: _accountDeletionInProgress || _accountDeletionBusy
+                  ? null
+                  : _showMyAccount,
             ),
-            subtitle: Text(
-              widget.user.email ?? '',
-              style: const TextStyle(color: _mutedSlate),
-            ),
-            trailing: const Icon(Icons.chevron_right, color: _champagne),
-            onTap: _accountDeletionInProgress || _accountDeletionBusy
-                ? null
-                : _showMyAccount,
           ),
         ),
         const SizedBox(height: 12),
         Container(
           decoration: BoxDecoration(
-            color: _slatePanel,
+            color: _slatePanel.withValues(alpha: 0.72),
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
           ),
-          child: Column(
-            children: [
-              ListTile(
-                leading: const Icon(
-                  Icons.manage_accounts_outlined,
-                  color: _champagne,
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(20),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(
+                    Icons.manage_accounts_outlined,
+                    color: _champagne,
+                  ),
+                  title: const Text(
+                    'Profile and settings',
+                    style: TextStyle(color: _ivory),
+                  ),
+                  trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
+                  onTap: _accountDeletionInProgress || _accountDeletionBusy
+                      ? null
+                      : _showMyAccount,
                 ),
-                title: const Text(
-                  'Profile and settings',
-                  style: TextStyle(color: _ivory),
+                Divider(
+                  height: 1,
+                  color: Colors.white.withValues(alpha: 0.07),
                 ),
-                trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
-                onTap: _accountDeletionInProgress || _accountDeletionBusy
-                    ? null
-                    : _showMyAccount,
-              ),
-              Divider(height: 1, color: Colors.white.withValues(alpha: 0.07)),
-              ListTile(
-                leading: const Icon(Icons.logout, color: _mutedSlate),
-                title: const Text('Sign out', style: TextStyle(color: _ivory)),
-                trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
-                onTap: _accountDeletionBusy ? null : _signOut,
-              ),
-            ],
+                ListTile(
+                  leading: const Icon(Icons.logout, color: _mutedSlate),
+                  title: const Text(
+                    'Sign out',
+                    style: TextStyle(color: _ivory),
+                  ),
+                  trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
+                  onTap: _accountDeletionBusy ? null : _signOut,
+                ),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 12),
@@ -2918,24 +3193,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.redAccent.withValues(alpha: 0.32)),
           ),
-          child: ListTile(
-            leading: const Icon(
-              Icons.delete_forever_outlined,
-              color: Colors.redAccent,
-            ),
-            title: const Text(
-              'Delete Account',
-              style: TextStyle(
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(20),
+            clipBehavior: Clip.antiAlias,
+            child: ListTile(
+              leading: const Icon(
+                Icons.delete_forever_outlined,
                 color: Colors.redAccent,
-                fontWeight: FontWeight.w600,
               ),
+              title: const Text(
+                'Delete Account',
+                style: TextStyle(
+                  color: Colors.redAccent,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              subtitle: const Text(
+                'Permanently remove your account and accessible data',
+                style: TextStyle(color: _mutedSlate, fontSize: 11),
+              ),
+              trailing: const Icon(Icons.chevron_right, color: Colors.redAccent),
+              onTap: _accountDeletionBusy ? null : _deleteAccount,
             ),
-            subtitle: const Text(
-              'Permanently remove your account and accessible data',
-              style: TextStyle(color: _mutedSlate, fontSize: 11),
-            ),
-            trailing: const Icon(Icons.chevron_right, color: Colors.redAccent),
-            onTap: _accountDeletionBusy ? null : _deleteAccount,
           ),
         ),
         const SizedBox(height: 10),
@@ -3089,6 +3369,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_authStateSubscription?.cancel());
     _sessionTimer?.cancel();
+    _homeWeatherTimer?.cancel();
     _batteryTimer?.cancel();
     unawaited(_batterySubscription?.cancel());
     _mapLibreLoadTimeout?.cancel();
@@ -3103,6 +3384,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       unawaited(subscription.cancel());
     }
     for (final subscription in _friendGrantSubscriptions.values) {
+      unawaited(subscription.cancel());
+    }
+    for (final subscription in _friendPhotoSubscriptions.values) {
       unawaited(subscription.cancel());
     }
     for (final subscription in _friendPresenceSubscriptions.values) {
@@ -3421,16 +3705,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _centerOnFriend(_Friend friend) {
+    _cancelMapEntryCentering();
     final changingTab = _selectedTab != 2;
     if (changingTab) {
+      _prepareMapEntry(target: friend.position);
       setState(() => _selectedTab = 2);
       unawaited(_ensureLocationTracking());
     }
     if (_useMapLibre && !_mapLibreFailed) {
-      _pendingFriendFocus = friend.position;
-      if (!changingTab && _mapLibreStyleReady) {
-        _pendingFriendFocus = null;
-        _moveMapLibreCamera(friend.position, 15);
+      if (!changingTab) {
+        if (_mapLibreController != null) {
+          _moveMapLibreCamera(friend.position, 15);
+        } else {
+          _pendingFriendFocus = friend.position;
+        }
       }
       return;
     }
@@ -3444,7 +3732,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _navigateToFriend(_Friend friend) {
+    _cancelMapEntryCentering();
     if (_selectedTab != 2) {
+      _prepareMapEntry();
       setState(() => _selectedTab = 2);
       unawaited(_ensureLocationTracking());
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3701,9 +3991,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return Container(
       padding: const EdgeInsets.fromLTRB(13, 10, 7, 10),
       decoration: BoxDecoration(
-        color: _obsidian.withValues(alpha: 0.96),
+        color: _obsidian.withValues(alpha: 0.78),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _champagne.withValues(alpha: 0.8)),
+        border: Border.all(color: _champagne.withValues(alpha: 0.14)),
         boxShadow: [
           BoxShadow(
             color: _obsidian.withValues(alpha: 0.35),
@@ -4226,10 +4516,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             gradient: const LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
-              colors: [Color(0xFF243449), _slatePanel, _midnight],
+              colors: [Color(0xD9233862), Color(0xC9141B32), Color(0xD90C1020)],
+              stops: [0, 0.48, 1],
             ),
             borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: _champagne.withValues(alpha: 0.3)),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
           ),
           child: FutureBuilder<WeatherSnapshot>(
             future: _homeWeatherFuture,
@@ -4325,7 +4616,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: _isRecording
-                    ? const [Color(0xFF293C4C), _alpineBlue]
+                    ? const [Color(0xFF8DBBFF), _alpineBlue]
                     : const [_champagne, _warmAmber],
               ),
               borderRadius: BorderRadius.circular(19),
@@ -4342,14 +4633,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               children: [
                 Icon(
                   _isRecording ? Icons.speed : Icons.play_arrow_rounded,
-                  color: _isRecording ? _ivory : _obsidian,
+                  color: _obsidian,
                   size: 24,
                 ),
                 const SizedBox(width: 8),
                 Text(
                   _isRecording ? 'VIEW LIVE TELEMETRY' : 'START SESSION',
                   style: TextStyle(
-                    color: _isRecording ? _ivory : _obsidian,
+                    color: _obsidian,
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
                     letterSpacing: 0.7,
@@ -4373,7 +4664,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         Container(
           padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
           decoration: BoxDecoration(
-            color: _slatePanel,
+            color: _slatePanel.withValues(alpha: 0.72),
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
           ),
@@ -4401,7 +4692,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: _slatePanel,
+            color: _slatePanel.withValues(alpha: 0.72),
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
           ),
@@ -4624,8 +4915,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
                   color: _champagne.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: _champagne.withValues(alpha: 0.35)),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: _champagne.withValues(alpha: 0.14)),
                 ),
                 child: Text(
                   '${_pendingFriendInvites.length}',
@@ -4842,7 +5133,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
       decoration: BoxDecoration(
         color: _obsidian.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(4),
         border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
       ),
       child: Row(
@@ -4853,7 +5144,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: _champagne.withValues(alpha: 0.12),
-              border: Border.all(color: _champagne.withValues(alpha: 0.32)),
+              border: Border.all(color: _champagne.withValues(alpha: 0.14)),
             ),
             child: const Icon(
               Icons.person_outline,
@@ -5044,12 +5335,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Widget _buildMapTab() {
-    return Container(
+    return Listener(
+      onPointerDown: (_) => _cancelMapEntryCentering(),
+      onPointerSignal: (_) => _cancelMapEntryCentering(),
+      child: Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [Color(0xFF1A2A38), Color(0xFF263B4B), Color(0xFF162431)],
+          colors: [Color(0xFF101A34), Color(0xFF17213C), Color(0xFF0B1020)],
+          stops: [0, 0.52, 1],
         ),
       ),
       child: Stack(
@@ -5066,10 +5361,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     child: maplibre.MapLibreMap(
                       initialCameraPosition: maplibre.CameraPosition(
                         target: maplibre.LatLng(
-                          _selectedZone.center.latitude,
-                          _selectedZone.center.longitude,
+                          _mapViewCenter.latitude,
+                          _mapViewCenter.longitude,
                         ),
-                        zoom: _selectedZone.zoom,
+                        zoom: _mapViewZoom ?? _selectedZone.zoom,
                         bearing: _mapViewBearing,
                         tilt: _is3DEnabled ? 60 : 0,
                       ),
@@ -5097,21 +5392,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 child: FlutterMap(
                   mapController: _mapController,
                   options: MapOptions(
-                    initialCenter: _selectedZone.center,
-                    initialZoom: _selectedZone.zoom,
+                    initialCenter: _mapViewCenter,
+                    initialZoom: (_mapViewZoom ?? _selectedZone.zoom).clamp(
+                      4.0,
+                      17.5,
+                    ),
                     minZoom: 4,
                     maxZoom: 17.5,
                     backgroundColor: Colors.transparent,
                     onPositionChanged: (camera, _) {
                       _mapViewCenter = camera.center;
+                      _mapViewZoom = camera.zoom;
                     },
                   ),
                   children: [
                     TileLayer(
                       urlTemplate: switch (_mapStyleMode) {
                         _MapStyleMode.satellite => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                        _MapStyleMode.light => 'https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png',
-                        _MapStyleMode.ski =>
+                        _MapStyleMode.light =>
                           'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                       },
                       userAgentPackageName:
@@ -5254,6 +5552,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 ),
               ),
             ),
+          Positioned.fill(child: MapEdgeZoom(onZoom: _zoomMap)),
           Positioned(
             top: 12,
             left: 16,
@@ -5266,11 +5565,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 children: [
                   SegmentedButton<_MapStyleMode>(
                     segments: const [
-                      ButtonSegment(
-                        value: _MapStyleMode.ski,
-                        label: Text('Ski Map'),
-                        tooltip: 'Ski Map',
-                      ),
                       ButtonSegment(
                         value: _MapStyleMode.satellite,
                         label: Text('Satellite'),
@@ -5356,11 +5650,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             right: 16,
             child: _MapActionChip(
               icon: Icons.my_location,
-              label: _selectedZone.id == 'ischgl'
-                  ? 'Center Ischgl'
-                  : _selectedZone.id == 'sinaia'
-                  ? 'Center Sinaia'
-                  : 'Center Bucharest',
+              label: 'My location',
               active: false,
               onTap: _centerOnActiveZone,
             ),
@@ -5412,7 +5702,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: _charcoal.withValues(alpha: 0.92),
+                color: _charcoal.withValues(alpha: 0.74),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
               ),
@@ -5441,15 +5731,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 child: Text(
                   '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen${_mapStyleMode == _MapStyleMode.satellite
                       ? ' · Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community'
-                      : _mapStyleMode == _MapStyleMode.light && (!_useMapLibre || _mapLibreFailed)
-                      ? ' · © CARTO'
-                      : ' · © OpenFreeMap / OpenMapTiles'}',
+                      : _useMapLibre && !_mapLibreFailed
+                      ? ' · © OpenFreeMap / OpenMapTiles'
+                      : ''}',
                   style: const TextStyle(color: _ivory, fontSize: 9),
                 ),
               ),
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -5458,76 +5749,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-        child: SizedBox(
-          width: double.infinity,
-          child: Container(
-            height: 48,
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: _deepNight,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: _champagne.withValues(alpha: 0.22)),
-            ),
-            child: SegmentedButton<_HomeSection>(
-              segments: const [
-                ButtonSegment(value: _HomeSection.home, label: Text('Home')),
-                ButtonSegment(
-                  value: _HomeSection.friends,
-                  label: Text('Friends'),
-                ),
-                ButtonSegment(
-                  value: _HomeSection.weather,
-                  label: Text('Weather'),
-                ),
-                ButtonSegment(value: _HomeSection.me, label: Text('Me')),
-              ],
-              selected: {_selectedHomeSection},
-              showSelectedIcon: false,
-              style: ButtonStyle(
-                visualDensity: VisualDensity.compact,
-                padding: const WidgetStatePropertyAll(
-                  EdgeInsets.symmetric(horizontal: 6),
-                ),
-                backgroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.selected)
-                      ? _champagne
-                      : Colors.transparent,
-                ),
-                foregroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.selected)
-                      ? _obsidian
-                      : _mutedSlate,
-                ),
-                textStyle: WidgetStateProperty.resolveWith(
-                  (states) => TextStyle(
-                    fontSize: 12,
-                    fontWeight: states.contains(WidgetState.selected)
-                        ? FontWeight.w700
-                        : FontWeight.w500,
-                    letterSpacing: 0.15,
-                  ),
-                ),
-                side: const WidgetStatePropertyAll(BorderSide.none),
-                shape: WidgetStatePropertyAll(
-                  RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-              ),
-              onSelectionChanged:
-                  _accountDeletionInProgress || _accountDeletionBusy
-                  ? null
-                  : (selection) {
-                      if (selection.single == _selectedHomeSection) return;
-                      setState(() => _selectedHomeSection = selection.single);
-                      if (_shouldTrackLocation) {
-                        unawaited(_ensureLocationTracking());
-                      } else {
-                        _stopLocationTracking();
-                      }
-                    },
-            ),
-          ),
+        child: HomeSectionBar(
+          selectedIndex: _selectedHomeSection.index,
+          enabled: !_accountDeletionInProgress && !_accountDeletionBusy,
+          onSelected: (index) {
+            final section = _HomeSection.values[index];
+            if (section == _selectedHomeSection) return;
+            setState(() => _selectedHomeSection = section);
+            if (section == _HomeSection.home) {
+              _refreshHomeWeather();
+            }
+            if (_shouldTrackLocation) {
+              unawaited(_ensureLocationTracking());
+            } else {
+              _stopLocationTracking();
+            }
+          },
         ),
       ),
       Expanded(
@@ -5583,15 +5820,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
       _ => const SizedBox.shrink(),
     };
-    return DecoratedBox(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [_deepNight, _obsidian, _midnight],
-          stops: [0, 0.56, 1],
-        ),
-      ),
+    return SpaceBackground(
       child: AnimatedSwitcher(
         duration: const Duration(milliseconds: 200),
         switchInCurve: Curves.easeOutCubic,
@@ -5717,22 +5946,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         destinations: const [
           _PillNavItem(
             icon: Icons.home_outlined,
-            selectedIcon: Icons.home,
+            selectedIcon: Icons.home_outlined,
             label: 'Home',
           ),
           _PillNavItem(
             icon: Icons.speed_outlined,
-            selectedIcon: Icons.speed,
+            selectedIcon: Icons.speed_outlined,
             label: 'Telemetry',
           ),
           _PillNavItem(
             icon: Icons.map_outlined,
-            selectedIcon: Icons.map,
+            selectedIcon: Icons.map_outlined,
             label: 'Map',
           ),
           _PillNavItem(
             icon: Icons.history_outlined,
-            selectedIcon: Icons.history,
+            selectedIcon: Icons.history_outlined,
             label: 'History',
           ),
         ],
@@ -5740,11 +5969,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           if (_accountDeletionInProgress || _accountDeletionBusy) return;
           if (index == _selectedTab) return;
           unawaited(HapticFeedback.selectionClick());
+          if (index == 2) {
+            _prepareMapEntry();
+          } else if (_selectedTab == 2) {
+            _cancelMapEntryCentering();
+            _pendingFriendFocus = null;
+            _mapLibreStyleReady = false;
+            _mapLibreController = null;
+            _mapLibreLoadTimeout?.cancel();
+            _mapLibreLiveUpdateTimer?.cancel();
+          }
           setState(() {
             _selectedTab = index;
           });
+          if (index == 0 && _selectedHomeSection == _HomeSection.home) {
+            _refreshHomeWeather();
+          }
           if (_shouldTrackLocation) {
-            unawaited(_ensureLocationTracking());
+            if (index == 2 && !_hasRecentGpsFix) {
+              unawaited(_centerMapOnEntry());
+            } else {
+              unawaited(_ensureLocationTracking());
+            }
           } else {
             _stopLocationTracking();
           }
@@ -5767,117 +6013,107 @@ class _FloatingPillNavigationBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final accent = switch (selectedIndex) {
+      0 || 2 => SpacePalette.blue,
+      1 => SpacePalette.red,
+      _ => SpacePalette.orange,
+    };
     return SafeArea(
       top: false,
       minimum: const EdgeInsets.only(bottom: 7),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        child: Container(
-          height: 74,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                const Color(0xFF252A35).withValues(alpha: 0.98),
-                _midnight.withValues(alpha: 0.99),
-                _deepNight,
-              ],
-              stops: const [0, 0.24, 1],
-            ),
-            borderRadius: BorderRadius.circular(36),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.16),
-              width: 1,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.48),
-                blurRadius: 28,
-                spreadRadius: -8,
-                offset: const Offset(0, 12),
-              ),
-              BoxShadow(
-                color: _champagne.withValues(alpha: 0.07),
-                blurRadius: 24,
-                spreadRadius: -8,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          padding: const EdgeInsets.all(6),
-          child: LayoutBuilder(
-            builder: (context, constraints) => Stack(
-              fit: StackFit.expand,
-              children: [
-                AnimatedAlign(
-                  alignment: Alignment(
-                    -1 + (2 * selectedIndex / (destinations.length - 1)),
-                    0,
-                  ),
-                  duration: const Duration(milliseconds: 200),
-                  curve: Curves.easeOutQuint,
-                  child: FractionallySizedBox(
-                    widthFactor: 1 / destinations.length,
-                    heightFactor: 1,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 3),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [_champagne, _warmAmber],
-                          ),
-                          borderRadius: BorderRadius.circular(30),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.38),
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: _champagne.withValues(alpha: 0.25),
-                              blurRadius: 16,
-                              spreadRadius: -3,
-                              offset: const Offset(0, 3),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Row(
-                  children: [
-                    for (var index = 0; index < destinations.length; index++)
-                      Expanded(
-                        child: _PillNavButton(
-                          item: destinations[index],
-                          selected: index == selectedIndex,
-                          onTap: () => onSelected(index),
-                        ),
-                      ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(36),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            child: Container(
+              height: 74,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    const Color(0xFF11192B).withValues(alpha: 0.82),
+                    _midnight.withValues(alpha: 0.82),
+                    _deepNight.withValues(alpha: 0.82),
                   ],
+                  stops: const [0, 0.24, 1],
                 ),
-                Positioned(
-                  top: 0,
-                  left: 24,
-                  right: 24,
-                  child: IgnorePointer(
-                    child: Container(
-                      height: 1,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            Colors.transparent,
-                            Colors.white.withValues(alpha: 0.26),
-                            Colors.transparent,
-                          ],
+                borderRadius: BorderRadius.circular(36),
+              ),
+              child: AccentReflection(
+                selectedIndex: selectedIndex,
+                itemCount: destinations.length,
+                accent: accent,
+                horizontalInset: 7,
+                child: Padding(
+                  padding: const EdgeInsets.all(7),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AnimatedAlign(
+                        alignment: Alignment(
+                          -1 + (2 * selectedIndex / (destinations.length - 1)),
+                          0,
+                        ),
+                        duration: const Duration(milliseconds: 260),
+                        curve: Curves.easeOutCubic,
+                        child: FractionallySizedBox(
+                          widthFactor: 1 / destinations.length,
+                          heightFactor: 1,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 260),
+                              curve: Curves.easeOutCubic,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    accent.withValues(alpha: 0.18),
+                                    accent.withValues(alpha: 0.08),
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(26),
+                                border: Border.all(
+                                  color: accent.withValues(alpha: 0.24),
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: accent.withValues(alpha: 0.20),
+                                    blurRadius: 20,
+                                    spreadRadius: -3,
+                                    offset: const Offset(0, 3),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                      Row(
+                        children: [
+                          for (
+                            var index = 0;
+                            index < destinations.length;
+                            index++
+                          )
+                            Expanded(
+                              child: _PillNavButton(
+                                item: destinations[index],
+                                selected: index == selectedIndex,
+                                accent: accent,
+                                onTap: () => onSelected(index),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -5889,11 +6125,13 @@ class _FloatingPillNavigationBar extends StatelessWidget {
 class _PillNavButton extends StatelessWidget {
   final _PillNavItem item;
   final bool selected;
+  final Color accent;
   final VoidCallback onTap;
 
   const _PillNavButton({
     required this.item,
     required this.selected,
+    required this.accent,
     required this.onTap,
   });
 
@@ -5910,7 +6148,7 @@ class _PillNavButton extends StatelessWidget {
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(30),
+            borderRadius: BorderRadius.circular(29),
             color: selected
                 ? Colors.transparent
                 : Colors.white.withValues(alpha: 0.001),
@@ -5925,7 +6163,10 @@ class _PillNavButton extends StatelessWidget {
                 child: Icon(
                   selected ? item.selectedIcon : item.icon,
                   size: 20,
-                  color: selected ? _obsidian : _mutedSlate,
+                  color: selected ? _ivory : _mutedSlate,
+                  shadows: selected
+                      ? [Shadow(color: accent.withValues(alpha: 0.45), blurRadius: 8)]
+                      : null,
                 ),
               ),
               const SizedBox(height: 3),
@@ -5933,7 +6174,7 @@ class _PillNavButton extends StatelessWidget {
                 duration: const Duration(milliseconds: 180),
                 curve: Curves.easeOutCubic,
                 style: TextStyle(
-                  color: selected ? _obsidian : _mutedSlate,
+                  color: selected ? _ivory : _mutedSlate,
                   fontSize: 9,
                   fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
                   letterSpacing: selected ? 0.2 : 0,
@@ -6126,18 +6367,33 @@ class _FriendMapMarker extends StatelessWidget {
     return _LuxuryScaleButton(
       onTap: onTap,
       child: SizedBox(
-        width: 152,
-        height: 108,
+        width: 128,
+        height: 96,
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.end,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Container(
-              constraints: const BoxConstraints(maxWidth: 148),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: _charcoal,
+                border: Border.all(color: _champagne, width: 2),
+              ),
+              child: _AlpineAvatar(
+                username: friend.username,
+                avatarIndex: friend.avatarIndex,
+                photoBytes: friend.photoBytes,
+                size: 52,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Container(
+              constraints: const BoxConstraints(maxWidth: 124),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
                 color: _charcoal.withValues(alpha: 0.94),
                 borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: _champagne.withValues(alpha: 0.48)),
+                border: Border.all(color: _champagne.withValues(alpha: 0.14)),
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withValues(alpha: 0.28),
@@ -6147,45 +6403,16 @@ class _FriendMapMarker extends StatelessWidget {
                 ],
               ),
               child: Text(
-                '${friend.username}\n${_friendLocationStatus(friend)}',
-                maxLines: 2,
+                friend.username,
+                maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   color: _ivory,
-                  fontSize: 8,
+                  fontSize: 11,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 0.15,
                 ),
               ),
-            ),
-            const SizedBox(height: 4),
-            Stack(
-              clipBehavior: Clip.none,
-              alignment: Alignment.center,
-              children: [
-                Positioned(
-                  bottom: -3,
-                  child: Transform.rotate(
-                    angle: math.pi / 4,
-                    child: Container(
-                      width: 11,
-                      height: 11,
-                      decoration: BoxDecoration(
-                        color: _charcoal,
-                        border: Border.all(
-                          color: _champagne.withValues(alpha: 0.7),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                _AlpineAvatar(
-                  username: friend.username,
-                  avatarIndex: friend.avatarIndex,
-                  photoBytes: friend.photoBytes,
-                  size: 48,
-                ),
-              ],
             ),
           ],
         ),
@@ -8000,7 +8227,7 @@ class _PersonalRecordTile extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.all(13),
     decoration: BoxDecoration(
-      color: _slatePanel,
+      color: _slatePanel.withValues(alpha: 0.72),
       borderRadius: BorderRadius.circular(18),
       border: Border.all(color: _champagne.withValues(alpha: 0.15)),
     ),
@@ -8064,16 +8291,19 @@ class _FrostedGlass extends StatelessWidget {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            tint ?? Colors.white.withValues(alpha: 0.10),
-            _slatePanel.withValues(alpha: 0.91),
-            _charcoal.withValues(alpha: 0.97),
-            _obsidian.withValues(alpha: 0.98),
+            Color.alphaBlend(
+              tint ?? Colors.transparent,
+              _slatePanel.withValues(alpha: 0.72),
+            ),
+            _slatePanel.withValues(alpha: 0.72),
+            _charcoal.withValues(alpha: 0.74),
+            _obsidian.withValues(alpha: 0.76),
           ],
           stops: const [0, 0.24, 0.68, 1],
         ),
         borderRadius: borderRadius,
         border: Border.all(
-          color: Colors.white.withValues(alpha: 0.17),
+          color: Colors.white.withValues(alpha: 0.12),
           width: 1,
         ),
         boxShadow: [
@@ -8110,8 +8340,8 @@ class _LuxurySurface extends StatelessWidget {
         borderRadius: borderRadius,
         border: Border.all(
           color:
-              accent?.withValues(alpha: 0.38) ??
-              Colors.white.withValues(alpha: 0.16),
+              accent?.withValues(alpha: 0.14) ??
+              Colors.white.withValues(alpha: 0.12),
         ),
         boxShadow: [
           BoxShadow(
@@ -8127,7 +8357,9 @@ class _LuxurySurface extends StatelessWidget {
         ],
       ),
       child: ClipRRect(
-        borderRadius: borderRadius,
+        borderRadius: borderRadius.subtract(
+          const BorderRadius.all(Radius.circular(2)),
+        ),
         child: Stack(
           children: [
             const Positioned.fill(
@@ -8136,8 +8368,13 @@ class _LuxurySurface extends StatelessWidget {
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
-                    colors: [_deepNight, _midnight, _slatePanel],
-                    stops: [0, 0.54, 1],
+                    colors: [
+                      Color(0xBE0B1020),
+                      Color(0xB814203B),
+                      Color(0xC4141B2D),
+                      Color(0xC0181426),
+                    ],
+                    stops: [0, 0.34, 0.72, 1],
                   ),
                 ),
               ),
@@ -8149,8 +8386,8 @@ class _LuxurySurface extends StatelessWidget {
                     center: const Alignment(0.86, -0.92),
                     radius: 1.15,
                     colors: [
-                      _champagne.withValues(alpha: 0.12),
-                      _champagne.withValues(alpha: 0.025),
+                      _champagne.withValues(alpha: 0.10),
+                      _champagne.withValues(alpha: 0.02),
                       Colors.transparent,
                     ],
                     stops: const [0, 0.34, 1],
@@ -8165,7 +8402,7 @@ class _LuxurySurface extends StatelessWidget {
                     center: const Alignment(-0.9, 0.95),
                     radius: 1.1,
                     colors: [
-                      _glacierCyan.withValues(alpha: 0.11),
+                      _glacierCyan.withValues(alpha: 0.12),
                       _glacierCyan.withValues(alpha: 0.02),
                       Colors.transparent,
                     ],
@@ -8186,7 +8423,7 @@ class _LuxurySurface extends StatelessWidget {
                     gradient: LinearGradient(
                       colors: [
                         Colors.transparent,
-                        Colors.white.withValues(alpha: 0.26),
+                        Colors.white.withValues(alpha: 0.12),
                         Colors.transparent,
                       ],
                     ),
@@ -8795,7 +9032,7 @@ class _ActivitySegmentTile extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 7),
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
       decoration: BoxDecoration(
-        color: _slatePanel,
+        color: _slatePanel.withValues(alpha: 0.72),
         borderRadius: BorderRadius.circular(13),
         border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
       ),

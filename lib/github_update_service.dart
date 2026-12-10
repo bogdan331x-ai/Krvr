@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:path_provider/path_provider.dart';
 
 const _githubOwner = 'bogdan331x-ai';
@@ -164,6 +165,7 @@ class GitHubUpdateService {
       final partialFile = File('${apkFile.path}.part');
       final sink = partialFile.openWrite();
       var receivedBytes = 0;
+      var sinkClosed = false;
       final progressWatch = Stopwatch()..start();
       var lastReportedBytes = 0;
       var lastReportedMs = 0;
@@ -189,21 +191,73 @@ class GitHubUpdateService {
         onProgress(receivedBytes, totalBytes);
         await sink.flush();
         await sink.close();
-        if (receivedBytes == 0 ||
+        sinkClosed = true;
+        if (receivedBytes < 26 ||
+            await partialFile.length() != receivedBytes ||
             (totalBytes >= 0 && receivedBytes != totalBytes)) {
           throw const GitHubUpdateException(
             'The APK download was incomplete. Please try again.',
           );
         }
+        await _validateApk(partialFile);
         await partialFile.rename(apkFile.path);
         return apkFile;
       } on Object catch (error, stackTrace) {
-        await sink.close();
+        if (!sinkClosed) await sink.close();
         if (await partialFile.exists()) await partialFile.delete();
+        if (error is HttpException || error is TimeoutException) {
+          throw const GitHubUpdateException(
+            'The APK download was interrupted or incomplete. Please try again.',
+          );
+        }
         Error.throwWithStackTrace(error, stackTrace);
       }
     } finally {
       client.close(force: true);
+    }
+  }
+
+  static Future<void> _validateApk(File file) async {
+    final input = InputFileStream(file.path);
+    try {
+      final signature = input.readBytes(4).toUint8List();
+      if (signature.length != 4 ||
+          signature[0] != 0x50 ||
+          signature[1] != 0x4b ||
+          signature[2] != 0x03 ||
+          signature[3] != 0x04) {
+        throw const GitHubUpdateException(
+          'The downloaded file is not a valid APK. Please try again.',
+        );
+      }
+      final directory = ZipDirectory();
+      var hasManifest = false;
+      for (final entry in directory.headers(
+        input,
+        verify: true,
+        files: false,
+      )) {
+        if (entry.filename == 'AndroidManifest.xml') hasManifest = true;
+      }
+      if (directory.filePosition < 0 || !hasManifest) {
+        throw const GitHubUpdateException(
+          'The downloaded APK is invalid or incomplete. Please try again.',
+        );
+      }
+    } on ArchiveException {
+      throw const GitHubUpdateException(
+        'The downloaded APK is invalid or incomplete. Please try again.',
+      );
+    } on RangeError {
+      throw const GitHubUpdateException(
+        'The downloaded APK is invalid or incomplete. Please try again.',
+      );
+    } on FormatException {
+      throw const GitHubUpdateException(
+        'The downloaded APK is invalid or incomplete. Please try again.',
+      );
+    } finally {
+      await input.close();
     }
   }
 
@@ -307,6 +361,7 @@ class GitHubUpdateService {
     Uri uri,
   ) async {
     final request = await client.getUrl(uri).timeout(_requestTimeout);
+    request.followRedirects = true;
     request.headers
       ..set(HttpHeaders.acceptHeader, 'application/vnd.github+json')
       ..set(HttpHeaders.userAgentHeader, 'flutter-application-ski')

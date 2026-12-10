@@ -1,12 +1,14 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
-const _authObsidian = Color(0xFF090B0F);
-const _authSlate = Color(0xFF161D2B);
-const _authIvory = Color(0xFFF6F8FB);
-const _authMuted = Color(0xFF9AA6B8);
-const _authGold = Color(0xFFE2C792);
-const _authBlue = Color(0xFF7DD3FC);
+import 'theme/space_theme.dart';
+
+const _authObsidian = SpacePalette.background;
+const _authSlate = SpacePalette.surface;
+const _authIvory = SpacePalette.text;
+const _authMuted = SpacePalette.muted;
+const _authGold = SpacePalette.orange;
+const _authBlue = SpacePalette.blue;
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -75,7 +77,8 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: _authObsidian,
-      body: SafeArea(
+      body: SpaceBackground(
+        child: SafeArea(
         child: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
@@ -83,12 +86,12 @@ class _AuthScreenState extends State<AuthScreen> {
               constraints: const BoxConstraints(maxWidth: 420),
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: _authSlate,
-                  borderRadius: BorderRadius.circular(26),
-                  border: Border.all(color: _authGold.withValues(alpha: 0.3)),
+                  color: _authSlate.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(34),
+                  border: Border.all(color: SpacePalette.border),
                 ),
                 child: Padding(
-                  padding: const EdgeInsets.all(26),
+                  padding: const EdgeInsets.all(20),
                   child: Form(
                     key: _formKey,
                     child: Column(
@@ -186,6 +189,9 @@ class _AuthScreenState extends State<AuthScreen> {
                             backgroundColor: _authGold,
                             foregroundColor: _authObsidian,
                             padding: const EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
                           ),
                           child: _isSubmitting
                               ? const SizedBox(
@@ -221,6 +227,7 @@ class _AuthScreenState extends State<AuthScreen> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

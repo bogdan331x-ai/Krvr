@@ -116,6 +116,7 @@ class FirebaseSkiRepository {
       'friends',
       'incomingFriendInvites',
       'presence',
+      'friendProfile',
     ]) {
       final documents = await user
           .collection(collection)
@@ -156,6 +157,7 @@ class FirebaseSkiRepository {
   Future<String> saveAccount(
     Map<String, Object?> account, {
     required String expectedUid,
+    String? friendPhoto,
   }) async {
     final uid = _auth.currentUser?.uid;
     if (uid == null || uid != expectedUid) {
@@ -212,6 +214,10 @@ class FirebaseSkiRepository {
       'personalRecords': personalRecords,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
+    ensureSignedInAsOwner();
+    await userDocument.collection('friendProfile').doc('current').set({
+      'photoBytes': friendPhoto,
+    });
 
     final sessionsValue = safeAccount['sessions'];
     final sessions = sessionsValue is List
@@ -449,6 +455,13 @@ class FirebaseSkiRepository {
 
   Stream<Map<String, dynamic>?> watchPublicUser(String uid) =>
       _users.doc(uid).snapshots().map((snapshot) => snapshot.data());
+
+  Stream<Map<String, dynamic>?> watchFriendProfile(String uid) => _users
+      .doc(uid)
+      .collection('friendProfile')
+      .doc('current')
+      .snapshots()
+      .map((snapshot) => snapshot.data());
 
   Stream<bool> watchFriendGrant(String friendUid, String viewerUid) => _users
       .doc(friendUid)
