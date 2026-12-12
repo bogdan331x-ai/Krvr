@@ -1,0 +1,40 @@
+workflows:
+  ios-workflow:
+    name: iOS SideStore
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Get Flutter dependencies
+        script: flutter pub get
+      - name: Install iOS dependencies
+        script: |
+          set -eu
+          if [ -f ios/Podfile ]; then
+            flutter precache --ios
+            (cd ios && pod install)
+          fi
+      - name: Build unsigned iOS app
+        script: flutter build ios --release --no-codesign
+      - name: Package IPA
+        script: |
+          set -eu
+          test -d build/ios/iphoneos/Runner.app
+          mkdir -p build/ios/ipa
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          mkdir "$staging/Payload"
+          ditto build/ios/iphoneos/Runner.app "$staging/Payload/Runner.app"
+          rm -f build/ios/ipa/Krvr.ipa
+          (cd "$staging" && zip -qry "$CM_BUILD_DIR/build/ios/ipa/Krvr.ipa" Payload)
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - build/ios/iphoneos/*.app

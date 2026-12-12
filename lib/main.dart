@@ -44,12 +44,40 @@ part 'services/session_data_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  runApp(const SkiTrackerApp());
+  try {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      await Firebase.initializeApp();
+    } else {
+      await Firebase.initializeApp(
+        options: DefaultFirebaseOptions.currentPlatform,
+      );
+    }
+    runApp(const SkiTrackerApp());
+  } on FirebaseException catch (error, stackTrace) {
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: error,
+        stack: stackTrace,
+        library: 'Firebase startup',
+      ),
+    );
+    runApp(const SkiTrackerApp(firebaseInitializationFailed: true));
+  } on PlatformException catch (error, stackTrace) {
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: error,
+        stack: stackTrace,
+        library: 'Firebase startup',
+      ),
+    );
+    runApp(const SkiTrackerApp(firebaseInitializationFailed: true));
+  }
 }
 
 class SkiTrackerApp extends StatelessWidget {
-  const SkiTrackerApp({super.key});
+  const SkiTrackerApp({super.key, this.firebaseInitializationFailed = false});
+
+  final bool firebaseInitializationFailed;
 
   @override
   Widget build(BuildContext context) {
@@ -75,24 +103,28 @@ class SkiTrackerApp extends StatelessWidget {
           error: SpacePalette.red,
         ),
       ),
-      home: StreamBuilder<User?>(
-        stream: FirebaseAuth.instance.authStateChanges(),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return const _FirebaseStartupErrorScreen();
-          }
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Scaffold(
-              backgroundColor: _obsidian,
-              body: Center(child: CircularProgressIndicator(color: _champagne)),
-            );
-          }
-          final user = snapshot.data;
-          return user == null
-              ? const AuthScreen()
-              : LiveDashboardScreen(user: user);
-        },
-      ),
+      home: firebaseInitializationFailed
+          ? const _FirebaseStartupErrorScreen()
+          : StreamBuilder<User?>(
+              stream: FirebaseAuth.instance.authStateChanges(),
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return const _FirebaseStartupErrorScreen();
+                }
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Scaffold(
+                    backgroundColor: _obsidian,
+                    body: Center(
+                      child: CircularProgressIndicator(color: _champagne),
+                    ),
+                  );
+                }
+                final user = snapshot.data;
+                return user == null
+                    ? const AuthScreen()
+                    : LiveDashboardScreen(user: user);
+              },
+            ),
     );
   }
 }
@@ -107,7 +139,7 @@ class _FirebaseStartupErrorScreen extends StatelessWidget {
       child: Padding(
         padding: EdgeInsets.all(24),
         child: Text(
-          'Could not connect to Firebase. Check your connection and restart the app.',
+          'Firebase is unavailable. Check the app configuration and your connection, then restart the app.',
           textAlign: TextAlign.center,
           style: TextStyle(color: _ivory),
         ),

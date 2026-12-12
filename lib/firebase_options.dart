@@ -14,13 +14,12 @@ class DefaultFirebaseOptions {
       case TargetPlatform.android:
         return android;
       case TargetPlatform.iOS:
-        return ios;
       case TargetPlatform.macOS:
       case TargetPlatform.windows:
       case TargetPlatform.linux:
       case TargetPlatform.fuchsia:
         throw UnsupportedError(
-          'Firebase is configured for Android and iOS only in this project.',
+          'Dart Firebase options are configured for Android only; iOS uses its native plist.',
         );
     }
   }
@@ -32,32 +31,4 @@ class DefaultFirebaseOptions {
     projectId: 'flutter-application-ski',
     storageBucket: 'flutter-application-ski.firebasestorage.app',
   );
-
-  static FirebaseOptions get ios {
-    const apiKey = String.fromEnvironment('IOS_FIREBASE_API_KEY');
-    const appId = String.fromEnvironment('IOS_FIREBASE_APP_ID');
-    const messagingSenderId = String.fromEnvironment(
-      'IOS_FIREBASE_MESSAGING_SENDER_ID',
-    );
-    const projectId = String.fromEnvironment('IOS_FIREBASE_PROJECT_ID');
-    const storageBucket = String.fromEnvironment('IOS_FIREBASE_STORAGE_BUCKET');
-    if ([
-      apiKey,
-      appId,
-      messagingSenderId,
-      projectId,
-    ].any((value) => value.isEmpty)) {
-      throw StateError(
-        'Configure the iOS Firebase app using the IOS_FIREBASE_* Dart defines. '
-        'See README.md.',
-      );
-    }
-    return FirebaseOptions(
-      apiKey: apiKey,
-      appId: appId,
-      messagingSenderId: messagingSenderId,
-      projectId: projectId,
-      storageBucket: storageBucket.isEmpty ? null : storageBucket,
-    );
-  }
 }

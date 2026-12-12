@@ -37,22 +37,26 @@ dependencies. On macOS, install Flutter, Xcode and CocoaPods, run
 integration using Swift Package Manager and CocoaPods as needed. Select your
 Apple team and a unique bundle identifier under Runner's Signing & Capabilities.
 
-Register that bundle identifier as an iOS app in the existing Firebase project.
-Provide its iOS configuration at build time, for example in an untracked JSON
-file passed to `flutter build ios --release --dart-define-from-file=<path>`.
-The JSON must contain `IOS_FIREBASE_API_KEY`, `IOS_FIREBASE_APP_ID`,
-`IOS_FIREBASE_MESSAGING_SENDER_ID` and `IOS_FIREBASE_PROJECT_ID`, matching the
-registered iOS app. `IOS_FIREBASE_STORAGE_BUCKET` is optional. These values are
-embedded in the app and are not secrets. Xcode builds must receive the same
-Dart defines; a missing configuration stops Firebase initialization explicitly.
+The iOS bundle identifier is `com.bogdan.krvr`. Its Firebase configuration is
+`ios/Runner/GoogleService-Info.plist`, included in the Runner target. Firebase
+initializes from this native file; the previous `IOS_FIREBASE_*` Dart defines
+are not used. If changing the bundle identifier or Firebase project, register
+the iOS app in Firebase and replace the plist with the matching configuration.
+Missing or invalid Firebase configuration is reported on the startup screen.
 
 Location recording and live sharing can continue in the background on iOS.
 The photo library permission is used for profile pictures; there is currently
 no camera or ski-pass scanning feature. For SideStore, build an iOS release
-app on a Mac with `flutter build ios --release --no-codesign` and the same Dart
-defines, package the resulting `Runner.app` in `Payload/` inside an IPA, and
-sign/install it with SideStore. A compatible Apple account, device and signing
-profile are still required; an unsigned build is not directly installable.
+app on a Mac with `flutter build ios --release --no-codesign`, package the
+resulting `Runner.app` in `Payload/` inside an IPA, and sign/install it with
+SideStore. A compatible Apple account, device and signing profile are still
+required; an unsigned build is not directly installable.
+
+The `ios-workflow` in `codemagic.yaml` builds an unsigned `Krvr.ipa` for
+SideStore on pushes to `main`. Connect the repository in Codemagic and set up
+its webhook for automatic builds, or start the workflow manually on `main`.
+Download the IPA from the build artifacts and sign it with SideStore; the
+workflow does not use Apple signing credentials.
 
 ## Ski map data
 
