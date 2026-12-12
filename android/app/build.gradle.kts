@@ -5,14 +5,22 @@ val releaseKeyProperties = Properties()
 if (releaseKeyPropertiesFile.exists()) {
     releaseKeyPropertiesFile.inputStream().use(releaseKeyProperties::load)
 }
-val releaseStoreFile = releaseKeyProperties.getProperty("storeFile")
-    ?: System.getenv("ANDROID_KEYSTORE_PATH")
-val releaseStorePassword = releaseKeyProperties.getProperty("storePassword")
-    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
-val releaseKeyAlias = releaseKeyProperties.getProperty("keyAlias")
-    ?: System.getenv("ANDROID_KEY_ALIAS")
-val releaseKeyPassword = releaseKeyProperties.getProperty("keyPassword")
-    ?: System.getenv("ANDROID_KEY_PASSWORD")
+val signingEnvironmentNames = listOf(
+    "ANDROID_KEYSTORE_PATH",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD",
+)
+val useSigningEnvironment = signingEnvironmentNames.any { System.getenv(it) != null }
+val releaseStoreFile = if (useSigningEnvironment) System.getenv("ANDROID_KEYSTORE_PATH")
+    else releaseKeyProperties.getProperty("storeFile")
+val releaseStorePassword = if (useSigningEnvironment) System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    else releaseKeyProperties.getProperty("storePassword")
+val releaseKeyAlias = if (useSigningEnvironment) System.getenv("ANDROID_KEY_ALIAS")
+    else releaseKeyProperties.getProperty("keyAlias")
+val releaseKeyPassword = if (useSigningEnvironment) System.getenv("ANDROID_KEY_PASSWORD")
+    else releaseKeyProperties.getProperty("keyPassword")
+val releaseSigningRequested = useSigningEnvironment || releaseKeyPropertiesFile.exists()
 val releaseSigningConfigured = listOf(
     releaseStoreFile,
     releaseStorePassword,
@@ -53,19 +61,21 @@ android {
     }
 
     signingConfigs {
-        if (releaseSigningConfigured) {
-            create("release") {
+        create("release") {
+            if (releaseSigningConfigured) {
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
                 storeFile = file(requireNotNull(releaseStoreFile))
                 storePassword = releaseStorePassword
+            } else {
+                initWith(getByName("debug"))
             }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
@@ -73,11 +83,15 @@ android {
 tasks.configureEach {
     if (name == "preReleaseBuild") {
         doFirst {
-            check(releaseSigningConfigured) {
-                "Release signing is not configured. Set android/key.properties or the ANDROID_KEYSTORE_* and ANDROID_KEY_* environment variables."
+            check(releaseSigningConfigured || (!releaseSigningRequested && System.getenv("CI") == null)) {
+                "Incomplete Android release signing configuration, or missing credentials in CI. Set all ANDROID_KEYSTORE_* and ANDROID_KEY_* variables or configure android/key.properties locally."
             }
-            check(file(requireNotNull(releaseStoreFile)).isFile) {
-                "The configured Android release keystore does not exist."
+            if (releaseSigningConfigured) {
+                check(file(requireNotNull(releaseStoreFile)).isFile) {
+                    "The configured Android release keystore does not exist."
+                }
+            } else {
+                logger.warn("Android release build is using the local debug signing key; it cannot update an app signed with a different key.")
             }
         }
     }

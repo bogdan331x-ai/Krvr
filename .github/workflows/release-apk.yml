@@ -52,6 +52,7 @@ jobs:
       - name: Build release APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/krvr-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -61,7 +62,8 @@ jobs:
           : "${ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
           : "${ANDROID_KEY_ALIAS:?Android release key alias is required}"
           : "${ANDROID_KEY_PASSWORD:?Android release key password is required}"
-          export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/krvr-release.jks"
+          umask 077
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
           flutter build apk --release
 

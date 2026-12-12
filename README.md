@@ -18,13 +18,41 @@ For local release builds, configure the ignored `android/key.properties` with
 `storeFile` (relative to `android/app` or absolute), `storePassword`, `keyAlias`
 and `keyPassword`. Alternatively, set `ANDROID_KEYSTORE_PATH`,
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
-Without these credentials, release builds fail; debug builds remain available.
+Environment variables take precedence as a set; incomplete credentials fail the
+build rather than falling back. When no signing configuration is present, local
+release builds use the debug key with a warning. CI requires release credentials.
+Debug-signed APKs cannot update installations signed with another key.
 
 For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 The workflow builds the requested tag and refuses a tag that does not match the
 app version.
+
+## iOS builds
+
+iOS 15.0 or later is required by the current Firebase and image picker
+dependencies. On macOS, install Flutter, Xcode and CocoaPods, run
+`flutter pub get`, then open `ios/Runner.xcworkspace`. Flutter manages plugin
+integration using Swift Package Manager and CocoaPods as needed. Select your
+Apple team and a unique bundle identifier under Runner's Signing & Capabilities.
+
+Register that bundle identifier as an iOS app in the existing Firebase project.
+Provide its iOS configuration at build time, for example in an untracked JSON
+file passed to `flutter build ios --release --dart-define-from-file=<path>`.
+The JSON must contain `IOS_FIREBASE_API_KEY`, `IOS_FIREBASE_APP_ID`,
+`IOS_FIREBASE_MESSAGING_SENDER_ID` and `IOS_FIREBASE_PROJECT_ID`, matching the
+registered iOS app. `IOS_FIREBASE_STORAGE_BUCKET` is optional. These values are
+embedded in the app and are not secrets. Xcode builds must receive the same
+Dart defines; a missing configuration stops Firebase initialization explicitly.
+
+Location recording and live sharing can continue in the background on iOS.
+The photo library permission is used for profile pictures; there is currently
+no camera or ski-pass scanning feature. For SideStore, build an iOS release
+app on a Mac with `flutter build ios --release --no-codesign` and the same Dart
+defines, package the resulting `Runner.app` in `Payload/` inside an IPA, and
+sign/install it with SideStore. A compatible Apple account, device and signing
+profile are still required; an unsigned build is not directly installable.
 
 ## Ski map data
 
