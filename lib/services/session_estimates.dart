@@ -22,7 +22,9 @@ class SessionEstimates {
       final previous = points[i - 1];
       final point = points[i];
       final seconds = point.time.difference(previous.time).inSeconds;
-      if (seconds <= 0 || seconds > historyTrackSegmentGap.inSeconds) {
+      if (point.startsNewSegment ||
+          seconds <= 0 ||
+          seconds > historyTrackSegmentGap.inSeconds) {
         descending = false;
         continue;
       }

@@ -74,8 +74,29 @@ class HistoryScreen extends StatelessWidget {
                     horizontal: 16,
                     vertical: 8,
                   ),
-                  child: Text(
-                    'Runs: ${session.runs == null ? 'Unavailable' : '${session.runs} (est.)'}   ·   Vertical: ${session.verticalDropM} m',
+                  child: _MetricGrid(
+                    metrics: [
+                      (
+                        'Distance',
+                        session.distanceKm == null
+                            ? 'Unavailable'
+                            : '${session.distanceKm!.toStringAsFixed(2)} km',
+                      ),
+                      ('Duration', session.durationLabel),
+                      (
+                        'Max speed',
+                        '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                      ),
+                      (
+                        'Runs (est.)',
+                        session.runs?.toString() ?? 'Unavailable',
+                      ),
+                      ('Vertical', '${session.verticalDropM} m'),
+                      (
+                        'Downhill',
+                        '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                      ),
+                    ],
                   ),
                 ),
                 SizedBox(
@@ -182,171 +203,185 @@ class _HistoryDetailState extends State<_HistoryDetail> {
       appBar: AppBar(title: Text(session.name)),
       body: SpaceBackground(
         child: ListView(
-        key: const ValueKey('history-detail-list'),
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
-        children: [
-          SizedBox(
-            height: 260,
-            child: _RouteMap(
-              key: ValueKey(session.id),
-              route: session.route,
-              segments: _routeSegments(session),
-              selected: selectedPoint?.position,
-              tileProvider: widget.tileProvider,
+          key: const ValueKey('history-detail-list'),
+          padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
+          children: [
+            SizedBox(
+              height: 260,
+              child: _RouteMap(
+                key: ValueKey(session.id),
+                route: session.route,
+                segments: _routeSegments(session),
+                selected: selectedPoint?.position,
+                tileProvider: widget.tileProvider,
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            session.dateLabel,
-            style: const TextStyle(color: Colors.white70),
-          ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _Metric(
-                'Runs (estimated)',
-                session.runs?.toString() ?? 'Unavailable',
-              ),
-              _Metric(
-                'Total distance',
-                session.distanceKm == null
-                    ? 'Unavailable'
-                    : '${session.distanceKm!.toStringAsFixed(2)} km',
-              ),
-              _Metric(
-                'Downhill distance',
-                '${session.downhillDistanceKm.toStringAsFixed(2)} km',
-              ),
-              _Metric('Elapsed time', session.durationLabel),
-              _Metric(
-                'Downhill time (estimated)',
-                _duration(session.downhillSeconds),
-              ),
-              _Metric('Vertical drop', '${session.verticalDropM} m'),
-              _Metric(
-                'Max altitude',
-                maxAltitude == null
-                    ? 'Unavailable'
-                    : '${maxAltitude.round()} m',
-              ),
-              _Metric(
-                'Average speed',
-                '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
-              ),
-              _Metric(
-                'Max speed',
-                '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _Metric('Conditions', weather?.condition ?? 'Unavailable'),
-              _Metric(
-                'Temperature',
-                weather?.temperature == null
-                    ? 'Unavailable'
-                    : '${weather!.temperature!.toStringAsFixed(1)} °C',
-              ),
-              _Metric(
-                'Humidity',
-                weather?.humidity == null
-                    ? 'Unavailable'
-                    : '${weather!.humidity!.toStringAsFixed(0)} %',
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          _Chart(
-            title: 'Altitude (m)',
-            points: session.samples,
-            value: (point) => point.altitude,
-            selected: _selectedPoint,
-            onSelect: (index) => setState(() => _selectedPoint = index),
-          ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _Metric('Vertical', '${session.verticalDropM} m'),
-              _Metric(
-                'Max elevation',
-                maxAltitude == null
-                    ? 'Unavailable'
-                    : '${maxAltitude.round()} m',
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          _Chart(
-            title: 'Speed (km/h)',
-            points: session.samples,
-            value: (point) => point.speed,
-            selected: _selectedPoint,
-            onSelect: (index) => setState(() => _selectedPoint = index),
-          ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _Metric(
-                'Avg speed',
-                '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
-              ),
-              _Metric(
-                'Max speed',
-                '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
-              ),
-              _Metric(
-                'Moving time (estimated)',
-                _duration(session.movingSeconds),
-              ),
-              _Metric('Elapsed time', session.durationLabel),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (session.samples.isEmpty)
-            const Text(
-              'Timed GPS data is unavailable for this session. Charts cannot be displayed.',
-              style: TextStyle(color: Colors.white70),
+            const SizedBox(height: 12),
+            Text(
+              session.dateLabel,
+              style: const TextStyle(color: Colors.white70),
             ),
-          if (session.samples.any((point) => point.altitude == null))
-            const Text(
-              'Altitude was not available for some GPS points.',
-              style: TextStyle(color: Colors.white70),
+            _MetricGrid(
+              metrics: [
+                ('Runs (estimated)', session.runs?.toString() ?? 'Unavailable'),
+                (
+                  'Total distance',
+                  session.distanceKm == null
+                      ? 'Unavailable'
+                      : '${session.distanceKm!.toStringAsFixed(2)} km',
+                ),
+                (
+                  'Downhill distance',
+                  '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                ),
+                ('Elapsed time', session.durationLabel),
+                (
+                  'Downhill time (estimated)',
+                  _duration(session.downhillSeconds),
+                ),
+                ('Vertical drop', '${session.verticalDropM} m'),
+                (
+                  'Max altitude',
+                  maxAltitude == null
+                      ? 'Unavailable'
+                      : '${maxAltitude.round()} m',
+                ),
+                (
+                  'Average speed',
+                  '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
+                ),
+                ('Max speed', '${session.maxSpeedKmh.toStringAsFixed(1)} km/h'),
+              ],
             ),
-          const SizedBox(height: 8),
-          FilledButton.icon(
-            onPressed: session.samples.isEmpty && session.route.isEmpty
-                ? null
-                : _export,
-            icon: const Icon(Icons.share),
-            label: const Text('Export GPX'),
-          ),
-          TextButton(
-            onPressed: session.onDetails,
-            child: const Text('Session details / delete'),
-          ),
-        ],
-      ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _Metric('Conditions', weather?.condition ?? 'Unavailable'),
+                _Metric(
+                  'Temperature',
+                  weather?.temperature == null
+                      ? 'Unavailable'
+                      : '${weather!.temperature!.toStringAsFixed(1)} °C',
+                ),
+                _Metric(
+                  'Humidity',
+                  weather?.humidity == null
+                      ? 'Unavailable'
+                      : '${weather!.humidity!.toStringAsFixed(0)} %',
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            _Chart(
+              title: 'Altitude (m)',
+              points: session.samples,
+              value: (point) => point.altitude,
+              selected: _selectedPoint,
+              onSelect: (index) => setState(() => _selectedPoint = index),
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _Metric('Vertical', '${session.verticalDropM} m'),
+                _Metric(
+                  'Max elevation',
+                  maxAltitude == null
+                      ? 'Unavailable'
+                      : '${maxAltitude.round()} m',
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            _Chart(
+              title: 'Speed (km/h)',
+              points: session.samples,
+              value: (point) => point.speed,
+              selected: _selectedPoint,
+              onSelect: (index) => setState(() => _selectedPoint = index),
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _Metric(
+                  'Avg speed',
+                  '${session.averageSpeedKmh.toStringAsFixed(1)} km/h',
+                ),
+                _Metric(
+                  'Max speed',
+                  '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                ),
+                _Metric(
+                  'Moving time (estimated)',
+                  _duration(session.movingSeconds),
+                ),
+                _Metric('Elapsed time', session.durationLabel),
+              ],
+            ),
+            const SizedBox(height: 16),
+            if (session.samples.isEmpty)
+              const Text(
+                'Timed GPS data is unavailable for this session. Charts cannot be displayed.',
+                style: TextStyle(color: Colors.white70),
+              ),
+            if (session.samples.any((point) => point.altitude == null))
+              const Text(
+                'Altitude was not available for some GPS points.',
+                style: TextStyle(color: Colors.white70),
+              ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: session.samples.isEmpty && session.route.isEmpty
+                  ? null
+                  : _export,
+              icon: const Icon(Icons.share),
+              label: const Text('Export GPX'),
+            ),
+            TextButton(
+              onPressed: session.onDetails,
+              child: const Text('Session details / delete'),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
+class _MetricGrid extends StatelessWidget {
+  const _MetricGrid({required this.metrics});
+
+  final List<(String, String)> metrics;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final width = (constraints.maxWidth - 16) / 3;
+      return Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final (label, value) in metrics)
+            _Metric(label, value, width: width),
+        ],
+      );
+    },
+  );
+}
+
 class _Metric extends StatelessWidget {
-  const _Metric(this.label, this.value);
+  const _Metric(this.label, this.value, {this.width = 150});
   final String label;
   final String value;
+  final double width;
 
   @override
   Widget build(BuildContext context) => Container(
-    width: 150,
-    padding: const EdgeInsets.all(12),
+    width: width,
+    padding: const EdgeInsets.all(8),
     decoration: BoxDecoration(
       color: SpacePalette.surface.withValues(alpha: 0.72),
       borderRadius: BorderRadius.circular(12),
@@ -357,10 +392,19 @@ class _Metric extends StatelessWidget {
       children: [
         Text(
           label,
-          style: const TextStyle(color: Colors.white70, fontSize: 12),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(color: Colors.white70, fontSize: 11),
         ),
         const SizedBox(height: 4),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.bold)),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+        ),
       ],
     ),
   );

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing version tag to publish (for example v0.2.7)
+        description: Existing version tag to publish (for example v0.2.8)
         required: true
-        default: v0.2.7
+        default: v0.2.8
         type: string
 
 permissions:
@@ -28,8 +28,9 @@ jobs:
 
       - name: Verify release version
         run: |
-          version="$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml)"
-          test "${RELEASE_TAG}" = "v${version}" || {
+          full_version="$(sed -n 's/^version: *\([^ ]*\).*/\1/p' pubspec.yaml)"
+          version="${full_version%%+*}"
+          test "${RELEASE_TAG}" = "v${version}" || test "${RELEASE_TAG}" = "v${full_version}" || {
             echo "Release tag must match the version in pubspec.yaml." >&2
             exit 1
           }
@@ -85,6 +86,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Ski Tracker ${{ env.RELEASE_TAG }}
+          name: Krvr ${{ env.RELEASE_TAG }}
           files: build/app/outputs/flutter-apk/ski-app-${{ env.RELEASE_TAG }}.apk
           fail_on_unmatched_files: true

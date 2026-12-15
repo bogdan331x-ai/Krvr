@@ -27,6 +27,8 @@ import 'github_update_service.dart';
 import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
 import 'services/gps_fix_filter.dart';
+import 'services/resort_data_service.dart';
+import 'services/resort_index.dart';
 import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
 import 'services/ski_account_storage.dart';
@@ -37,6 +39,15 @@ import 'theme/space_theme.dart';
 import 'widgets/accent_reflection.dart';
 import 'widgets/home_section_bar.dart';
 import 'widgets/map_edge_zoom.dart';
+import 'widgets/map_mode_selector.dart';
+import 'widgets/resort_search.dart';
+import 'widgets/ski_map_art.dart';
+import 'widgets/ski_map_category.dart';
+import 'widgets/ski_map_category_selector.dart';
+import 'widgets/ski_map_relief.dart';
+import 'widgets/ski_map_style.dart';
+import 'widgets/telemetry_dashboard.dart';
+import 'widgets/telemetry_route_map.dart';
 
 part 'models/app_constants.dart';
 part 'models/dashboard_models.dart';
@@ -302,21 +313,7 @@ String _featureStatusLabel(String? status) {
   return 'Not reported';
 }
 
-Color _colorForDifficulty(String? diff) {
-  switch (diff?.toLowerCase()) {
-    case 'easy':
-    case 'novice':
-      return _easyBlue;
-    case 'intermediate':
-      return _intermediateCoral;
-    case 'advanced':
-    case 'expert':
-    case 'freeride':
-      return _obsidian;
-    default:
-      return _alpineBlue;
-  }
-}
+Color _colorForDifficulty(String? diff) => skiMapDifficultyColor(diff);
 
 String _formatNavigationDistance(double distanceMeters) =>
     distanceMeters >= 1000
@@ -345,8 +342,6 @@ class LiveDashboardScreen extends StatefulWidget {
 }
 
 enum _HomeSection { home, friends, weather, me }
-
-enum _MapStyleMode { satellite, light }
 
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     with WidgetsBindingObserver {
@@ -410,6 +405,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final ValueNotifier<_NavigationPlan?> _navigationPlanNotifier =
       ValueNotifier<_NavigationPlan?>(null);
   bool _isRecording = false;
+  bool get _isSessionPaused => _isRecording && _sessionRecording.isPaused;
+  final Stopwatch _sessionStopwatch = Stopwatch();
   DateTime? _sessionStartedAt;
   late Future<WeatherSnapshot> _homeWeatherFuture;
   Timer? _homeWeatherTimer;
@@ -417,6 +414,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _liveLocationSyncError = false;
   _SkiZone _selectedZone = _skiZones.first;
   _SkiZone? _recordingZone;
+  Resort? _recordingResort;
+  ResortIndex? _resortIndex;
+  String? _resortIndexError;
+  bool _resortsSourceDirty = true;
+  final ResortDataService _resortData = ResortDataService();
+  final Map<String, SkiMapDataset> _resortDatasets = {};
+  final Map<String, Future<SkiMapDataset>> _resortDatasetLoads = {};
+  final Set<String> _prefetchedBundledResorts = {};
+  Set<String> _visibleResortIds = {};
+  List<Marker> _fallbackResortMarkers = [];
+  List<_MapFeature> _telemetryFeatures = [];
+  String? _telemetryMapError;
+  DateTime? _telemetryRetryAfter;
+  String? _telemetryResortId;
+  int _resortViewportGeneration = 0;
+  Timer? _resortViewportTimer;
   Timer? _sessionTimer;
   Timer? _gpsFallbackTimer;
   Timer? _mapLibreLoadTimeout;
@@ -438,6 +451,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final GitHubUpdateService _githubUpdateService = GitHubUpdateService();
   DateTime? _lastUpdateCheckAt;
   DateTime? _lastUpdateAttemptAt;
+  String? _lastUpdatePromptedKey;
   bool _isCheckingForUpdates = false;
   bool _isUpdateDialogShowing = false;
   bool _mapLibreFailed = false;
@@ -454,6 +468,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     'highlight-source',
     'live-source',
     'track-source',
+    'resorts-source',
   };
   String _locationStatus = 'GPS waiting';
   LatLng? _currentPosition;
@@ -469,7 +484,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool _showReliefContours = true;
   bool _useMapLibre = true;
-  _MapStyleMode _mapStyleMode = _MapStyleMode.satellite;
+  MapMode _mapStyleMode = MapMode.light;
+  int _mapStyleGeneration = 0;
   bool _is3DEnabled = true;
   final MapController _mapController = MapController();
   maplibre.MapLibreMapController? _mapLibreController;
@@ -477,6 +493,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   LatLng _mapViewCenter = _ischglCenter;
   double? _mapViewZoom;
   double _mapViewBearing = 0;
+  double _mapViewTilt = 60;
   LatLng? _pendingFriendFocus;
   LatLng? _pendingEntryCenter;
   int _mapEntryGeneration = 0;
@@ -506,6 +523,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   List<Polyline<_MapFeature>> _mapPolylines = [];
   List<Polyline<_MapFeature>> _selectedMapPolylines = [];
   List<_MapFeature> _mapFeatures = [];
+  final ValueNotifier<SkiMapCategory?> _selectedSkiCategory = ValueNotifier(
+    null,
+  );
+  bool _mapCategoryUpdating = false;
+  bool _mapCategoryUpdatePending = false;
   final LayerHitNotifier<_MapFeature> _mapFeatureHitNotifier = ValueNotifier(
     null,
   );
@@ -556,6 +578,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _startCloudSubscriptions();
     _accountLoadFuture = _restoreActiveAccount();
     _loadZoneGeoJson(_selectedZone);
+    unawaited(_loadResortIndex());
     unawaited(_checkForUpdates());
   }
 
@@ -637,9 +660,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       zone.weatherPoint.longitude,
       elevationM: zone.weatherElevationM,
     );
-    unawaited(future.then<void>((_) {}, onError: (Object error, StackTrace stack) {
-      debugPrint('Home weather unavailable: $error\n$stack');
-    }));
+    unawaited(
+      future.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) {
+          debugPrint('Home weather unavailable: $error\n$stack');
+        },
+      ),
+    );
     return future;
   }
 
@@ -1015,7 +1043,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _isRecording ||
       _shareLiveLocationEnabled ||
       (_isAppInForeground &&
-          (_selectedTab == 2 ||
+          (_selectedTab == 1 ||
+              _selectedTab == 2 ||
               (_selectedTab == 0 &&
                   _selectedHomeSection == _HomeSection.friends)));
 
@@ -1091,6 +1120,79 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return entries;
   }
 
+  SkiMapCategory? _segmentCategory(_MapFeature feature, int index) =>
+      skiMapCategory(
+        isLift: feature.isLift,
+        difficulty: feature.segmentDifficulties[index] ?? feature.difficulty,
+      );
+
+  ({List<Polyline> glow, List<Polyline<_MapFeature>> lines})
+  _skiCategoryPolylines(List<_MapFeature> features, SkiMapCategory? selected) {
+    final glow = <Polyline>[];
+    final lines = <Polyline<_MapFeature>>[];
+    for (final feature in features) {
+      for (var index = 0; index < feature.segments.length; index++) {
+        final color = feature.isLift
+            ? _champagne
+            : _colorForDifficulty(
+                feature.segmentDifficulties[index] ?? feature.difficulty,
+              );
+        final opacity = skiMapCategoryOpacity(
+          _segmentCategory(feature, index),
+          selected,
+        );
+        final width = feature.isLift ? 2.5 : 3.6;
+        glow.add(
+          Polyline(
+            points: feature.segments[index],
+            color: color.withValues(alpha: 0.22 * opacity),
+            strokeWidth: width + 4,
+          ),
+        );
+        lines.add(
+          Polyline<_MapFeature>(
+            points: feature.segments[index],
+            color: color.withValues(alpha: opacity),
+            strokeWidth: width,
+            borderStrokeWidth: 0.8,
+            borderColor: (color == _obsidian ? _ivory : _obsidian).withValues(
+              alpha: opacity,
+            ),
+            pattern: feature.isLift
+                ? StrokePattern.dashed(segments: const [6, 5])
+                : const StrokePattern.solid(),
+            hitValue: feature,
+          ),
+        );
+      }
+    }
+    return (glow: glow, lines: lines);
+  }
+
+  List<Polyline<_MapFeature>> _selectedFeaturePolylines(
+    _MapFeature feature,
+    SkiMapCategory? selected,
+  ) => [
+    for (var index = 0; index < feature.segments.length; index++)
+      Polyline<_MapFeature>(
+        points: feature.segments[index],
+        color: _champagne.withValues(
+          alpha: skiMapCategoryOpacity(
+            _segmentCategory(feature, index),
+            selected,
+          ),
+        ),
+        strokeWidth: feature.isLift ? 6 : 7,
+        borderStrokeWidth: 2,
+        borderColor: _obsidian.withValues(
+          alpha: skiMapCategoryOpacity(
+            _segmentCategory(feature, index),
+            selected,
+          ),
+        ),
+      ),
+  ];
+
   Future<void> _loadZoneGeoJson(_SkiZone zone) async {
     try {
       final asset = zone.geoJsonAsset;
@@ -1115,43 +1217,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         silvrettaOnly: zone.id == 'ischgl',
       );
       final mapFeatures = parsed.features;
-      final glowPolylines = <Polyline>[];
-      final pistePolylines = <Polyline<_MapFeature>>[];
-      for (final feature in mapFeatures) {
-        for (var index = 0; index < feature.segments.length; index++) {
-          final segment = feature.segments[index];
-          final difficulty = feature.segmentDifficulties[index];
-          final color = feature.isLift
-              ? _champagne
-              : _colorForDifficulty(difficulty ?? feature.difficulty);
-          final strokeWidth = feature.isLift ? 2.5 : 3.6;
-          glowPolylines.add(
-            Polyline(
-              points: segment,
-              color: color.withValues(alpha: 0.22),
-              strokeWidth: strokeWidth + 4,
-            ),
-          );
-          pistePolylines.add(
-            Polyline<_MapFeature>(
-              points: segment,
-              color: color,
-              strokeWidth: strokeWidth,
-              borderStrokeWidth: 0.8,
-              borderColor: color == _obsidian ? _ivory : _obsidian,
-              hitValue: feature,
-            ),
-          );
-        }
-      }
+      final polylines = _skiCategoryPolylines(
+        mapFeatures,
+        _selectedSkiCategory.value,
+      );
 
       if (!mounted || zone.id != _selectedZone.id) return;
       setState(() {
         _pisteCount = parsed.pisteCount;
         _liftCount = parsed.liftCount;
         _mapFeatures = mapFeatures;
-        _mapGlowPolylines = glowPolylines;
-        _mapPolylines = pistePolylines;
+        _mapGlowPolylines = polylines.glow;
+        _mapPolylines = polylines.lines;
         _selectedMapFeature = null;
         _selectedMapPolylines = [];
         final hasSamnaunFeatures = mapFeatures.any(
@@ -1178,6 +1255,377 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
+  static const _ischglResortId = '7c2f2690d339d9df6f820e7c6e596a9b0ba3dce5';
+  static const _sinaiaResortId = '249b71bbd0b0e12a38288b69152091243ea65f00';
+
+  _SkiZone _zoneForResort(Resort resort) {
+    if (resort.id == _ischglResortId) return _skiZones[0];
+    if (resort.id == _sinaiaResortId) return _skiZones[1];
+    return _SkiZone(
+      id: resort.id,
+      name: resort.name,
+      region: resort.country,
+      description: 'Ski resort',
+      center: resort.position,
+      zoom: 13,
+      weatherPoint: resort.position,
+      weatherElevationM: null,
+      weatherLocation: resort.country,
+    );
+  }
+
+  Future<void> _loadResortIndex() async {
+    try {
+      final index = await ResortIndex.load();
+      if (!mounted) return;
+      setState(() {
+        _resortIndex = index;
+        _resortIndexError = null;
+        _resortsSourceDirty = true;
+      });
+      final resort = index.nearest(_currentPosition ?? _selectedZone.center);
+      if (resort != null) {
+        unawaited(_loadTelemetryResort(resort));
+        if (_isRecording && !_isSessionPaused && _hasRecentGpsFix) {
+          _considerRecordingResort(resort);
+        }
+      }
+      unawaited(_refreshMapLibreSources());
+      _scheduleResortViewportUpdate();
+      unawaited(_reconcileHistoryResorts());
+    } on Object catch (error, stackTrace) {
+      debugPrint('Resort index unavailable: $error\n$stackTrace');
+      if (mounted) {
+        setState(() => _resortIndexError = 'Resort index unavailable');
+      }
+    }
+  }
+
+  Future<void> _reconcileHistoryResorts() async {
+    try {
+      await _accountLoadFuture;
+      if (!mounted) return;
+      var changed = false;
+      for (var i = 0; i < _sessions.length; i++) {
+        final original = _sessions[i];
+        final matched = _matchSessionResort(original);
+        if (matched.resortId != original.resortId ||
+            matched.zoneName != original.zoneName) {
+          _sessions[i] = matched;
+          changed = true;
+        }
+      }
+      if (changed) {
+        setState(() {});
+        await _persistCurrentAccount();
+      }
+    } on Object catch (error, stackTrace) {
+      debugPrint('Could not update history resorts: $error\n$stackTrace');
+    }
+  }
+
+  Future<SkiMapDataset> _loadResortDataset(Resort resort) {
+    final cached = _resortDatasets[resort.id];
+    if (cached != null) return Future.value(cached);
+    return _resortDatasetLoads.putIfAbsent(resort.id, () async {
+      try {
+        final asset = resort.id == _ischglResortId
+            ? _skiZones[0].geoJsonAsset
+            : resort.id == _sinaiaResortId
+            ? _skiZones[1].geoJsonAsset
+            : null;
+        late SkiMapDataset parsed;
+        if (asset == null) {
+          parsed = await _resortData.load(resort);
+        } else {
+          try {
+            parsed = await parseSkiMapGeoJsonInIsolate(
+              await rootBundle.loadString(asset),
+              silvrettaOnly: resort.id == _ischglResortId,
+            );
+            unawaited(_prefetchBundledResort(resort));
+          } on Object catch (error, stackTrace) {
+            debugPrint(
+              'Bundled ${resort.name} data unavailable: $error\n$stackTrace',
+            );
+            parsed = await _resortData.load(resort);
+          }
+        }
+        final dataset = SkiMapDataset(
+          pisteCount: parsed.pisteCount,
+          liftCount: parsed.liftCount,
+          pisteFragmentCount: parsed.pisteFragmentCount,
+          liftFragmentCount: parsed.liftFragmentCount,
+          features: [
+            for (final feature in parsed.features)
+              SkiMapFeature(
+                id: '${resort.id}:${feature.id}',
+                name: feature.name,
+                ref: feature.ref,
+                pisteRef: feature.pisteRef,
+                pisteType: feature.pisteType,
+                difficulty: feature.difficulty,
+                segmentDifficulties: feature.segmentDifficulties,
+                aerialway: feature.aerialway,
+                status: feature.status,
+                isLift: feature.isLift,
+                sector: feature.sector,
+                segments: feature.segments,
+              ),
+          ],
+        );
+        if (_visibleResortIds.contains(resort.id) ||
+            _telemetryResortId == resort.id ||
+            _recordingResort?.id == resort.id) {
+          _resortDatasets[resort.id] = dataset;
+        }
+        return dataset;
+      } finally {
+        _resortDatasetLoads.remove(resort.id);
+      }
+    });
+  }
+
+  Future<void> _prefetchBundledResort(Resort resort) async {
+    if (!_prefetchedBundledResorts.add(resort.id)) return;
+    try {
+      await _resortData.load(resort);
+    } on Object catch (error, stackTrace) {
+      _prefetchedBundledResorts.remove(resort.id);
+      debugPrint('Could not cache ${resort.name} detail: $error\n$stackTrace');
+    }
+  }
+
+  Future<void> _loadTelemetryResort(Resort resort) async {
+    _telemetryResortId = resort.id;
+    if (mounted) setState(_clearTelemetryPistes);
+    try {
+      final dataset = await _loadResortDataset(resort);
+      if (!mounted || _telemetryResortId != resort.id) return;
+      setState(() {
+        _telemetryFeatures = dataset.features;
+        _telemetryRetryAfter = null;
+      });
+    } on Object catch (error, stackTrace) {
+      debugPrint('Could not load ${resort.name}: $error\n$stackTrace');
+      if (!mounted || _telemetryResortId != resort.id) return;
+      setState(() {
+        _clearTelemetryPistes();
+        _telemetryMapError = 'Piste data unavailable for ${resort.name}';
+        _telemetryRetryAfter = DateTime.now().add(const Duration(seconds: 30));
+        _osmStatus = 'Could not load ${resort.name} map data';
+      });
+    }
+  }
+
+  void _clearTelemetryPistes() {
+    _telemetryFeatures = [];
+    _telemetryMapError = null;
+  }
+
+  void _considerRecordingResort(Resort resort) {
+    if (!_isRecording || _recordingResort != null) return;
+    _recordingResort = resort;
+    _recordingZone = _zoneForResort(resort);
+    final generation = ++_recordingWeatherGeneration;
+    unawaited(_fetchRecordingWeather(_recordingZone!, generation));
+  }
+
+  void _scheduleResortViewportUpdate() {
+    _resortViewportTimer?.cancel();
+    _resortViewportTimer = Timer(
+      const Duration(milliseconds: 350),
+      () => unawaited(_updateResortViewport()),
+    );
+  }
+
+  Future<void> _updateResortViewport() async {
+    final index = _resortIndex;
+    if (!mounted || index == null || _selectedTab != 2) return;
+    final generation = ++_resortViewportGeneration;
+    final zoom = _mapViewZoom ?? _selectedZone.zoom;
+    if (!_useMapLibre || _mapLibreFailed) {
+      _updateFallbackResortMarkers(index, zoom);
+    }
+    if (zoom < 11.5) {
+      _visibleResortIds = {};
+      _resortDatasets.removeWhere(
+        (id, _) => id != _telemetryResortId && id != _recordingResort?.id,
+      );
+      _applyVisibleResortDatasets();
+      return;
+    }
+    double south;
+    double north;
+    double west;
+    double east;
+    try {
+      final controller = _mapLibreController;
+      if (_useMapLibre && !_mapLibreFailed) {
+        if (controller == null || !_mapLibreStyleReady) return;
+        final bounds = await controller.getVisibleRegion();
+        south = bounds.southwest.latitude;
+        north = bounds.northeast.latitude;
+        west = bounds.southwest.longitude;
+        east = bounds.northeast.longitude;
+      } else {
+        final bounds = _mapController.camera.visibleBounds;
+        south = bounds.south;
+        north = bounds.north;
+        west = bounds.west;
+        east = bounds.east;
+      }
+    } on Object catch (error, stackTrace) {
+      debugPrint('Could not read map viewport: $error\n$stackTrace');
+      return;
+    }
+    if (!mounted || generation != _resortViewportGeneration) return;
+    final visible = index.forViewport(
+      zoom: zoom,
+      center: _mapViewCenter,
+      south: south,
+      north: north,
+      west: west,
+      east: east,
+    );
+    _visibleResortIds = visible.map((resort) => resort.id).toSet();
+    _resortDatasets.removeWhere(
+      (id, _) =>
+          !_visibleResortIds.contains(id) &&
+          id != _telemetryResortId &&
+          id != _recordingResort?.id,
+    );
+    _applyVisibleResortDatasets();
+    var next = 0;
+    Future<void> worker() async {
+      while (next < visible.length &&
+          mounted &&
+          generation == _resortViewportGeneration) {
+        final resort = visible[next++];
+        try {
+          await _loadResortDataset(resort);
+          if (mounted && generation == _resortViewportGeneration) {
+            _applyVisibleResortDatasets();
+          }
+        } on Object catch (error, stackTrace) {
+          debugPrint('Could not load ${resort.name}: $error\n$stackTrace');
+          if (mounted && generation == _resortViewportGeneration) {
+            setState(
+              () => _osmStatus = 'Some resort map data could not be loaded',
+            );
+          }
+        }
+      }
+    }
+
+    await Future.wait(
+      List.generate(math.min(4, visible.length), (_) => worker()),
+    );
+  }
+
+  void _updateFallbackResortMarkers(ResortIndex index, double zoom) {
+    if (zoom >= 11.5) {
+      if (_fallbackResortMarkers.isNotEmpty) {
+        setState(() => _fallbackResortMarkers = []);
+      }
+      return;
+    }
+    final bounds = _mapController.camera.visibleBounds;
+    final groups = <String, List<Resort>>{};
+    final scale = 256 * math.pow(2, zoom);
+    for (final resort in index.resorts) {
+      final point = resort.position;
+      if (!bounds.contains(point)) continue;
+      final lat = point.latitude.clamp(-85.0, 85.0) * math.pi / 180;
+      final x = (point.longitude + 180) / 360 * scale;
+      final y =
+          (1 - math.log(math.tan(lat) + 1 / math.cos(lat)) / math.pi) /
+          2 *
+          scale;
+      final key = '${(x / 60).floor()}:${(y / 60).floor()}';
+      groups.putIfAbsent(key, () => []).add(resort);
+    }
+    setState(() {
+      _fallbackResortMarkers = [
+        for (final group in groups.values)
+          Marker(
+            point: group.first.position,
+            width: 44,
+            height: 44,
+            child: GestureDetector(
+              onTap: () {
+                if (group.length == 1) {
+                  _selectIndexedResort(group.first);
+                } else {
+                  _mapController.move(
+                    group.first.position,
+                    math.min(zoom + 2, 13),
+                  );
+                }
+              },
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: _champagne,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: _ivory, width: 2),
+                ),
+                child: Center(
+                  child: group.length == 1
+                      ? const Icon(Icons.terrain, color: _obsidian, size: 20)
+                      : Text(
+                          '${group.length}',
+                          style: const TextStyle(
+                            color: _obsidian,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                ),
+              ),
+            ),
+          ),
+      ];
+    });
+  }
+
+  void _applyVisibleResortDatasets() {
+    final datasets = _visibleResortIds
+        .map((id) => _resortDatasets[id])
+        .whereType<SkiMapDataset>();
+    final features = datasets.expand((dataset) => dataset.features).toList();
+    final polylines = _skiCategoryPolylines(
+      features,
+      _selectedSkiCategory.value,
+    );
+    setState(() {
+      _mapFeatures = features;
+      _pisteCount = features.where((feature) => !feature.isLift).length;
+      _liftCount = features.where((feature) => feature.isLift).length;
+      _mapGlowPolylines = polylines.glow;
+      _mapPolylines = polylines.lines;
+      _selectedMapFeature = null;
+      _selectedMapPolylines = [];
+      _osmStatus = '$_pisteCount piste routes · $_liftCount lifts';
+    });
+    unawaited(_refreshMapLibreSources());
+  }
+
+  void _selectIndexedResort(Resort resort) {
+    final zone = _zoneForResort(resort);
+    setState(() {
+      _selectedZone = zone;
+      _homeWeatherFuture = _fetchHomeWeather(zone);
+      _mapViewCenter = resort.position;
+      _mapViewZoom = 13;
+    });
+    unawaited(_loadTelemetryResort(resort));
+    if (_useMapLibre && !_mapLibreFailed) {
+      _moveMapLibreCamera(resort.position, 13);
+    } else if (_selectedTab == 2) {
+      _mapController.move(resort.position, 13);
+    }
+    _scheduleResortViewportUpdate();
+  }
+
   Future<void> _selectSkiZone(_SkiZone zone) async {
     if (_isRecording || zone.id == _selectedZone.id) return;
     setState(() {
@@ -1189,18 +1637,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _selectedMapFeature = null;
       _selectedMapPolylines = [];
       _recordingZone = null;
-      _currentPosition = null;
-      _currentTrackPoints.clear();
-      _currentTrackSegments.clear();
-      _trackRevision++;
-      _lastAcceptedGpsTimestamp = null;
-      _lastAcceptedGpsAccuracyM = null;
-      _lastTrackAnchorTimestamp = null;
-      _lastTrackAnchorAccuracyM = null;
-      _hasRealGpsFix = false;
-      _locationStatus = 'GPS waiting';
     });
     await _loadZoneGeoJson(zone);
+    final id = zone.id == 'ischgl'
+        ? _ischglResortId
+        : zone.id == 'sinaia'
+        ? _sinaiaResortId
+        : zone.id;
+    final resort = _resortIndex?.byId(id);
+    if (resort != null) unawaited(_loadTelemetryResort(resort));
+    _scheduleResortViewportUpdate();
     _publishLiveMapSnapshot();
     _moveMapLibreCamera(zone.center, zone.zoom);
     if (_selectedTab == 2 && (!_useMapLibre || _mapLibreFailed)) {
@@ -1296,9 +1742,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   String get _mapLibreStyleString {
     switch (_mapStyleMode) {
-      case _MapStyleMode.light:
-        return 'https://tiles.openfreemap.org/styles/positron';
-      case _MapStyleMode.satellite:
+      case MapMode.light:
+        return skiMapLightStyle;
+      case MapMode.satellite:
         return jsonEncode(<String, Object>{
           'version': 8,
           'glyphs':
@@ -1325,16 +1771,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  void _selectMapStyle(_MapStyleMode mode) {
+  void _selectMapStyle(MapMode mode) {
     if (_mapStyleMode == mode) return;
     _rememberMapLibreCamera();
-    setState(() => _mapStyleMode = mode);
-    if (_mapLibreFailed || !_useMapLibre) return;
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
     _mapLibreSourceIds.clear();
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
+    _mapLibreRefreshToken++;
+    _mapLibreController = null;
+    _mapStyleGeneration++;
+    setState(() => _mapStyleMode = mode);
+    if (_mapLibreFailed || !_useMapLibre) return;
     _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
       if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
     });
@@ -1349,6 +1798,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     _mapViewZoom = position.zoom;
     _mapViewBearing = position.bearing;
+    _mapViewTilt = position.tilt;
   }
 
   void _handleMapLibreCameraMove(maplibre.CameraPosition position) {
@@ -1358,16 +1808,40 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     _mapViewZoom = position.zoom;
     _mapViewBearing = position.bearing;
+    _mapViewTilt = position.tilt;
   }
 
   void _handleMapLibreCameraIdle() {
     if (!_mapLibreStyleReady) return;
-    final position = _mapLibreController?.cameraPosition;
-    if (position == null) return;
+    final controller = _mapLibreController;
+    final position = controller?.cameraPosition;
+    if (controller == null || position == null) return;
     _handleMapLibreCameraMove(position);
+    _scheduleResortViewportUpdate();
     final cameraIs3D = position.tilt >= 30;
     if (_is3DEnabled != cameraIs3D && mounted) {
       setState(() => _is3DEnabled = cameraIs3D);
+      if (kIsWeb) {
+        unawaited(_updateMapTerrain(controller, cameraIs3D));
+      }
+    }
+  }
+
+  Future<void> _updateMapTerrain(
+    maplibre.MapLibreMapController controller,
+    bool enabled,
+  ) async {
+    try {
+      await controller.setTerrain(
+        skiMapTerrain(_mapStyleMode, enabled: enabled),
+      );
+    } on Object catch (error, stackTrace) {
+      debugPrint('MapLibre terrain toggle failed: $error\n$stackTrace');
+      if (mounted && identical(controller, _mapLibreController)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('3D terrain could not be updated.')),
+        );
+      }
     }
   }
 
@@ -1381,30 +1855,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final enabled = !_is3DEnabled;
     setState(() => _is3DEnabled = enabled);
     final controller = _mapLibreController;
-    if (kIsWeb && _mapLibreStyleReady && controller != null) {
-      try {
-        await controller.setTerrain(
-          enabled
-              ? const maplibre.TerrainProperties(
-                  source: 'terrain-dem',
-                  exaggeration: 1.15,
-                )
-              : null,
-        );
-      } on Object catch (error, stackTrace) {
-        debugPrint('MapLibre terrain toggle failed: $error\n$stackTrace');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('3D terrain could not be updated.')),
-          );
-        }
-      }
-    }
     _moveMapLibreCamera(
       _mapViewCenter,
       _mapViewZoom ?? _selectedZone.zoom,
       tilt: enabled ? 60 : 0,
     );
+    if (kIsWeb && _mapLibreStyleReady && controller != null) {
+      await _updateMapTerrain(controller, enabled);
+    }
   }
 
   void _resetMapBearing() {
@@ -1429,6 +1887,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _prepareMapEntry({LatLng? target}) {
     _cancelMapEntryCentering();
+    _mapStyleGeneration++;
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
     _mapLibreController = null;
@@ -1526,6 +1985,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           'id': '${feature.id}|$index',
           'properties': <String, dynamic>{
             'featureId': feature.id,
+            'isLift': feature.isLift,
+            'category': _segmentCategory(feature, index)?.name ?? '',
             'color': feature.isLift
                 ? '#FFAD70'
                 : '#${_colorForDifficulty(feature.segmentDifficulties[index] ?? feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
@@ -1551,9 +2012,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Map<String, dynamic> _skiLabelGeoJson() => _geoJsonFeatureCollection([
     for (final feature in _mapFeatures)
-      if (!feature.isLift &&
-          (feature.numberRef != null ||
-              feature.name?.trim().isNotEmpty == true))
+      if (feature.numberRef != null || feature.name?.trim().isNotEmpty == true)
         if (skiMapLabelPosition(feature) case final position?)
           <String, dynamic>{
             'type': 'Feature',
@@ -1571,7 +2030,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final markers = <Marker>[];
     final occupied = <Rect>[];
     for (final feature in sortSkiMapFeatures(_mapFeatures)) {
-      if (feature.isLift) continue;
       final label = feature.numberRef ?? feature.name?.trim();
       if (label == null || label.isEmpty) continue;
       final position = skiMapLabelPosition(feature);
@@ -1626,20 +2084,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final feature = _selectedMapFeature;
     if (feature == null) return _geoJsonFeatureCollection(const []);
     return _geoJsonFeatureCollection([
-      <String, dynamic>{
-        'type': 'Feature',
-        'id': feature.id,
-        'properties': const <String, dynamic>{},
-        'geometry': <String, dynamic>{
-          'type': 'MultiLineString',
-          'coordinates': [
-            for (final segment in feature.segments)
-              [
-                for (final point in segment) [point.longitude, point.latitude],
-              ],
-          ],
+      for (var index = 0; index < feature.segments.length; index++)
+        <String, dynamic>{
+          'type': 'Feature',
+          'id': '${feature.id}|$index',
+          'properties': <String, dynamic>{
+            'category': _segmentCategory(feature, index)?.name ?? '',
+          },
+          'geometry': <String, dynamic>{
+            'type': 'LineString',
+            'coordinates': [
+              for (final point in feature.segments[index])
+                [point.longitude, point.latitude],
+            ],
+          },
         },
-      },
     ]);
   }
 
@@ -1715,11 +2174,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   String _mapLibreAvatarId(_Friend friend) =>
-      'avatar-${friend.uid}-${Object.hash(
-        friend.avatarIndex,
-        friend.username,
-        friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!),
-      )}';
+      'avatar-${friend.uid}-${Object.hash(friend.avatarIndex, friend.username, friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!))}';
 
   Future<Uint8List> _renderMapLibreAvatar(_Friend friend) async {
     final recorder = ui.PictureRecorder();
@@ -1877,6 +2332,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       layerId,
       annotation,
     ) {
+      if (layerId == 'resort-pins') {
+        final resort = _resortIndex?.byId(id.toString());
+        if (resort != null) {
+          _selectIndexedResort(resort);
+        } else {
+          _moveMapLibreCamera(
+            LatLng(coordinates.latitude, coordinates.longitude),
+            math.min((_mapViewZoom ?? 4) + 2, 13),
+          );
+        }
+        return;
+      }
       if (layerId == 'friend-markers' || layerId == 'friend-labels') {
         final featureId = id.toString();
         if (featureId.startsWith('friend-')) {
@@ -1885,7 +2352,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         }
         return;
       }
-      if (layerId != 'ski-pistes') return;
+      if (layerId != 'ski-pistes' && layerId != 'ski-lifts') return;
       final segmentId = id.toString();
       final separator = segmentId.lastIndexOf('|');
       final featureId = separator < 0
@@ -1920,6 +2387,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _mapLibreLoadTimeout?.cancel();
         _startMapLibreLiveUpdates();
         unawaited(_refreshMapLibreSources());
+        unawaited(_syncSkiCategoryEmphasis());
         return;
       }
       _mapLibreSourceIds.clear();
@@ -1936,24 +2404,34 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           attribution: 'Elevation © AWS Terrain Tiles / Mapzen',
         ),
       );
-      final hillshadeStrength = switch (_mapStyleMode) {
-        _MapStyleMode.satellite => 0.14,
-        _MapStyleMode.light => 0.24,
-      };
       await controller.addHillshadeLayer(
         'terrain-dem',
         'terrain-hillshade',
-        maplibre.HillshadeLayerProperties(
-          hillshadeIlluminationAnchor: 'map',
-          hillshadeIlluminationDirection: 315,
-          hillshadeIlluminationAltitude: 48,
-          hillshadeExaggeration: hillshadeStrength,
-          hillshadeShadowColor: '#25313D',
-          hillshadeHighlightColor: '#D5C9AE',
-          hillshadeAccentColor: '#8195A7',
-          hillshadeMethod: 'igor',
-        ),
+        skiMapHillshade(_mapStyleMode),
       );
+      if (_mapStyleMode == MapMode.light && existing.contains('openmaptiles')) {
+        await controller.addImage(
+          'ski-forest-pattern',
+          await renderForestPattern(),
+        );
+        await controller.addFillLayer(
+          'openmaptiles',
+          'ski-forest',
+          const maplibre.FillLayerProperties(
+            fillPattern: 'ski-forest-pattern',
+            fillOpacity: 0.8,
+          ),
+          sourceLayer: 'landcover',
+          minzoom: 11,
+          filter: const [
+            '==',
+            ['get', 'class'],
+            'wood',
+          ],
+          enableInteraction: false,
+        );
+      }
+      await controller.addImage('ski-user', await renderSkierMarker());
       await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
       await controller.addGeoJsonSource('ski-label-source', _skiLabelGeoJson());
       await controller.addGeoJsonSource(
@@ -1968,32 +2446,100 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'track-source',
         _trackGeoJson(_liveMapSnapshot.value),
       );
+      await controller.addSource(
+        'resorts-source',
+        maplibre.GeojsonSourceProperties(
+          data: _resortsGeoJson(),
+          cluster: true,
+          clusterRadius: 55,
+          clusterMaxZoom: 10,
+          promoteId: 'resortId',
+        ),
+      );
+      await controller.addCircleLayer(
+        'resorts-source',
+        'resort-pins',
+        const maplibre.CircleLayerProperties(
+          circleRadius: [
+            'case',
+            ['has', 'point_count'],
+            15,
+            8,
+          ],
+          circleColor: '#FFAD70',
+          circleStrokeColor: '#FFFFFF',
+          circleStrokeWidth: 1.5,
+        ),
+        maxzoom: 11.5,
+      );
+      await controller.addSymbolLayer(
+        'resorts-source',
+        'resort-cluster-labels',
+        const maplibre.SymbolLayerProperties(
+          textField: ['get', 'point_count_abbreviated'],
+          textFont: ['Noto Sans Regular'],
+          textSize: 11,
+          textColor: '#101629',
+          textAllowOverlap: true,
+        ),
+        filter: const ['has', 'point_count'],
+        maxzoom: 11.5,
+        enableInteraction: false,
+      );
       await controller.addLineLayer(
         'ski-source',
         'ski-pistes-outline',
-        const maplibre.LineLayerProperties(
-          lineColor: ['get', 'outline'],
+        maplibre.LineLayerProperties(
+          lineColor: const ['get', 'outline'],
           lineWidth: 5.2,
-          lineOpacity: 0.8,
+          lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 0.8),
         ),
+        filter: const [
+          '==',
+          ['get', 'isLift'],
+          false,
+        ],
         enableInteraction: false,
       );
       await controller.addLineLayer(
         'ski-source',
         'ski-pistes',
-        const maplibre.LineLayerProperties(
-          lineColor: ['get', 'color'],
+        maplibre.LineLayerProperties(
+          lineColor: const ['get', 'color'],
           lineWidth: 3.2,
-          lineOpacity: 0.94,
+          lineOpacity: skiMapOpacityExpression(
+            _selectedSkiCategory.value,
+            0.94,
+          ),
         ),
+        filter: const [
+          '==',
+          ['get', 'isLift'],
+          false,
+        ],
+      );
+      await controller.addLineLayer(
+        'ski-source',
+        'ski-lifts',
+        maplibre.LineLayerProperties(
+          lineColor: '#C77626',
+          lineWidth: 3,
+          lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 1),
+          lineDasharray: const [2, 2],
+        ),
+        filter: const [
+          '==',
+          ['get', 'isLift'],
+          true,
+        ],
       );
       await controller.addLineLayer(
         'highlight-source',
         'selected-piste',
-        const maplibre.LineLayerProperties(
+        maplibre.LineLayerProperties(
           lineColor: '#FFAD70',
           lineWidth: 7,
-          lineOpacity: 1,
+          lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 1),
         ),
         enableInteraction: false,
       );
@@ -2112,14 +2658,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: false,
       );
-      await controller.addCircleLayer(
+      await controller.addSymbolLayer(
         'live-source',
         'live-markers',
-        const maplibre.CircleLayerProperties(
-          circleRadius: 7,
-          circleColor: '#FFAD70',
-          circleStrokeColor: '#10151C',
-          circleStrokeWidth: 2,
+        const maplibre.SymbolLayerProperties(
+          iconImage: 'ski-user',
+          iconSize: 0.8,
+          iconAllowOverlap: true,
         ),
         filter: const [
           'all',
@@ -2189,13 +2734,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: true,
       );
-      if (kIsWeb && _is3DEnabled) {
-        await controller.setTerrain(
-          const maplibre.TerrainProperties(
-            source: 'terrain-dem',
-            exaggeration: 1.15,
-          ),
-        );
+      if (kIsWeb) {
+        bool terrainEnabled;
+        do {
+          terrainEnabled = _is3DEnabled;
+          await controller.setTerrain(
+            skiMapTerrain(_mapStyleMode, enabled: terrainEnabled),
+          );
+          if (!mounted || !identical(controller, _mapLibreController)) return;
+        } while (terrainEnabled != _is3DEnabled);
       }
       if (!mounted || !identical(controller, _mapLibreController)) return;
       _mapLibreSourceIds.addAll(_dynamicMapLibreSources);
@@ -2205,6 +2752,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (mounted) setState(() {});
       _startMapLibreLiveUpdates();
       unawaited(_refreshMapLibreSources());
+      unawaited(_syncSkiCategoryEmphasis());
+      _scheduleResortViewportUpdate();
     } on Object catch (error, stackTrace) {
       debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
       if (identical(controller, _mapLibreController)) {
@@ -2223,6 +2772,70 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       const Duration(seconds: 5),
       (_) => unawaited(_refreshMapLibreSources(includeMap: false)),
     );
+  }
+
+  void _selectSkiCategory(SkiMapCategory category) {
+    final selected = _selectedSkiCategory.value == category ? null : category;
+    if (!_useMapLibre || _mapLibreFailed) {
+      _updateFallbackCategoryPolylines(selected);
+    }
+    _selectedSkiCategory.value = selected;
+    unawaited(_syncSkiCategoryEmphasis());
+  }
+
+  void _updateFallbackCategoryPolylines(SkiMapCategory? selected) {
+    final polylines = _skiCategoryPolylines(_mapFeatures, selected);
+    _mapGlowPolylines = polylines.glow;
+    _mapPolylines = polylines.lines;
+    final feature = _selectedMapFeature;
+    _selectedMapPolylines = feature == null
+        ? []
+        : _selectedFeaturePolylines(feature, selected);
+  }
+
+  Future<void> _syncSkiCategoryEmphasis() async {
+    final controller = _mapLibreController;
+    if (!mounted || !_mapLibreStyleReady || controller == null) return;
+    if (_mapCategoryUpdating) {
+      _mapCategoryUpdatePending = true;
+      return;
+    }
+    _mapCategoryUpdating = true;
+    try {
+      do {
+        _mapCategoryUpdatePending = false;
+        final selected = _selectedSkiCategory.value;
+        for (final (layer, opacity) in [
+          ('ski-pistes-outline', 0.8),
+          ('ski-pistes', 0.94),
+          ('ski-lifts', 1.0),
+          ('selected-piste', 1.0),
+        ]) {
+          if (!mounted ||
+              !_mapLibreStyleReady ||
+              !identical(controller, _mapLibreController)) {
+            return;
+          }
+          await controller.setLayerProperties(
+            layer,
+            SkiMapLineOpacity(skiMapOpacityExpression(selected, opacity)),
+          );
+        }
+      } while (_mapCategoryUpdatePending);
+    } on Object catch (error, stackTrace) {
+      debugPrint('Map category emphasis failed: $error\n$stackTrace');
+      if (mounted && identical(controller, _mapLibreController)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Map category highlighting failed.')),
+        );
+      }
+    } finally {
+      _mapCategoryUpdating = false;
+      if (_mapCategoryUpdatePending && mounted) {
+        _mapCategoryUpdatePending = false;
+        unawaited(_syncSkiCategoryEmphasis());
+      }
+    }
   }
 
   Future<void> _refreshMapLibreSources({bool includeMap = true}) async {
@@ -2254,10 +2867,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
 
       if (includeMap) {
+        if (_resortsSourceDirty) {
+          final index = _resortIndex;
+          await update('resorts-source', _resortsGeoJson());
+          if (!stale() && identical(index, _resortIndex)) {
+            _resortsSourceDirty = false;
+          }
+        }
         await update('ski-source', _skiMapGeoJson());
         await update('ski-label-source', _skiLabelGeoJson());
         await update('highlight-source', _highlightGeoJson());
       }
+
       for (final friend in List<_Friend>.of(_friends)) {
         final id = _mapLibreAvatarId(friend);
         if (_mapLibreAvatarImages.contains(id)) continue;
@@ -2286,6 +2907,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
+  Map<String, dynamic> _resortsGeoJson() => _geoJsonFeatureCollection([
+    for (final resort in _resortIndex?.resorts ?? <Resort>[])
+      {
+        'type': 'Feature',
+        'id': resort.id,
+        'properties': {'resortId': resort.id, 'name': resort.name},
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [resort.position.longitude, resort.position.latitude],
+        },
+      },
+  ]);
+
   void _moveMapLibreCamera(
     LatLng target,
     double zoom, {
@@ -2296,10 +2930,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final controller = _mapLibreController;
     if (controller == null) return;
     final nextBearing = bearing ?? _mapViewBearing;
-    final nextTilt = tilt ?? (_is3DEnabled ? 60 : 0);
+    final nextTilt = tilt ?? _mapViewTilt;
     _mapViewCenter = target;
     _mapViewZoom = zoom;
     _mapViewBearing = nextBearing;
+    _mapViewTilt = nextTilt;
     unawaited(
       controller.animateCamera(
         maplibre.CameraUpdate.newCameraPosition(
@@ -2321,6 +2956,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreStyleReady = false;
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
+    _updateFallbackCategoryPolylines(_selectedSkiCategory.value);
     final pendingFriendFocus = _pendingFriendFocus;
     _pendingFriendFocus = null;
     setState(() => _useMapLibre = false);
@@ -2335,13 +2971,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void _toggleRecording() {
     if (_isRecording) {
       _sessionTimer?.cancel();
+      _sessionStopwatch.stop();
+      _advanceSessionClock();
       _recordingWeatherGeneration++;
       if (_elapsedSeconds > 0) {
         final points = _sessionRecording.snapshot();
+        final matchedResort =
+            _resortIndex?.matchTrack(
+              points.isNotEmpty
+                  ? points.map((point) => point.position).toList()
+                  : _currentTrackPoints,
+            ) ??
+            _recordingResort;
         final estimates = SessionEstimates.fromPoints(points);
         final activitySegments = const SkiActivityAnalyzer().analyze(
           points,
-          _mapFeatures,
+          matchedResort == null
+              ? const []
+              : _resortDatasets[matchedResort.id]?.features ?? const [],
         );
         final downhillSegments = activitySegments.where(
           (segment) => segment.type == SkiActivityType.downhill,
@@ -2386,14 +3033,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             movingSeconds: estimates.movingSeconds,
             weather: _recordingWeather,
             activitySegments: activitySegments,
-            resortId: (_recordingZone ?? _selectedZone).id,
-            zoneName: (_recordingZone ?? _selectedZone).name,
+            resortId: matchedResort?.id ?? '',
+            zoneName: matchedResort?.name ?? 'Unknown resort',
           ),
         );
       }
       setState(() {
         _isRecording = false;
+        _sessionRecording.stop();
         _recordingZone = null;
+        _recordingResort = null;
         _sessionStartedAt = null;
         _currentSpeedKmh = 0;
         _isUphill = false;
@@ -2408,11 +3057,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
 
     final startedAt = DateTime.now();
+    final initialResort = _hasRecentGpsFix && _currentPosition != null
+        ? _resortIndex?.nearest(_currentPosition!)
+        : null;
+    final initialPosition = _hasRecentGpsFix ? _currentPosition : null;
     setState(() {
-      _recordingZone = _selectedZone;
+      _recordingResort = null;
+      _recordingZone = null;
       _sessionStartedAt = startedAt;
       _selectedTab = 1;
       _isRecording = true;
+      _sessionStopwatch
+        ..reset()
+        ..start();
       _lastPresencePublishedAt = null;
       _lastPresencePublishedPosition = null;
       _currentSpeedKmh = 0;
@@ -2426,30 +3083,50 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _isUphill = false;
       _currentTrackPoints
         ..clear()
-        ..addAll(_currentPosition == null ? [] : [_currentPosition!]);
+        ..addAll(initialPosition == null ? [] : [initialPosition]);
       _currentTrackSegments
         ..clear()
         ..addAll(
-          _currentPosition == null
+          initialPosition == null
               ? []
               : [
-                  [_currentPosition!],
+                  [initialPosition],
                 ],
         );
       _trackRevision++;
       _sessionRecording.start(startedAt);
     });
-    final weatherGeneration = ++_recordingWeatherGeneration;
+    _recordingWeatherGeneration++;
     _recordingWeather = null;
-    unawaited(_fetchRecordingWeather(_selectedZone, weatherGeneration));
+    if (initialResort != null) {
+      _considerRecordingResort(initialResort);
+      unawaited(_loadTelemetryResort(initialResort));
+    }
     _publishLiveMapSnapshot();
 
     unawaited(_ensureLocationTracking());
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_isSessionPaused) return;
       if (_selectedTab == 1) {
         setState(_advanceSessionClock);
       } else {
         _advanceSessionClock();
+      }
+    });
+  }
+
+  void _toggleSessionPause() {
+    if (!_isRecording) return;
+    setState(() {
+      if (_isSessionPaused) {
+        _sessionRecording.resume(DateTime.now());
+        _sessionStopwatch.start();
+      } else {
+        _sessionRecording.pause();
+        _sessionStopwatch.stop();
+        _advanceSessionClock();
+        _isUphill = false;
+        _uphillSegmentMeters = 0;
       }
     });
   }
@@ -2572,7 +3249,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _advanceSessionClock() {
-    _elapsedSeconds++;
+    _elapsedSeconds = _sessionStopwatch.elapsed.inSeconds;
   }
 
   Future<void> _fetchRecordingWeather(_SkiZone zone, int generation) async {
@@ -2832,6 +3509,25 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     if (!assessment.accepted) return;
 
+    final nearbyResort = _resortIndex?.nearest(point);
+    if (nearbyResort != null) {
+      if (_telemetryResortId != nearbyResort.id ||
+          (_telemetryMapError != null &&
+              _telemetryRetryAfter != null &&
+              DateTime.now().isAfter(_telemetryRetryAfter!))) {
+        unawaited(_loadTelemetryResort(nearbyResort));
+      }
+    } else if (_resortIndex != null && _telemetryResortId != null) {
+      _telemetryResortId = null;
+      setState(_clearTelemetryPistes);
+    }
+
+    final recordSample =
+        _isRecording && _sessionRecording.acceptsSample(position.timestamp);
+    if (recordSample && nearbyResort != null) {
+      _considerRecordingResort(nearbyResort);
+    }
+    final resumeAnchor = recordSample && _sessionRecording.needsResumeAnchor;
     _gpsFallbackTimer?.cancel();
     final altitudeM = position.altitude.isFinite ? position.altitude : null;
     final headingDegrees = position.heading.isFinite
@@ -2849,7 +3545,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         speedKmh: 0,
         altitudeM: null,
         headingDegrees: headingDegrees,
+        startsNewTrackSegment: resumeAnchor,
+        recordSample: recordSample,
       );
+      if (resumeAnchor) {
+        _sessionRecording.record(
+          isRecording: true,
+          position: position,
+          altitudeM: altitudeM,
+          speedKmh: 0,
+        );
+      }
       if (_shareLiveLocationEnabled) {
         unawaited(
           _publishCloudLocation(
@@ -2868,13 +3574,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       speedKmh: assessment.speedKmh,
       altitudeM: altitudeM,
       headingDegrees: headingDegrees,
-      startsNewTrackSegment: assessment.startsNewSegment,
+      startsNewTrackSegment: assessment.startsNewSegment || resumeAnchor,
+      recordSample: recordSample,
     );
     if (previousPosition == null ||
         assessment.startsNewSegment ||
-        assessment.movementMeters > 0) {
+        assessment.movementMeters > 0 ||
+        resumeAnchor) {
       _sessionRecording.record(
-        isRecording: _isRecording,
+        isRecording: recordSample,
         position: position,
         altitudeM: altitudeM,
         speedKmh: assessment.speedKmh,
@@ -2917,6 +3625,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double? altitudeM,
     required double headingDegrees,
     bool startsNewTrackSegment = false,
+    required bool recordSample,
   }) {
     if (!mounted) return;
     final previousPosition = _currentPosition;
@@ -2933,7 +3642,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _currentHeadingDegrees = headingDegrees;
       if (altitudeM != null) _altitudeM = altitudeM.round();
 
-      if (_isRecording) {
+      if (recordSample) {
         if (_currentTrackSegments.isEmpty || startsNewTrackSegment) {
           _currentTrackSegments.add([point]);
           _currentTrackPoints.add(point);
@@ -3201,10 +3910,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       ? null
                       : _showMyAccount,
                 ),
-                Divider(
-                  height: 1,
-                  color: Colors.white.withValues(alpha: 0.07),
-                ),
+                Divider(height: 1, color: Colors.white.withValues(alpha: 0.07)),
                 ListTile(
                   leading: const Icon(Icons.logout, color: _mutedSlate),
                   title: const Text(
@@ -3245,7 +3951,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 'Permanently remove your account and accessible data',
                 style: TextStyle(color: _mutedSlate, fontSize: 11),
               ),
-              trailing: const Icon(Icons.chevron_right, color: Colors.redAccent),
+              trailing: const Icon(
+                Icons.chevron_right,
+                color: Colors.redAccent,
+              ),
               onTap: _accountDeletionBusy ? null : _deleteAccount,
             ),
           ),
@@ -3333,6 +4042,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _selectedHomeSection = _HomeSection.me;
       });
       _sessionTimer?.cancel();
+      _sessionStopwatch.stop();
+      _sessionRecording.stop();
       _isRecording = false;
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
@@ -3401,11 +4112,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_authStateSubscription?.cancel());
     _sessionTimer?.cancel();
+    _sessionStopwatch.stop();
     _homeWeatherTimer?.cancel();
     _batteryTimer?.cancel();
     unawaited(_batterySubscription?.cancel());
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
+    _resortViewportTimer?.cancel();
+    _resortData.dispose();
     _friendPresenceExpiryTimer?.cancel();
     _liveLocationHeartbeatTimer?.cancel();
     _stopLocationTracking();
@@ -3426,6 +4140,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     _mapLibreStyleReady = false;
     _mapLibreSourceIds.clear();
+    _selectedSkiCategory.dispose();
     _liveMapSnapshot.dispose();
     _navigationPlanNotifier.dispose();
     _friendMarkersNotifier.dispose();
@@ -3446,6 +4161,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final hour = date.hour.toString().padLeft(2, '0');
     final minute = date.minute.toString().padLeft(2, '0');
     return '${date.day} ${_months[date.month - 1]} ${date.year} • $hour:$minute';
+  }
+
+  _SkiSession _matchSessionResort(_SkiSession session) {
+    final points = session.historyPoints.isNotEmpty
+        ? session.historyPoints.map((point) => point.position).toList()
+        : session.trackPoints;
+    final resort = _resortIndex?.matchTrack(points);
+    return resort == null ? session : session.withResort(resort);
   }
 
   void _showSessionDetail(_SkiSession session) {
@@ -3499,6 +4222,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     _isCheckingForUpdates = true;
+    if (manual) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Checking GitHub for updates...')),
+      );
+    }
     try {
       final preferences = await _accountStorage.openPreferences();
       if (!mounted) return;
@@ -3562,43 +4290,59 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         debugPrint('Could not persist update-check time: $error');
       }
       if (!mounted) return;
-      if (release == null) {
-        if (manual) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('No published GitHub release found.')),
-          );
-        }
-        return;
-      }
-      if (!GitHubUpdateService.isNewerVersion(
-        release.tagName,
-        packageInfo.version,
-      )) {
-        if (manual) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('You are up to date (v${packageInfo.version}).'),
+      final status = GitHubUpdateService.evaluateUpdate(
+        release: release,
+        currentVersion: packageInfo.version,
+        currentBuildNumber: packageInfo.buildNumber,
+      );
+      if (status != GitHubUpdateStatus.available) {
+        if (manual ||
+            (status == GitHubUpdateStatus.incompatibleBuild &&
+                _isAppInForeground)) {
+          final message = switch (status) {
+            GitHubUpdateStatus.noRelease => 'No published GitHub release found.',
+            GitHubUpdateStatus.upToDate =>
+              'You are up to date (v${packageInfo.version}+${packageInfo.buildNumber}).',
+            GitHubUpdateStatus.incompatibleBuild =>
+              'The newer release has an incompatible build number and cannot update this installation.',
+            GitHubUpdateStatus.available => throw StateError(
+              'An available update must be shown in the update dialog.',
             ),
+          };
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(message)),
           );
         }
         return;
       }
 
-      final lastPromptedTag = preferences?.getString(
+      if (!manual && !_isAppInForeground) return;
+      final availableRelease = release!;
+      final promptKey =
+          '${availableRelease.tagName}|${availableRelease.hasApk ? 'apk' : 'no-apk'}';
+      final lastPromptedKey = preferences?.getString(
         'github_update_last_prompted_tag',
       );
-      if (!manual && lastPromptedTag == release.tagName) return;
+      if (!manual &&
+          (lastPromptedKey == promptKey ||
+              _lastUpdatePromptedKey == promptKey)) {
+        return;
+      }
       if (!manual) {
+        _lastUpdatePromptedKey = promptKey;
         try {
           await preferences?.setString(
             'github_update_last_prompted_tag',
-            release.tagName,
+            promptKey,
           );
         } on PlatformException catch (error) {
           debugPrint('Could not persist update prompt state: $error');
         }
       }
-      await _showUpdateDialog(release, packageInfo.version);
+      await _showUpdateDialog(
+        availableRelease,
+        '${packageInfo.version}+${packageInfo.buildNumber}',
+      );
     } on Object catch (error, stackTrace) {
       debugPrint('GitHub update check failed: $error\n$stackTrace');
       if (manual && mounted) {
@@ -3621,9 +4365,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (context) => _GitHubUpdateDialog(
+        builder: (context) => GitHubUpdateDialog(
           release: release,
           currentVersion: currentVersion,
+          canInstall: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
           onInstall: (onProgress) =>
               _downloadAndInstallRelease(release, onProgress: onProgress),
         ),
@@ -3994,16 +4739,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (!mounted) return;
     setState(() {
       _selectedMapFeature = feature;
-      _selectedMapPolylines = [
-        for (final segment in feature.segments)
-          Polyline<_MapFeature>(
-            points: segment,
-            color: _champagne,
-            strokeWidth: feature.isLift ? 6 : 7,
-            borderStrokeWidth: 2,
-            borderColor: _obsidian,
-          ),
-      ];
+      _selectedMapPolylines = _selectedFeaturePolylines(
+        feature,
+        _selectedSkiCategory.value,
+      );
     });
     unawaited(_refreshMapLibreSources());
   }
@@ -4208,194 +4947,33 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Widget _buildDashboardTab() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
-      child: Column(
-        children: [
-          SizedBox(
-            width: double.infinity,
-            child: _LuxurySurface(
-              padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 20),
-              borderRadius: BorderRadius.circular(24),
-              child: Column(
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.circle,
-                        size: 8,
-                        color: _isRecording ? _champagne : _mutedSlate,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        _isRecording ? 'SESSION IN PROGRESS' : 'READY TO RIDE',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 1.5,
-                          color: _mutedSlate,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 220),
-                    switchInCurve: Curves.easeOutCubic,
-                    transitionBuilder: (child, animation) => FadeTransition(
-                      opacity: animation,
-                      child: SlideTransition(
-                        position: Tween<Offset>(
-                          begin: const Offset(0, 0.08),
-                          end: Offset.zero,
-                        ).animate(animation),
-                        child: child,
-                      ),
-                    ),
-                    child: Text(
-                      _currentSpeedKmh.toStringAsFixed(1),
-                      key: ValueKey(_currentSpeedKmh.toStringAsFixed(1)),
-                      style: const TextStyle(
-                        fontSize: 62,
-                        height: 1.0,
-                        fontWeight: FontWeight.w700,
-                        color: _alpineBlue,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                  const Text(
-                    'km/h',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: _mutedSlate,
-                    ),
-                  ),
-                  if (_pisteCount > 0 || _liftCount > 0) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      '$_pisteCount pistes  ·  $_liftCount lifts mapped',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: _mutedSlate,
-                        letterSpacing: 0.2,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Expanded(
-            child: GridView.count(
-              crossAxisCount: 2,
-              crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
-              childAspectRatio: 1.62,
-              children: [
-                _MetricTile(
-                  label: 'AVG SPEED',
-                  value: '${_averageSpeedKmh.toStringAsFixed(1)} km/h',
-                  icon: Icons.speed,
-                  accent: _alpineBlue,
-                ),
-                _MetricTile(
-                  label: 'MAX SPEED',
-                  value: '${_maxSpeedKmh.toStringAsFixed(1)} km/h',
-                  icon: Icons.bolt,
-                  accent: _champagne,
-                ),
-                _MetricTile(
-                  label: 'VERTICAL DROP',
-                  value: '$_verticalDropM m',
-                  icon: Icons.south_east,
-                  accent: _champagne,
-                ),
-                _MetricTile(
-                  label: 'LIFTS TAKEN',
-                  value: '$_liftsTaken',
-                  icon: Icons.cable,
-                  accent: _alpineBlue,
-                ),
-                _MetricTile(
-                  label: 'DOWNHILL DIST.',
-                  value: '${_downhillDistanceKm.toStringAsFixed(2)} km',
-                  icon: Icons.route,
-                  accent: _alpineBlue,
-                ),
-                _MetricTile(
-                  label: 'ALTITUDE',
-                  value: '$_altitudeM m',
-                  icon: Icons.terrain,
-                  accent: _champagne,
-                ),
-                _MetricTile(
-                  label: 'DURATION',
-                  value: _formatDuration(_elapsedSeconds),
-                  icon: Icons.timer,
-                  accent: _mutedSlate,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-          _LuxuryScaleButton(
-            onTap: _toggleRecording,
-            child: SizedBox(
-              width: double.infinity,
-              height: 58,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOutCubic,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: _isRecording
-                        ? const [Color(0xFFB84C55), Color(0xFF7C2634)]
-                        : const [_champagne, _warmAmber],
-                  ),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.28),
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: (_isRecording ? _intermediateCoral : _champagne)
-                          .withValues(alpha: 0.22),
-                      blurRadius: 20,
-                      spreadRadius: -4,
-                      offset: const Offset(0, 6),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      _isRecording ? Icons.stop : Icons.play_arrow,
-                      size: 23,
-                      color: _isRecording ? _ivory : _obsidian,
-                    ),
-                    const SizedBox(width: 9),
-                    Text(
-                      _isRecording ? 'END SESSION' : 'START SESSION',
-                      style: TextStyle(
-                        color: _isRecording ? _ivory : _obsidian,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.1,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
+    return ValueListenableBuilder<_LiveMapSnapshot>(
+      valueListenable: _liveMapSnapshot,
+      builder: (context, live, child) => TelemetryDashboard(
+        isRecording: _isRecording,
+        isPaused: _isSessionPaused,
+        routeMap: TelemetryRouteMap(
+          position: live.position,
+          fallbackCenter: _selectedZone.center,
+          trackSegments: live.trackSegments,
+          trackRevision: live.trackRevision,
+          features: _telemetryFeatures,
+        ),
+        mapDataError: _telemetryMapError,
+        speedKmh: _currentSpeedKmh,
+        maxSpeedKmh: _maxSpeedKmh,
+        duration: _formatDuration(_elapsedSeconds),
+        distanceKm: _totalDistanceKm,
+        downhillKm: _downhillDistanceKm,
+        verticalM: _verticalDropM,
+        lifts: _liftsTaken,
+        pisteCount: _telemetryFeatures
+            .where((feature) => !feature.isLift)
+            .length,
+        liftCount: _telemetryFeatures.where((feature) => feature.isLift).length,
+        altitudeM: _altitudeM,
+        onStartStop: _toggleRecording,
+        onPauseResume: _toggleSessionPause,
       ),
     );
   }
@@ -5367,412 +5945,398 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Widget _buildMapTab() {
+    final styleGeneration = _mapStyleGeneration;
     return Listener(
       onPointerDown: (_) => _cancelMapEntryCentering(),
       onPointerSignal: (_) => _cancelMapEntryCentering(),
       child: Container(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFF101A34), Color(0xFF17213C), Color(0xFF0B1020)],
-          stops: [0, 0.52, 1],
-        ),
-      ),
-      child: Stack(
-        children: [
-          if (!_useMapLibre && _showReliefContours)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(painter: _AlpineReliefPainter()),
-              ),
-            ),
-          Positioned.fill(
-            child: _useMapLibre && !_mapLibreFailed
-                ? RepaintBoundary(
-                    child: maplibre.MapLibreMap(
-                      initialCameraPosition: maplibre.CameraPosition(
-                        target: maplibre.LatLng(
-                          _mapViewCenter.latitude,
-                          _mapViewCenter.longitude,
-                        ),
-                        zoom: _mapViewZoom ?? _selectedZone.zoom,
-                        bearing: _mapViewBearing,
-                        tilt: _is3DEnabled ? 60 : 0,
-                      ),
-                      styleString: _mapLibreStyleString,
-                      minMaxZoomPreference: const maplibre.MinMaxZoomPreference(
-                        4,
-                        23,
-                      ),
-                      rotateGesturesEnabled: true,
-                      tiltGesturesEnabled: true,
-                      onMapCreated: _handleMapLibreCreated,
-                      onStyleLoadedCallback: _handleMapLibreStyleLoaded,
-                      onCameraMove: _handleMapLibreCameraMove,
-                      onCameraIdle: _handleMapLibreCameraIdle,
-                      trackCameraPosition: true,
-                      logoEnabled: false,
-                      compassEnabled: false,
-                    ),
-                  )
-                : const SizedBox.shrink(),
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF101A34), Color(0xFF17213C), Color(0xFF0B1020)],
+            stops: [0, 0.52, 1],
           ),
-          if (!_useMapLibre || _mapLibreFailed)
+        ),
+        child: Stack(
+          children: [
+            if (!_useMapLibre && _showReliefContours)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(painter: _AlpineReliefPainter()),
+                ),
+              ),
             Positioned.fill(
-              child: RepaintBoundary(
-                child: FlutterMap(
-                  mapController: _mapController,
-                  options: MapOptions(
-                    initialCenter: _mapViewCenter,
-                    initialZoom: (_mapViewZoom ?? _selectedZone.zoom).clamp(
-                      4.0,
-                      17.5,
-                    ),
-                    minZoom: 4,
-                    maxZoom: 17.5,
-                    backgroundColor: Colors.transparent,
-                    onPositionChanged: (camera, _) {
-                      _mapViewCenter = camera.center;
-                      _mapViewZoom = camera.zoom;
-                    },
-                  ),
-                  children: [
-                    TileLayer(
-                      urlTemplate: switch (_mapStyleMode) {
-                        _MapStyleMode.satellite => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                        _MapStyleMode.light =>
-                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      },
-                      userAgentPackageName:
-                          'com.example.flutter_application_ski',
-                    ),
-                    PolylineLayer(
-                      polylines: _mapGlowPolylines,
-                      simplificationTolerance: 0.8,
-                    ),
-                    GestureDetector(
-                      onTap: _handleMapFeatureTap,
-                      child: PolylineLayer<_MapFeature>(
-                        polylines: _mapPolylines,
-                        hitNotifier: _mapFeatureHitNotifier,
-                        minimumHitbox: 18,
-                        simplificationTolerance: 0.8,
-                      ),
-                    ),
-                    PolylineLayer<_MapFeature>(
-                      polylines: _selectedMapPolylines,
-                      simplificationTolerance: 0.8,
-                    ),
-                    Builder(
-                      builder: (context) => MarkerLayer(
-                        markers: _skiLabelMarkers(MapCamera.of(context)),
-                      ),
-                    ),
-                    Positioned.fill(
-                      child: ValueListenableBuilder<_LiveMapSnapshot>(
-                        valueListenable: _liveMapSnapshot,
-                        builder: (context, live, child) => Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            if (live.trackSegments.any(
-                              (segment) => segment.length > 1,
-                            ))
-                              PolylineLayer(
-                                simplificationTolerance: 0.8,
-                                polylines: [
-                                  for (final segment in live.trackSegments)
-                                    if (segment.length > 1)
-                                      Polyline(
-                                        points: segment,
-                                        color: _champagne.withValues(
-                                          alpha: 0.3,
-                                        ),
-                                        strokeWidth: 8,
-                                      ),
-                                  for (final segment in live.trackSegments)
-                                    if (segment.length > 1)
-                                      Polyline(
-                                        points: segment,
-                                        color: _champagne,
-                                        strokeWidth: 4,
-                                      ),
-                                ],
-                              ),
-                            if (live.position != null && live.accuracyM != null)
-                              CircleLayer(
-                                circles: [
-                                  CircleMarker(
-                                    point: live.position!,
-                                    radius: math.max(
-                                      8,
-                                      math.min(live.accuracyM!, 200),
-                                    ),
-                                    useRadiusInMeter: true,
-                                    color: _alpineBlue.withValues(alpha: 0.1),
-                                    borderColor: _alpineBlue.withValues(
-                                      alpha: 0.65,
-                                    ),
-                                    borderStrokeWidth: 1.5,
-                                  ),
-                                ],
-                              ),
-                            if (live.position != null)
-                              MarkerLayer(
-                                markers: [
-                                  Marker(
-                                    point: live.position!,
-                                    width: 30,
-                                    height: 30,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        color: _alpineBlue.withValues(
-                                          alpha: 0.22,
-                                        ),
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                          color: _alpineBlue.withValues(
-                                            alpha: 0.7,
-                                          ),
-                                          width: 1.5,
-                                        ),
-                                      ),
-                                      child: Center(
-                                        child: Container(
-                                          width: 11,
-                                          height: 11,
-                                          decoration: const BoxDecoration(
-                                            color: _ivory,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                          ],
+              child: _useMapLibre && !_mapLibreFailed
+                  ? RepaintBoundary(
+                      child: maplibre.MapLibreMap(
+                        key: ValueKey(styleGeneration),
+                        initialCameraPosition: maplibre.CameraPosition(
+                          target: maplibre.LatLng(
+                            _mapViewCenter.latitude,
+                            _mapViewCenter.longitude,
+                          ),
+                          zoom: _mapViewZoom ?? _selectedZone.zoom,
+                          bearing: _mapViewBearing,
+                          tilt: _mapViewTilt,
                         ),
+                        styleString: _mapLibreStyleString,
+                        minMaxZoomPreference:
+                            const maplibre.MinMaxZoomPreference(4, 23),
+                        rotateGesturesEnabled: true,
+                        tiltGesturesEnabled: true,
+                        onMapCreated: (controller) {
+                          if (_mapStyleGeneration == styleGeneration) {
+                            _handleMapLibreCreated(controller);
+                          }
+                        },
+                        onStyleLoadedCallback: () {
+                          if (_mapStyleGeneration == styleGeneration) {
+                            unawaited(_handleMapLibreStyleLoaded());
+                          }
+                        },
+                        onCameraMove: (position) {
+                          if (_mapStyleGeneration == styleGeneration) {
+                            _handleMapLibreCameraMove(position);
+                          }
+                        },
+                        onCameraIdle: () {
+                          if (_mapStyleGeneration == styleGeneration) {
+                            _handleMapLibreCameraIdle();
+                          }
+                        },
+                        trackCameraPosition: true,
+                        logoEnabled: false,
+                        compassEnabled: false,
                       ),
-                    ),
-                    Positioned.fill(
-                      child: ValueListenableBuilder<List<Marker>>(
-                        valueListenable: _friendMarkersNotifier,
-                        builder: (context, markers, child) =>
-                            MarkerLayer(markers: markers),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            if (!_useMapLibre || _mapLibreFailed)
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: FlutterMap(
+                    mapController: _mapController,
+                    options: MapOptions(
+                      initialCenter: _mapViewCenter,
+                      initialZoom: (_mapViewZoom ?? _selectedZone.zoom).clamp(
+                        4.0,
+                        17.5,
                       ),
+                      minZoom: 4,
+                      maxZoom: 17.5,
+                      backgroundColor: Colors.transparent,
+                      onPositionChanged: (camera, _) {
+                        _mapViewCenter = camera.center;
+                        _mapViewZoom = camera.zoom;
+                        _scheduleResortViewportUpdate();
+                      },
                     ),
-                    Positioned.fill(
-                      child: ValueListenableBuilder<_NavigationPlan?>(
-                        valueListenable: _navigationPlanNotifier,
-                        builder: (context, plan, child) {
-                          if (plan == null) return const SizedBox.shrink();
-                          return Stack(
+                    children: [
+                      TileLayer(
+                        urlTemplate: switch (_mapStyleMode) {
+                          MapMode.satellite => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                          MapMode.light =>
+                            'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                        },
+                        userAgentPackageName:
+                            'com.example.flutter_application_ski',
+                      ),
+                      MarkerLayer(markers: _fallbackResortMarkers),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<SkiMapCategory?>(
+                          valueListenable: _selectedSkiCategory,
+                          builder: (context, category, child) => Stack(
                             fit: StackFit.expand,
                             children: [
                               PolylineLayer(
-                                polylines: plan.polylines,
+                                polylines: _mapGlowPolylines,
                                 simplificationTolerance: 0.8,
                               ),
-                              MarkerLayer(markers: plan.markers),
+                              GestureDetector(
+                                onTap: _handleMapFeatureTap,
+                                child: PolylineLayer<_MapFeature>(
+                                  polylines: _mapPolylines,
+                                  hitNotifier: _mapFeatureHitNotifier,
+                                  minimumHitbox: 18,
+                                  simplificationTolerance: 0.8,
+                                ),
+                              ),
+                              PolylineLayer<_MapFeature>(
+                                polylines: _selectedMapPolylines,
+                                simplificationTolerance: 0.8,
+                              ),
                             ],
-                          );
-                        },
+                          ),
+                        ),
                       ),
+                      Builder(
+                        builder: (context) => MarkerLayer(
+                          markers: _skiLabelMarkers(MapCamera.of(context)),
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<_LiveMapSnapshot>(
+                          valueListenable: _liveMapSnapshot,
+                          builder: (context, live, child) => Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              if (live.trackSegments.any(
+                                (segment) => segment.length > 1,
+                              ))
+                                PolylineLayer(
+                                  simplificationTolerance: 0.8,
+                                  polylines: [
+                                    for (final segment in live.trackSegments)
+                                      if (segment.length > 1)
+                                        Polyline(
+                                          points: segment,
+                                          color: _champagne.withValues(
+                                            alpha: 0.3,
+                                          ),
+                                          strokeWidth: 8,
+                                        ),
+                                    for (final segment in live.trackSegments)
+                                      if (segment.length > 1)
+                                        Polyline(
+                                          points: segment,
+                                          color: _champagne,
+                                          strokeWidth: 4,
+                                        ),
+                                  ],
+                                ),
+                              if (live.position != null &&
+                                  live.accuracyM != null)
+                                CircleLayer(
+                                  circles: [
+                                    CircleMarker(
+                                      point: live.position!,
+                                      radius: math.max(
+                                        8,
+                                        math.min(live.accuracyM!, 200),
+                                      ),
+                                      useRadiusInMeter: true,
+                                      color: _alpineBlue.withValues(alpha: 0.1),
+                                      borderColor: _alpineBlue.withValues(
+                                        alpha: 0.65,
+                                      ),
+                                      borderStrokeWidth: 1.5,
+                                    ),
+                                  ],
+                                ),
+                              if (live.position != null)
+                                MarkerLayer(
+                                  markers: [
+                                    Marker(
+                                      point: live.position!,
+                                      width: 36,
+                                      height: 36,
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          color: _champagne,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: _ivory,
+                                            width: 2,
+                                          ),
+                                        ),
+                                        child: const Icon(
+                                          Icons.downhill_skiing,
+                                          color: _ivory,
+                                          size: 22,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<List<Marker>>(
+                          valueListenable: _friendMarkersNotifier,
+                          builder: (context, markers, child) =>
+                              MarkerLayer(markers: markers),
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<_NavigationPlan?>(
+                          valueListenable: _navigationPlanNotifier,
+                          builder: (context, plan, child) {
+                            if (plan == null) return const SizedBox.shrink();
+                            return Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                PolylineLayer(
+                                  polylines: plan.polylines,
+                                  simplificationTolerance: 0.8,
+                                ),
+                                MarkerLayer(markers: plan.markers),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            Positioned.fill(child: MapEdgeZoom(onZoom: _zoomMap)),
+            Positioned(
+              top: 12,
+              left: 16,
+              right: 16,
+              child: ResortSearch(
+                index: _resortIndex,
+                error: _resortIndexError,
+                onSelected: _selectIndexedResort,
+              ),
+            ),
+            Positioned(
+              top: 64,
+              left: 16,
+              right: 16,
+              child: FittedBox(
+                alignment: Alignment.centerLeft,
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    MapModeSelector(
+                      mode: _mapStyleMode,
+                      onChanged: _selectMapStyle,
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: kIsWeb
+                          ? 'Toggle real DEM terrain and camera pitch'
+                          : 'Toggle pitch and DEM hillshade; native MapLibre terrain meshes are not available',
+                      child: _MapActionChip(
+                        icon: Icons.view_in_ar,
+                        label: _is3DEnabled ? '3D' : '2D',
+                        active: _is3DEnabled,
+                        onTap: () => unawaited(_toggleMapPerspective()),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    _MapActionChip(
+                      icon: Icons.explore,
+                      label: 'N',
+                      active: false,
+                      onTap: _resetMapBearing,
                     ),
                   ],
                 ),
               ),
             ),
-          Positioned.fill(child: MapEdgeZoom(onZoom: _zoomMap)),
-          Positioned(
-            top: 12,
-            left: 16,
-            right: 16,
-            child: FittedBox(
-              alignment: Alignment.centerLeft,
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SegmentedButton<_MapStyleMode>(
-                    segments: const [
-                      ButtonSegment(
-                        value: _MapStyleMode.satellite,
-                        label: Text('Satellite'),
-                        tooltip: 'Satellite imagery',
-                      ),
-                      ButtonSegment(
-                        value: _MapStyleMode.light,
-                        label: Text('Light Map'),
-                        tooltip: 'Light Map',
-                      ),
-                    ],
-                    selected: {_mapStyleMode},
-                    showSelectedIcon: false,
-                    onSelectionChanged: (selection) =>
-                        _selectMapStyle(selection.single),
-                    style: ButtonStyle(
-                      visualDensity: VisualDensity.compact,
-                      padding: const WidgetStatePropertyAll(
-                        EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                      ),
-                      textStyle: const WidgetStatePropertyAll(
-                        TextStyle(fontSize: 10, fontWeight: FontWeight.w700),
-                      ),
-                      backgroundColor: WidgetStateProperty.resolveWith(
-                        (states) => states.contains(WidgetState.selected)
-                            ? _champagne
-                            : _charcoal.withValues(alpha: 0.9),
-                      ),
-                      foregroundColor: WidgetStateProperty.resolveWith(
-                        (states) => states.contains(WidgetState.selected)
-                            ? _obsidian
-                            : _ivory,
-                      ),
-                      side: WidgetStateProperty.resolveWith(
-                        (states) => BorderSide(
-                          color: states.contains(WidgetState.selected)
-                              ? _champagne
-                              : Colors.white.withValues(alpha: 0.14),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Tooltip(
-                    message: kIsWeb
-                        ? 'Toggle real DEM terrain and camera pitch'
-                        : 'Toggle pitch and DEM hillshade; native MapLibre terrain meshes are not available',
-                    child: _MapActionChip(
-                      icon: Icons.view_in_ar,
-                      label: _is3DEnabled ? '3D' : '2D',
-                      active: _is3DEnabled,
-                      onTap: () => unawaited(_toggleMapPerspective()),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  _MapActionChip(
-                    icon: Icons.explore,
-                    label: 'N',
-                    active: false,
-                    onTap: _resetMapBearing,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Positioned(
-            top: 60,
-            left: 16,
-            child: ValueListenableBuilder<_LiveMapSnapshot>(
-              valueListenable: _liveMapSnapshot,
-              builder: (context, live, child) => _MapActionChip(
-                icon: live.hasRealGpsFix
-                    ? Icons.gps_fixed
-                    : Icons.gps_not_fixed,
-                label: live.locationStatus,
-                active: live.hasRealGpsFix,
-                onTap: _retryLiveGps,
-              ),
-            ),
-          ),
-          Positioned(
-            top: 60,
-            right: 16,
-            child: _MapActionChip(
-              icon: Icons.my_location,
-              label: 'My location',
-              active: false,
-              onTap: _centerOnActiveZone,
-            ),
-          ),
-          Positioned(
-            top: 108,
-            left: 16,
-            child: _MapActionChip(
-              icon: Icons.list_alt,
-              label: 'Pistes & Lifts',
-              active: false,
-              onTap: _showPisteLiftStatus,
-            ),
-          ),
-          if (!_useMapLibre || _mapLibreFailed)
             Positioned(
-              top: 108,
-              right: 16,
-              child: _MapActionChip(
-                icon: Icons.terrain,
-                label: _showReliefContours ? 'Contours ON' : 'Contours OFF',
-                active: _showReliefContours,
-                onTap: () =>
-                    setState(() => _showReliefContours = !_showReliefContours),
-              ),
-            ),
-          if (_selectedMapFeature != null)
-            Positioned(
-              top: 152,
+              top: 112,
               left: 16,
-              right: 16,
-              child: _buildMapFeatureCallout(_selectedMapFeature!),
-            ),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 164,
-            child: ValueListenableBuilder<_NavigationPlan?>(
-              valueListenable: _navigationPlanNotifier,
-              builder: (context, plan, child) => plan == null
-                  ? const SizedBox.shrink()
-                  : _NavigationGuideCard(plan: plan, onClear: _clearNavigation),
-            ),
-          ),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 112,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: _charcoal.withValues(alpha: 0.74),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  _LegendItem(color: _easyBlue, label: 'Easy'),
-                  _LegendItem(color: _intermediateCoral, label: 'Interm.'),
-                  _LegendItem(color: _obsidian, label: 'Hard'),
-                  _LegendItem(color: _champagne, label: 'Lifts'),
-                ],
-              ),
-            ),
-          ),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 78,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: _obsidian.withValues(alpha: 0.78),
-                borderRadius: BorderRadius.circular(9),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                child: Text(
-                  '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen${_mapStyleMode == _MapStyleMode.satellite
-                      ? ' · Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community'
-                      : _useMapLibre && !_mapLibreFailed
-                      ? ' · © OpenFreeMap / OpenMapTiles'
-                      : ''}',
-                  style: const TextStyle(color: _ivory, fontSize: 9),
+              child: ValueListenableBuilder<_LiveMapSnapshot>(
+                valueListenable: _liveMapSnapshot,
+                builder: (context, live, child) => _MapActionChip(
+                  icon: live.hasRealGpsFix
+                      ? Icons.gps_fixed
+                      : Icons.gps_not_fixed,
+                  label: live.locationStatus,
+                  active: live.hasRealGpsFix,
+                  onTap: _retryLiveGps,
                 ),
               ),
             ),
-          ),
-        ],
-      ),
+            Positioned(
+              top: 112,
+              right: 16,
+              child: _MapActionChip(
+                icon: Icons.my_location,
+                label: 'My location',
+                active: false,
+                onTap: _centerOnActiveZone,
+              ),
+            ),
+            Positioned(
+              top: 160,
+              left: 16,
+              child: _MapActionChip(
+                icon: Icons.list_alt,
+                label: 'Pistes & Lifts',
+                active: false,
+                onTap: _showPisteLiftStatus,
+              ),
+            ),
+            if (!_useMapLibre || _mapLibreFailed)
+              Positioned(
+                top: 160,
+                right: 16,
+                child: _MapActionChip(
+                  icon: Icons.terrain,
+                  label: _showReliefContours ? 'Contours ON' : 'Contours OFF',
+                  active: _showReliefContours,
+                  onTap: () => setState(
+                    () => _showReliefContours = !_showReliefContours,
+                  ),
+                ),
+              ),
+            if (_selectedMapFeature != null)
+              Positioned(
+                top: 204,
+                left: 16,
+                right: 16,
+                child: _buildMapFeatureCallout(_selectedMapFeature!),
+              ),
+            Positioned(
+              top: _selectedMapFeature == null ? 204 : 294,
+              left: 16,
+              child: ValueListenableBuilder<SkiMapCategory?>(
+                valueListenable: _selectedSkiCategory,
+                builder: (context, category, child) => SkiMapCategorySelector(
+                  selected: category,
+                  onSelected: _selectSkiCategory,
+                ),
+              ),
+            ),
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 164,
+              child: ValueListenableBuilder<_NavigationPlan?>(
+                valueListenable: _navigationPlanNotifier,
+                builder: (context, plan, child) => plan == null
+                    ? const SizedBox.shrink()
+                    : _NavigationGuideCard(
+                        plan: plan,
+                        onClear: _clearNavigation,
+                      ),
+              ),
+            ),
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 78,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: _obsidian.withValues(alpha: 0.78),
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 5,
+                  ),
+                  child: Text(
+                    '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen${_mapStyleMode == MapMode.satellite
+                        ? ' · Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community'
+                        : _useMapLibre && !_mapLibreFailed
+                        ? ' · © OpenFreeMap / OpenMapTiles'
+                        : ''}',
+                    style: const TextStyle(color: _ivory, fontSize: 9),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -5809,6 +6373,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             latitude: _selectedZone.weatherPoint.latitude,
             longitude: _selectedZone.weatherPoint.longitude,
             elevationM: _selectedZone.weatherElevationM,
+            resortIndex: _resortIndex,
+            resortIndexError: _resortIndexError,
           ),
           _HomeSection.me => _buildAccountTab(),
         },
@@ -5972,7 +6538,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           const SizedBox(width: 8),
         ],
       ),
-      body: _selectedTab == 2 ? _buildMapTab() : _buildAnimatedNonMapTab(),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          _selectedTab == 2 ? _buildMapTab() : _buildAnimatedNonMapTab(),
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 24,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [_obsidian, Colors.transparent],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
       bottomNavigationBar: _FloatingPillNavigationBar(
         selectedIndex: _selectedTab,
         destinations: const [
@@ -6004,6 +6592,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           if (index == 2) {
             _prepareMapEntry();
           } else if (_selectedTab == 2) {
+            _resortViewportGeneration++;
+            _resortViewportTimer?.cancel();
             _cancelMapEntryCentering();
             _pendingFriendFocus = null;
             _mapLibreStyleReady = false;
@@ -6197,7 +6787,12 @@ class _PillNavButton extends StatelessWidget {
                   size: 20,
                   color: selected ? _ivory : _mutedSlate,
                   shadows: selected
-                      ? [Shadow(color: accent.withValues(alpha: 0.45), blurRadius: 8)]
+                      ? [
+                          Shadow(
+                            color: accent.withValues(alpha: 0.45),
+                            blurRadius: 8,
+                          ),
+                        ]
                       : null,
                 ),
               ),
@@ -7538,29 +8133,33 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
   }
 }
 
-class _GitHubUpdateDialog extends StatefulWidget {
-  const _GitHubUpdateDialog({
+class GitHubUpdateDialog extends StatefulWidget {
+  const GitHubUpdateDialog({
+    super.key,
     required this.release,
     required this.currentVersion,
+    required this.canInstall,
     required this.onInstall,
   });
 
   final GitHubRelease release;
   final String currentVersion;
+  final bool canInstall;
   final Future<void> Function(
     void Function(int receivedBytes, int totalBytes) onProgress,
   )
   onInstall;
 
   @override
-  State<_GitHubUpdateDialog> createState() => _GitHubUpdateDialogState();
+  State<GitHubUpdateDialog> createState() => _GitHubUpdateDialogState();
 }
 
-class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
+class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
   bool _isDownloading = false;
   int _receivedBytes = 0;
   int _totalBytes = -1;
   String? _errorMessage;
+  bool _installerOpened = false;
 
   Future<void> _startUpdate() async {
     setState(() {
@@ -7568,6 +8167,7 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
       _receivedBytes = 0;
       _totalBytes = -1;
       _errorMessage = null;
+      _installerOpened = false;
     });
     try {
       await widget.onInstall((receivedBytes, totalBytes) {
@@ -7577,7 +8177,7 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
           _totalBytes = totalBytes;
         });
       });
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) setState(() => _installerOpened = true);
     } on Object catch (error) {
       if (mounted) setState(() => _errorMessage = error.toString());
     } finally {
@@ -7664,7 +8264,13 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
                     height: 1.45,
                   ),
                 ),
-                if (!widget.release.hasApk) ...[
+                if (!widget.canInstall) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'In-app APK installation is only available on Android.',
+                    style: TextStyle(color: _warmAmber, fontSize: 11),
+                  ),
+                ] else if (!widget.release.hasApk) ...[
                   const SizedBox(height: 12),
                   const Text(
                     'This release does not include an APK asset yet.',
@@ -7702,6 +8308,13 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
                     ),
                   ),
                 ],
+                if (_installerOpened) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Android installer opened. Confirm installation to finish updating.',
+                    style: TextStyle(color: _ivory, fontSize: 11),
+                  ),
+                ],
               ],
             ),
           ),
@@ -7711,10 +8324,13 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
             onPressed: _isDownloading
                 ? null
                 : () => Navigator.of(context).pop(),
-            child: const Text('Later', style: TextStyle(color: _mutedSlate)),
+            child: Text(
+              _installerOpened ? 'Close' : 'Later',
+              style: const TextStyle(color: _mutedSlate),
+            ),
           ),
           FilledButton(
-            onPressed: !_isDownloading && widget.release.hasApk
+            onPressed: !_isDownloading && widget.canInstall && widget.release.hasApk
                 ? _startUpdate
                 : null,
             style: FilledButton.styleFrom(
@@ -7725,6 +8341,8 @@ class _GitHubUpdateDialogState extends State<_GitHubUpdateDialog> {
             child: Text(
               _isDownloading
                   ? 'Downloading…'
+                  : !widget.canInstall
+                  ? 'Android only'
                   : widget.release.hasApk
                   ? 'Update Now'
                   : 'APK unavailable',
@@ -8106,100 +8724,6 @@ class _AlpineReliefPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-class _LegendItem extends StatelessWidget {
-  final Color color;
-  final String label;
-
-  const _LegendItem({required this.color, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 12,
-          height: 4,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(2),
-            border: color == _obsidian
-                ? Border.all(color: _ivory, width: 0.7)
-                : null,
-          ),
-        ),
-        const SizedBox(width: 6),
-        Text(label, style: const TextStyle(fontSize: 11, color: _mutedSlate)),
-      ],
-    );
-  }
-}
-
-class _MetricTile extends StatelessWidget {
-  final String label;
-  final String value;
-  final IconData icon;
-  final Color accent;
-
-  const _MetricTile({
-    required this.label,
-    required this.value,
-    required this.icon,
-    required this.accent,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return _LuxurySurface(
-      padding: const EdgeInsets.all(14),
-      borderRadius: BorderRadius.circular(18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                label,
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.0,
-                  color: _mutedSlate,
-                ),
-              ),
-              Icon(icon, size: 18, color: accent),
-            ],
-          ),
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 180),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: (child, animation) => FadeTransition(
-              opacity: animation,
-              child: ScaleTransition(
-                scale: Tween<double>(begin: 0.96, end: 1).animate(animation),
-                child: child,
-              ),
-            ),
-            child: Text(
-              value,
-              key: ValueKey(value),
-              style: TextStyle(
-                color: _ivory,
-                fontSize: 19,
-                fontWeight: FontWeight.w600,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
 class _HomeActivityValue extends StatelessWidget {

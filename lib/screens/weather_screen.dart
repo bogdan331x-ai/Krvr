@@ -6,7 +6,9 @@ import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/weather_service.dart';
+import '../services/resort_index.dart';
 import '../theme/space_theme.dart';
+import '../widgets/resort_search.dart';
 
 const _weatherInk = SpacePalette.background;
 const _weatherCard = Color(0xB8141B2D);
@@ -23,13 +25,24 @@ class WeatherScreen extends StatefulWidget {
     required this.latitude,
     required this.longitude,
     required this.elevationM,
+    this.resortIndex,
+    this.resortIndexError,
+    this.weatherLoader,
   });
 
   final String name;
   final String location;
   final double latitude;
   final double longitude;
-  final int elevationM;
+  final int? elevationM;
+  final ResortIndex? resortIndex;
+  final String? resortIndexError;
+  final Future<WeatherSnapshot> Function(
+    double latitude,
+    double longitude, {
+    int? elevationM,
+  })?
+  weatherLoader;
 
   @override
   State<WeatherScreen> createState() => _WeatherScreenState();
@@ -37,6 +50,13 @@ class WeatherScreen extends StatefulWidget {
 
 class _WeatherScreenState extends State<WeatherScreen> {
   late Future<WeatherSnapshot> _weather;
+  Resort? _selectedResort;
+
+  double get _latitude => _selectedResort?.position.latitude ?? widget.latitude;
+  double get _longitude =>
+      _selectedResort?.position.longitude ?? widget.longitude;
+  String get _name => _selectedResort?.name ?? widget.name;
+  String get _location => _selectedResort?.country ?? widget.location;
 
   @override
   void initState() {
@@ -50,48 +70,66 @@ class _WeatherScreenState extends State<WeatherScreen> {
     if (oldWidget.latitude != widget.latitude ||
         oldWidget.longitude != widget.longitude ||
         oldWidget.elevationM != widget.elevationM) {
+      _selectedResort = null;
       _load();
     }
   }
 
   void _load() {
-    _weather = const WeatherService().fetch(
-      widget.latitude,
-      widget.longitude,
-      elevationM: widget.elevationM,
+    _weather = (widget.weatherLoader ?? const WeatherService().fetch)(
+      _latitude,
+      _longitude,
+      elevationM: _selectedResort == null ? widget.elevationM : null,
     );
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<WeatherSnapshot>(
-    future: _weather,
-    builder: (context, snapshot) {
-      if (snapshot.connectionState != ConnectionState.done) {
-        return const Center(
-          child: CircularProgressIndicator(color: _weatherGold),
-        );
-      }
-      if (snapshot.hasError || !snapshot.hasData) {
-        return Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.cloud_off_outlined, color: _weatherMuted),
-              const SizedBox(height: 8),
-              const Text(
-                'Weather unavailable. Check your connection.',
-                style: TextStyle(color: _weatherText),
-              ),
-              TextButton(
-                onPressed: () => setState(_load),
-                child: const Text('Retry'),
-              ),
-            ],
-          ),
-        );
-      }
-      return _buildWeather(snapshot.data!);
-    },
+  Widget build(BuildContext context) => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        child: ResortSearch(
+          index: widget.resortIndex,
+          error: widget.resortIndexError,
+          onSelected: (resort) => setState(() {
+            _selectedResort = resort;
+            _load();
+          }),
+        ),
+      ),
+      Expanded(
+        child: FutureBuilder<WeatherSnapshot>(
+          future: _weather,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Center(
+                child: CircularProgressIndicator(color: _weatherGold),
+              );
+            }
+            if (snapshot.hasError || !snapshot.hasData) {
+              return Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.cloud_off_outlined, color: _weatherMuted),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Weather unavailable. Check your connection.',
+                      style: TextStyle(color: _weatherText),
+                    ),
+                    TextButton(
+                      onPressed: () => setState(_load),
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              );
+            }
+            return _buildWeather(snapshot.data!);
+          },
+        ),
+      ),
+    ],
   );
 
   Widget _buildWeather(WeatherSnapshot weather) => ListView(
@@ -165,7 +203,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                widget.name,
+                _name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -186,7 +224,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
         Padding(
           padding: const EdgeInsets.only(left: 27),
           child: Text(
-            widget.location,
+            _location,
             style: const TextStyle(color: _weatherMuted, fontSize: 12),
           ),
         ),
@@ -357,7 +395,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
     children: [
       _WeatherPanel(
         title: 'SNOW & PISTE CONDITIONS',
-        subtitle: 'At ${widget.location}',
+        subtitle: 'At $_location',
         leading: const Icon(Icons.ac_unit, color: _weatherBlue, size: 19),
         child: Row(
           children: [
@@ -398,8 +436,9 @@ class _WeatherScreenState extends State<WeatherScreen> {
           child: SizedBox(
             height: 185,
             child: FlutterMap(
+              key: ValueKey('$_latitude,$_longitude'),
               options: MapOptions(
-                initialCenter: LatLng(widget.latitude, widget.longitude),
+                initialCenter: LatLng(_latitude, _longitude),
                 initialZoom: 10,
                 interactionOptions: const InteractionOptions(
                   flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
@@ -413,7 +452,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                 MarkerLayer(
                   markers: [
                     Marker(
-                      point: LatLng(widget.latitude, widget.longitude),
+                      point: LatLng(_latitude, _longitude),
                       width: 46,
                       height: 46,
                       child: const DecoratedBox(

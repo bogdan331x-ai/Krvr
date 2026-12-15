@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
@@ -32,6 +34,25 @@ class _LocalHttpClient implements HttpClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FailingHttpClient implements HttpClient {
+  _FailingHttpClient(this.error);
+
+  final Object error;
+
+  @override
+  set connectionTimeout(Duration? value) {}
+  @override
+  set idleTimeout(Duration value) {}
+  @override
+  set maxConnectionsPerHost(int? value) {}
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => Future.error(error);
+  @override
+  void close({bool force = false}) {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -53,10 +74,95 @@ void main() {
       );
     });
 
+    test('orders large numeric identifiers without integer overflow', () {
+      expect(
+        GitHubUpdateService.isNewerVersion(
+          'v100000000000000000000.0.0',
+          '99999999999999999999.0.0',
+        ),
+        isTrue,
+      );
+      expect(
+        GitHubUpdateService.isNewerVersion(
+          'v1.0.0-rc.100000000000000000000',
+          '1.0.0-rc.99999999999999999999',
+        ),
+        isTrue,
+      );
+    });
+
     test('rejects versions without a semantic major.minor.patch', () {
       expect(
         () => GitHubUpdateService.isNewerVersion('v1.2', '1.1.0'),
         throwsArgumentError,
+      );
+    });
+
+    test('rejects malformed semantic version identifiers', () {
+      for (final version in [
+        'v01.2.3',
+        'v1.2.3-01',
+        'v1.2.3-rc..1',
+        'v1.2.3+',
+        'v1.2.3+build..9',
+      ]) {
+        expect(GitHubUpdateService.isValidVersion(version), isFalse);
+      }
+      expect(GitHubUpdateService.isValidVersion('v0.2.8+9'), isTrue);
+    });
+
+    test('ignores build metadata for semantic precedence', () {
+      expect(GitHubUpdateService.compareVersions('v0.2.8+9', '0.2.8+10'), 0);
+      expect(GitHubUpdateService.compareVersions('v0.2.8+release', '0.2.8'), 0);
+    });
+  });
+
+  group('update status', () {
+    GitHubRelease release(String tag) =>
+        GitHubRelease(tagName: tag, name: tag, body: '', htmlUrl: '');
+
+    GitHubUpdateStatus status(String? tag, String version, String build) =>
+        GitHubUpdateService.evaluateUpdate(
+          release: tag == null ? null : release(tag),
+          currentVersion: version,
+          currentBuildNumber: build,
+        );
+
+    test('detects the new release without prompting after installation', () {
+      expect(status('v0.2.8', '0.2.7', '8'), GitHubUpdateStatus.available);
+      expect(status('v0.2.8', '0.2.8', '9'), GitHubUpdateStatus.upToDate);
+      expect(status('v0.2.7', '0.2.8', '9'), GitHubUpdateStatus.upToDate);
+      expect(status(null, '0.2.8', '9'), GitHubUpdateStatus.noRelease);
+    });
+
+    test('uses an explicit numeric release build without update loops', () {
+      expect(status('v0.2.8+10', '0.2.8', '9'), GitHubUpdateStatus.available);
+      expect(status('v0.2.8+10', '0.2.8', '10'), GitHubUpdateStatus.upToDate);
+      expect(status('v0.2.8+9', '0.2.8', '10'), GitHubUpdateStatus.upToDate);
+      expect(
+        status('v0.2.9+9', '0.2.8', '10'),
+        GitHubUpdateStatus.incompatibleBuild,
+      );
+      expect(
+        status('v0.2.9+10', '0.2.8', '10'),
+        GitHubUpdateStatus.incompatibleBuild,
+      );
+      expect(status('v0.2.9+11', '0.2.8', '10'), GitHubUpdateStatus.available);
+      expect(
+        status('v0.2.8+release', '0.2.8', '9'),
+        GitHubUpdateStatus.upToDate,
+      );
+      expect(status('v0.2.8+10', '0.2.8', ''), GitHubUpdateStatus.upToDate);
+    });
+
+    test('preserves prerelease precedence even with a newer build', () {
+      expect(
+        status('v0.2.8-rc.2+20', '0.2.8', '9'),
+        GitHubUpdateStatus.upToDate,
+      );
+      expect(
+        status('v0.2.8+10', '0.2.8-rc.2', '9'),
+        GitHubUpdateStatus.available,
       );
     });
   });
@@ -112,6 +218,110 @@ void main() {
       });
       expect(release!.hasApk, isFalse);
     });
+
+    test('does not offer an insecure APK URL', () {
+      final release = GitHubRelease.fromJson({
+        'tag_name': 'v0.2.8',
+        'assets': [
+          {
+            'name': 'app.apk',
+            'browser_download_url': 'http://github.com/app.apk',
+          },
+        ],
+      });
+      expect(release!.hasApk, isFalse);
+    });
+  });
+
+  group('release checks', () {
+    late HttpServer server;
+    late List<String> requests;
+    late int latestStatus;
+    late Object latestBody;
+    late Object releasesBody;
+
+    setUp(() async {
+      requests = [];
+      latestStatus = HttpStatus.ok;
+      latestBody = {'tag_name': 'v0.2.8', 'assets': []};
+      releasesBody = <Object>[];
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        requests.add(request.uri.path);
+        final latest = request.uri.path.endsWith('/latest');
+        request.response.statusCode = latest ? latestStatus : HttpStatus.ok;
+        request.response.write(jsonEncode(latest ? latestBody : releasesBody));
+        await request.response.close();
+      });
+    });
+
+    tearDown(() async => server.close(force: true));
+
+    Future<GitHubRelease?> check() async {
+      final previousOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      late final List<HttpClient> clients;
+      try {
+        clients = [HttpClient(), HttpClient()];
+      } finally {
+        HttpOverrides.global = previousOverrides;
+      }
+      var index = 0;
+      try {
+        return await HttpOverrides.runZoned(
+          () => GitHubUpdateService().fetchLatestRelease(),
+          createHttpClient: (_) => _LocalHttpClient(
+            clients[index++],
+            Uri.parse('http://127.0.0.1:${server.port}'),
+          ),
+        );
+      } finally {
+        for (final client in clients) {
+          client.close(force: true);
+        }
+      }
+    }
+
+    test(
+      'checks the current repository and returns its latest release',
+      () async {
+        final release = await check();
+        expect(release?.tagName, 'v0.2.8');
+        expect(requests, ['/repos/bogdan331x-ai/Krvr/releases/latest']);
+      },
+    );
+
+    test('falls back to the newest valid published release', () async {
+      latestStatus = HttpStatus.notFound;
+      latestBody = {'message': 'Not Found'};
+      releasesBody = [
+        {'tag_name': 'v0.2.7', 'assets': []},
+        {'tag_name': 'v0.2.8', 'assets': []},
+        {'tag_name': 'v0.3.0', 'draft': true, 'assets': []},
+        {'tag_name': 'v0.4.0-rc.1', 'prerelease': true, 'assets': []},
+        {'tag_name': 'invalid', 'assets': []},
+      ];
+      final release = await check();
+      expect(release?.tagName, 'v0.2.8');
+      expect(requests, [
+        '/repos/bogdan331x-ai/Krvr/releases/latest',
+        '/repos/bogdan331x-ai/Krvr/releases',
+      ]);
+    });
+
+    test('surfaces GitHub rate limiting', () async {
+      latestStatus = HttpStatus.forbidden;
+      await expectLater(
+        check(),
+        throwsA(
+          isA<GitHubUpdateException>().having(
+            (error) => error.message,
+            'message',
+            contains('rate-limited'),
+          ),
+        ),
+      );
+    });
   });
 
   group('APK downloads', () {
@@ -123,7 +333,9 @@ void main() {
     const channel = MethodChannel('plugins.flutter.io/path_provider');
 
     setUp(() async {
-      temporaryDirectory = await Directory.systemTemp.createTemp('krvr-apk-test-');
+      temporaryDirectory = await Directory.systemTemp.createTemp(
+        'krvr-apk-test-',
+      );
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'getTemporaryDirectory') {
@@ -140,7 +352,9 @@ void main() {
       server.listen((request) async {
         requests.add(request.uri.path);
         if (request.uri.path == '/interrupted') {
-          final socket = await request.response.detachSocket(writeHeaders: false);
+          final socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
           socket.write(
             'HTTP/1.1 200 OK\r\nContent-Length: ${responseBytes.length + 10}\r\n'
             'Connection: close\r\n\r\n',
@@ -202,6 +416,36 @@ void main() {
       expect(file.path, endsWith('.apk'));
     });
 
+    test('reports connection and initial timeout errors clearly', () async {
+      for (final (error, message) in [
+        (const SocketException('network failed'), 'internet connection'),
+        (TimeoutException('timed out'), 'timed out'),
+      ]) {
+        await expectLater(
+          HttpOverrides.runZoned(
+            () => GitHubUpdateService().downloadApk(
+              const GitHubRelease(
+                tagName: 'v0.2.8',
+                name: 'v0.2.8',
+                body: '',
+                htmlUrl: '',
+                apkAssetUrl: 'https://github.com/app.apk',
+              ),
+              onProgress: (_, _) {},
+            ),
+            createHttpClient: (_) => _FailingHttpClient(error),
+          ),
+          throwsA(
+            isA<GitHubUpdateException>().having(
+              (error) => error.message,
+              'message',
+              contains(message),
+            ),
+          ),
+        );
+      }
+    });
+
     test('rejects unsuccessful HTTP responses', () async {
       responseStatus = HttpStatus.notFound;
       await expectLater(
@@ -217,43 +461,47 @@ void main() {
       expect(temporaryDirectory.listSync(), isEmpty);
     });
 
-    test('reports an interrupted response and removes the partial file', () async {
-      await expectLater(
-        download('/interrupted'),
-        throwsA(
-          isA<GitHubUpdateException>().having(
-            (error) => error.message,
-            'message',
-            contains('incomplete'),
-          ),
-        ),
-      );
-      expect(temporaryDirectory.listSync(), isEmpty);
-    });
-
-    test('rejects invalid and truncated APKs without leaving partial files', () async {
-      final validBytes = responseBytes;
-      for (final bytes in [
-        <int>[0x50, 0x4b],
-        List<int>.filled(40, 0),
-        validBytes.sublist(0, validBytes.length - 10),
-        ZipEncoder().encode(
-          Archive()..addFile(ArchiveFile('other', 1, [1])),
-        ),
-      ]) {
-        responseBytes = bytes;
+    test(
+      'reports an interrupted response and removes the partial file',
+      () async {
         await expectLater(
-          download('/apk'),
+          download('/interrupted'),
           throwsA(
             isA<GitHubUpdateException>().having(
               (error) => error.message,
               'message',
-              contains('APK'),
+              contains('incomplete'),
             ),
           ),
         );
         expect(temporaryDirectory.listSync(), isEmpty);
-      }
-    });
+      },
+    );
+
+    test(
+      'rejects invalid and truncated APKs without leaving partial files',
+      () async {
+        final validBytes = responseBytes;
+        for (final bytes in [
+          <int>[0x50, 0x4b],
+          List<int>.filled(40, 0),
+          validBytes.sublist(0, validBytes.length - 10),
+          ZipEncoder().encode(Archive()..addFile(ArchiveFile('other', 1, [1]))),
+        ]) {
+          responseBytes = bytes;
+          await expectLater(
+            download('/apk'),
+            throwsA(
+              isA<GitHubUpdateException>().having(
+                (error) => error.message,
+                'message',
+                contains('APK'),
+              ),
+            ),
+          );
+          expect(temporaryDirectory.listSync(), isEmpty);
+        }
+      },
+    );
   });
 }

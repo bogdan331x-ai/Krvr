@@ -11,7 +11,6 @@ const _champagne = SpacePalette.orange;
 const _warmAmber = SpacePalette.orangeDeep;
 const _glacierCyan = Color(0xFF659DFF);
 const _alpineBlue = SpacePalette.blue;
-const _easyBlue = Color(0xFF60A5FA);
 const _intermediateCoral = Color(0xFFF87171);
 const _friendPresenceFreshDuration = Duration(seconds: 30);
 const _friendPresenceRetentionDuration = Duration(minutes: 2);

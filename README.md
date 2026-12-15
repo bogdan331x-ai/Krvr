@@ -6,6 +6,8 @@ Friends, Weather and Account are available in the Home tab.
 
 ## Android releases
 
+Current app version: 0.2.8 (build 9).
+
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
 
 Release APKs require the same application ID and signing key as the installed
@@ -27,7 +29,16 @@ For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version.
+app version. Publish `v0.2.8` with the signed APK to make it available to the
+in-app checker. Each release must increase Android's build number and use the
+same signing key as existing installations.
+
+The app checks the Krvr GitHub Releases page automatically and from Account.
+Version tags follow semantic-version precedence; build metadata is normally
+ignored. An explicitly numeric build in a tag such as `v0.2.8+9` is also
+compared with the installed build number, while a tag without one never triggers
+an update for the same version. The Android installer requires user confirmation.
+If the APK is missing or the platform is not Android, installation is disabled.
 
 ## iOS builds
 
@@ -65,6 +76,29 @@ Esri World Imagery for Satellite, without a Google Maps API key. To merge update
 OpenStreetMap downhill pistes and lifts for Silvretta, including relations, run
 `python tool/update_ischgl_data.py`. The update retains existing features.
 
+Light is the default and adds stylized trees over mapped woodland, colored
+pistes, dashed lifts and a skier marker at the GPS position. Satellite retains
+imagery with the same ski overlays. Light uses stronger hillshade for clearer
+relief, with modest elevation exaggeration on supported platforms. The selected
+mode lasts for the current app session.
+
+Search the bundled global resort index by name or country from the Map or
+Weather screen. Resort pins cluster when zoomed out; at zoom 11.5 and above,
+nearby and visible piste data is loaded and removed again when leaving the area.
+Remote resort details are cached locally for up to 12 resorts. Ischgl and
+Sinaia prefer their bundled GeoJSON datasets, including offline; their remote
+details are cached as a fallback when available.
+
+The dots on the left highlight easy (blue), intermediate (red), hard (black),
+or lift lines. Tap the active dot again to restore all lines. Green novice and
+unknown-difficulty pistes remain visible, but are dimmed while a category is
+selected.
+
+On Android and iOS, the current MapLibre plugin supports camera pitch and
+hillshade but not a raised terrain mesh; real DEM terrain is available on web.
+If MapLibre fails, the fallback map is 2D and does not display the tree pattern.
+Mapped features are illustrative, not navigation or safety data.
+
 On the Silvretta map, segments are filtered to the ski network near Idalp;
 Mathon and disconnected features are excluded. The bounding box is used to
 select routes, not to truncate connected routes crossing its edge. Duplicate
@@ -87,6 +121,18 @@ thumbnail on their next account save.
 
 ## Session history and GPX
 
+Telemetry shows the recorded route above an expandable stats sheet. Start a
+session, then use Pause/Resume or Stop. Pausing excludes time and movement from
+the recording while live GPS and opted-in location sharing continue. Resuming
+starts a new route segment, including for short pauses.
+Telemetry uses the same OpenFreeMap Light style and hillshade as Map, with the
+nearby resort's pistes and available labels, without the full Map controls.
+
+Recordings and saved tracks are matched to the nearest indexed resort within
+20 km, using sampled track points where available. The index contains resort
+centres, not boundaries, so this is an approximation; a recording without a
+nearby match is saved as an unknown resort.
+
 The History tab shows saved routes and session statistics. New recordings save
 timestamped GPS samples, enabling altitude and speed charts and GPX sharing.
 Older routes can be exported without timestamps or elevation; Strava may reject
@@ -100,7 +146,7 @@ remain unavailable where there are not enough usable samples. Existing distance,
 vertical and speed calculations are unchanged.
 
 Weather is provided by Open-Meteo without an API key. A current weather snapshot
-is saved at the beginning of a new recording when available; older sessions
+is requested for the detected resort during a new recording when available; older sessions
 show unavailable weather. Home conditions refresh every five minutes while the
 app is active, when returning to Home, and when the app resumes.
 

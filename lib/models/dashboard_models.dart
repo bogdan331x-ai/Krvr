@@ -8,7 +8,7 @@ class _SkiZone {
   final LatLng center;
   final double zoom;
   final LatLng weatherPoint;
-  final int weatherElevationM;
+  final int? weatherElevationM;
   final String weatherLocation;
   final String? geoJsonAsset;
 
@@ -66,6 +66,27 @@ class _SkiSession {
     this.weather,
     this.activitySegments = const [],
   });
+
+  _SkiSession withResort(Resort resort) => _SkiSession(
+    completedAt: completedAt,
+    startedAt: startedAt,
+    resortId: resort.id,
+    zoneName: resort.name,
+    durationSeconds: durationSeconds,
+    averageSpeedKmh: averageSpeedKmh,
+    maxSpeedKmh: maxSpeedKmh,
+    verticalDropM: verticalDropM,
+    liftsTaken: liftsTaken,
+    downhillDistanceKm: downhillDistanceKm,
+    trackPoints: trackPoints,
+    totalDistanceKm: totalDistanceKm,
+    historyPoints: historyPoints,
+    runs: runs,
+    downhillSeconds: downhillSeconds,
+    movingSeconds: movingSeconds,
+    weather: weather,
+    activitySegments: activitySegments,
+  );
 
   Map<String, Object?> toJson() => {
     'completedAt': completedAt.toIso8601String(),

@@ -13,6 +13,10 @@ import 'package:flutter_application_ski/services/gps_fix_filter.dart';
 import 'package:flutter_application_ski/services/ski_account_storage.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
 import 'package:flutter_application_ski/models/history_models.dart';
+import 'package:flutter_application_ski/services/gpx_exporter.dart';
+import 'package:flutter_application_ski/services/ski_activity_analyzer.dart';
+import 'package:flutter_application_ski/screens/history_screen.dart'
+    show encodeHistoryPoints, decodeHistoryPoints;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -121,6 +125,69 @@ void main() {
     service.start(start.add(const Duration(hours: 1)));
     expect(service.snapshot(), isEmpty);
     expect(saved, hasLength(2));
+  });
+
+  test('pause rejects samples and resume breaks even a short track gap', () {
+    final service = SessionRecordingService();
+    final start = DateTime.utc(2026, 1, 1);
+    Position position(int seconds, double meters, double altitude) => Position(
+      latitude: 46 + meters / 111000,
+      longitude: 10,
+      timestamp: start.add(Duration(seconds: seconds)),
+      accuracy: 3,
+      altitude: altitude,
+      altitudeAccuracy: 2,
+      heading: 0,
+      headingAccuracy: 0,
+      speed: 5,
+      speedAccuracy: 1,
+    );
+    void add(int seconds, double meters, double altitude) => service.record(
+      isRecording: true,
+      position: position(seconds, meters, altitude),
+      altitudeM: altitude,
+      speedKmh: 18,
+    );
+
+    service.start(start);
+    add(0, 0, 1000);
+    add(5, 15, 995);
+    service.pause();
+    expect(service.isPaused, isTrue);
+    add(7, 100, 970);
+    service.resume(start.add(const Duration(seconds: 8)));
+    add(7, 100, 970);
+    expect(service.needsResumeAnchor, isTrue);
+    add(9, 120, 965);
+    add(14, 135, 960);
+
+    final points = service.snapshot();
+    expect(points, hasLength(4));
+    expect(points[2].startsNewSegment, isTrue);
+    expect(service.needsResumeAnchor, isFalse);
+    expect(splitHistoryTrack(points).map((segment) => segment.length), [2, 2]);
+    expect(
+      decodeHistoryPoints(encodeHistoryPoints(points))[2].startsNewSegment,
+      isTrue,
+    );
+    expect(
+      RegExp('<trkseg>').allMatches(
+        const GpxExporter().fromPoints(name: 'Ride', points: points),
+      ),
+      hasLength(2),
+    );
+    final estimates = SessionEstimates.fromPoints(points);
+    expect(estimates.runs, 2);
+    expect(estimates.movingSeconds, 10);
+    expect(estimates.downhillSeconds, 10);
+    final activities = const SkiActivityAnalyzer().analyze(points, []);
+    expect(activities, hasLength(2));
+    expect(activities.every((activity) => activity.distanceKm < 0.03), isTrue);
+    service.stop();
+    expect(
+      service.acceptsSample(start.add(const Duration(seconds: 20))),
+      isFalse,
+    );
   });
 
   test('estimates runs only from usable downhill GPS intervals', () {

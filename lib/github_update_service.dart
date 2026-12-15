@@ -6,7 +6,7 @@ import 'package:archive/archive.dart';
 import 'package:path_provider/path_provider.dart';
 
 const _githubOwner = 'bogdan331x-ai';
-const _githubRepository = 'ski-tracking-app';
+const _githubRepository = 'Krvr';
 const _githubApiBase =
     'https://api.github.com/repos/$_githubOwner/$_githubRepository';
 const _requestTimeout = Duration(seconds: 20);
@@ -46,10 +46,12 @@ class GitHubRelease {
       final asset = Map<String, dynamic>.from(rawAsset);
       final name = asset['name'];
       final url = asset['browser_download_url'];
+      final uri = url is String ? Uri.tryParse(url) : null;
       if (name is String &&
           name.toLowerCase().endsWith('.apk') &&
           url is String &&
-          Uri.tryParse(url)?.host == 'github.com') {
+          uri?.scheme == 'https' &&
+          uri?.host == 'github.com') {
         apkAssetName = name;
         apkAssetUrl = url;
         break;
@@ -80,6 +82,8 @@ class GitHubUpdateException implements Exception {
   @override
   String toString() => message;
 }
+
+enum GitHubUpdateStatus { noRelease, upToDate, available, incompatibleBuild }
 
 class GitHubUpdateService {
   static bool isValidVersion(String version) => _parseVersion(version) != null;
@@ -212,6 +216,18 @@ class GitHubUpdateService {
         }
         Error.throwWithStackTrace(error, stackTrace);
       }
+    } on SocketException {
+      throw const GitHubUpdateException(
+        'Could not download the APK. Check your internet connection and retry.',
+      );
+    } on TimeoutException {
+      throw const GitHubUpdateException(
+        'The APK download timed out. Please try again.',
+      );
+    } on HttpException {
+      throw const GitHubUpdateException(
+        'The APK download was interrupted. Please try again.',
+      );
     } finally {
       client.close(force: true);
     }
@@ -264,6 +280,32 @@ class GitHubUpdateService {
   static bool isNewerVersion(String candidate, String current) =>
       compareVersions(candidate, current) > 0;
 
+  static GitHubUpdateStatus evaluateUpdate({
+    required GitHubRelease? release,
+    required String currentVersion,
+    required String currentBuildNumber,
+  }) {
+    if (release == null) return GitHubUpdateStatus.noRelease;
+
+    final comparison = compareVersions(release.tagName, currentVersion);
+    if (comparison < 0) return GitHubUpdateStatus.upToDate;
+
+    final releaseBuild = _parseVersion(release.tagName)!.numericBuild;
+    final installedBuild = int.tryParse(currentBuildNumber);
+    if (releaseBuild != null && installedBuild != null && installedBuild >= 0) {
+      if (releaseBuild <= installedBuild) {
+        return comparison > 0
+            ? GitHubUpdateStatus.incompatibleBuild
+            : GitHubUpdateStatus.upToDate;
+      }
+      return GitHubUpdateStatus.available;
+    }
+
+    return comparison > 0
+        ? GitHubUpdateStatus.available
+        : GitHubUpdateStatus.upToDate;
+  }
+
   static int compareVersions(String first, String second) {
     final firstVersion = _parseVersion(first);
     final secondVersion = _parseVersion(second);
@@ -272,7 +314,8 @@ class GitHubUpdateService {
     }
 
     for (var index = 0; index < 3; index++) {
-      final comparison = firstVersion.core[index].compareTo(
+      final comparison = _compareNumericIdentifiers(
+        firstVersion.core[index],
         secondVersion.core[index],
       );
       if (comparison != 0) return comparison;
@@ -292,13 +335,13 @@ class GitHubUpdateService {
       final firstPart = firstPreRelease[index];
       final secondPart = secondPreRelease[index];
       if (firstPart == secondPart) continue;
-      final firstNumber = int.tryParse(firstPart);
-      final secondNumber = int.tryParse(secondPart);
-      if (firstNumber != null && secondNumber != null) {
-        return firstNumber.compareTo(secondNumber);
+      final firstNumeric = RegExp(r'^\d+$').hasMatch(firstPart);
+      final secondNumeric = RegExp(r'^\d+$').hasMatch(secondPart);
+      if (firstNumeric && secondNumeric) {
+        return _compareNumericIdentifiers(firstPart, secondPart);
       }
-      if (firstNumber != null) return -1;
-      if (secondNumber != null) return 1;
+      if (firstNumeric) return -1;
+      if (secondNumeric) return 1;
       return firstPart.compareTo(secondPart);
     }
     return firstPreRelease.length.compareTo(secondPreRelease.length);
@@ -306,17 +349,32 @@ class GitHubUpdateService {
 
   static _ParsedVersion? _parseVersion(String input) {
     final match = RegExp(
-      r'^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$',
+      r'^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+      r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+      r'(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$',
     ).firstMatch(input.trim());
     if (match == null) return null;
-    final core = <int>[];
-    for (var index = 1; index <= 3; index++) {
-      final part = int.tryParse(match.group(index)!);
-      if (part == null) return null;
-      core.add(part);
-    }
+    final core = [match.group(1)!, match.group(2)!, match.group(3)!];
     final preRelease = match.group(4)?.split('.') ?? const <String>[];
-    return _ParsedVersion(core: core, preRelease: preRelease);
+    if (preRelease.any(
+      (part) => part.length > 1 && RegExp(r'^0\d+$').hasMatch(part),
+    )) {
+      return null;
+    }
+    final build = match.group(5);
+    final numericBuild = build != null && RegExp(r'^\d+$').hasMatch(build)
+        ? int.tryParse(build)
+        : null;
+    return _ParsedVersion(
+      core: core,
+      preRelease: preRelease,
+      numericBuild: numericBuild,
+    );
+  }
+
+  static int _compareNumericIdentifiers(String first, String second) {
+    final lengthComparison = first.length.compareTo(second.length);
+    return lengthComparison != 0 ? lengthComparison : first.compareTo(second);
   }
 
   static HttpClient _newClient() => HttpClient()
@@ -385,8 +443,13 @@ class _GitHubResponse {
 }
 
 class _ParsedVersion {
-  const _ParsedVersion({required this.core, required this.preRelease});
+  const _ParsedVersion({
+    required this.core,
+    required this.preRelease,
+    required this.numericBuild,
+  });
 
-  final List<int> core;
+  final List<String> core;
   final List<String> preRelease;
+  final int? numericBuild;
 }

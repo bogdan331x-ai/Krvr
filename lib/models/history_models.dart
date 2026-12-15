@@ -9,6 +9,7 @@ List<List<HistoryPoint>> splitHistoryTrack(List<HistoryPoint> points) {
   final segments = <List<HistoryPoint>>[];
   for (final point in points) {
     if (segments.isEmpty ||
+        point.startsNewSegment ||
         point.time.difference(segments.last.last.time) <= Duration.zero ||
         point.time.difference(segments.last.last.time) >
             historyTrackSegmentGap) {
@@ -31,12 +32,14 @@ class HistoryPoint {
     required this.time,
     this.altitude,
     this.speed,
+    this.startsNewSegment = false,
   });
 
   final LatLng position;
   final DateTime time;
   final double? altitude;
   final double? speed;
+  final bool startsNewSegment;
 
   Map<String, Object?> toJson() => {
     'lat': position.latitude,
@@ -44,6 +47,7 @@ class HistoryPoint {
     'time': time.toUtc().toIso8601String(),
     if (altitude != null) 'altitude': altitude,
     if (speed != null) 'speed': speed,
+    if (startsNewSegment) 'startsNewSegment': true,
   };
 
   static HistoryPoint? fromJson(Object? value) {
@@ -73,6 +77,7 @@ class HistoryPoint {
       time: parsedTime,
       altitude: finite(value['altitude']),
       speed: finite(value['speed']),
+      startsNewSegment: value['startsNewSegment'] == true,
     );
   }
 }

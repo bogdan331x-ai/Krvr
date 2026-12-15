@@ -121,6 +121,53 @@ void main() {
     expect(find.text('20.0 km/h'), findsWidgets);
   });
 
+  testWidgets('session summaries use readable three-column rows on phones', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HistoryScreen(
+            tileProvider: _MemoryTileProvider(),
+            sessions: [
+              HistorySession(
+                id: 'phone',
+                name: 'Ski day',
+                dateLabel: 'Today',
+                durationLabel: '00:20:00',
+                distanceKm: 3,
+                downhillDistanceKm: 2,
+                verticalDropM: 250,
+                averageSpeedKmh: 9,
+                maxSpeedKmh: 30,
+                route: const [LatLng(46, 10)],
+                samples: const [],
+                onDetails: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(find.text('Distance')).dy,
+      tester.getTopLeft(find.text('Duration')).dy,
+    );
+    expect(
+      tester.getTopLeft(find.text('Distance')).dy,
+      tester.getTopLeft(find.text('Max speed')).dy,
+    );
+    expect(find.text('Runs (est.)'), findsOneWidget);
+    expect(find.text('Vertical'), findsOneWidget);
+    expect(find.text('Downhill'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Legacy session warns before exporting untimed GPX', (
     tester,
   ) async {
