@@ -135,6 +135,14 @@ void main() {
       expect(status(null, '0.2.8', '9'), GitHubUpdateStatus.noRelease);
     });
 
+    test('compares releases against 0.2.9 build 29', () {
+      expect(status('v0.2.9', '0.2.9', '29'), GitHubUpdateStatus.upToDate);
+      expect(status('v0.2.9+29', '0.2.9', '29'), GitHubUpdateStatus.upToDate);
+      expect(status('v0.2.9+30', '0.2.9', '29'), GitHubUpdateStatus.available);
+      expect(status('v0.3.0+29', '0.2.9', '29'), GitHubUpdateStatus.incompatibleBuild);
+      expect(status('v0.3.0+30', '0.2.9', '29'), GitHubUpdateStatus.available);
+    });
+
     test('uses an explicit numeric release build without update loops', () {
       expect(status('v0.2.8+10', '0.2.8', '9'), GitHubUpdateStatus.available);
       expect(status('v0.2.8+10', '0.2.8', '10'), GitHubUpdateStatus.upToDate);

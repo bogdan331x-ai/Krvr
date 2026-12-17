@@ -9,6 +9,38 @@ Map<String, dynamic> sanitizeAccountData(Map<String, Object?> account) {
   return _sanitizeFirestoreValue(account, 'account') as Map<String, dynamic>;
 }
 
+class FriendSearchResult {
+  const FriendSearchResult({
+    required this.uid,
+    required this.username,
+    required this.avatarIndex,
+    required this.activityCount,
+  });
+
+  final String uid;
+  final String username;
+  final int avatarIndex;
+  final int? activityCount;
+
+  factory FriendSearchResult.fromDocument(
+    String uid,
+    Map<String, dynamic> data,
+  ) {
+    final username = data['username'];
+    if (uid.isEmpty || username is! String || username.trim().isEmpty) {
+      throw const FormatException('Invalid friend search result');
+    }
+    final avatar = data['avatarIndex'];
+    final count = data['activityCount'];
+    return FriendSearchResult(
+      uid: uid,
+      username: username.trim(),
+      avatarIndex: avatar is int ? avatar : 0,
+      activityCount: count is int && count >= 0 ? count : null,
+    );
+  }
+}
+
 Object? _sanitizeFirestoreValue(
   Object? value,
   String path, {
@@ -244,6 +276,10 @@ class FirebaseSkiRepository {
         await document.reference.delete();
       }
     }
+    ensureSignedInAsOwner();
+    await userDocument.set({
+      'activityCount': retainedIds.length,
+    }, SetOptions(merge: true));
     return uid;
   }
 
@@ -259,14 +295,16 @@ class FirebaseSkiRepository {
             .toList(growable: false),
       );
 
-  Future<String?> findUserId(String username) async {
+  Future<FriendSearchResult?> findUserProfile(String username) async {
     final normalized = username.trim().toLowerCase();
     if (normalized.isEmpty) return null;
     final snapshot = await _users
         .where('usernameLower', isEqualTo: normalized)
         .limit(1)
         .get();
-    return snapshot.docs.isEmpty ? null : snapshot.docs.first.id;
+    if (snapshot.docs.isEmpty) return null;
+    final user = snapshot.docs.first;
+    return FriendSearchResult.fromDocument(user.id, user.data());
   }
 
   Stream<List<FriendInvite>> watchIncomingFriendInvites(String uid) => _users

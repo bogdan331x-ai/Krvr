@@ -24,8 +24,13 @@ import 'auth_screen.dart';
 import 'firebase_options.dart';
 import 'firebase_ski_repository.dart';
 import 'github_update_service.dart';
+import 'legal/legal_texts.dart';
+import 'models/krvr_rank.dart';
+import 'models/friend_leaderboard.dart';
+import 'models/profile_birth_date.dart';
 import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
+import 'services/google_auth_service.dart';
 import 'services/gps_fix_filter.dart';
 import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
@@ -33,19 +38,27 @@ import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
 import 'services/ski_account_storage.dart';
 import 'services/ski_activity_analyzer.dart';
+import 'services/telemetry_resort_selection.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
 import 'theme/space_theme.dart';
 import 'widgets/accent_reflection.dart';
+import 'widgets/add_friend_dialog.dart';
+import 'widgets/birth_date_field.dart';
 import 'widgets/home_section_bar.dart';
+import 'widgets/home_weather_card.dart';
+import 'widgets/legal_document_sheet.dart';
+import 'widgets/favorite_resorts.dart';
 import 'widgets/map_edge_zoom.dart';
 import 'widgets/map_mode_selector.dart';
+import 'widgets/password_reset_action.dart';
 import 'widgets/resort_search.dart';
 import 'widgets/ski_map_art.dart';
 import 'widgets/ski_map_category.dart';
 import 'widgets/ski_map_category_selector.dart';
 import 'widgets/ski_map_relief.dart';
 import 'widgets/ski_map_style.dart';
+import 'widgets/rank_dialogs.dart';
 import 'widgets/telemetry_dashboard.dart';
 import 'widgets/telemetry_route_map.dart';
 
@@ -95,25 +108,7 @@ class SkiTrackerApp extends StatelessWidget {
     return MaterialApp(
       title: 'Krvr',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: _obsidian,
-        iconTheme: const IconThemeData(size: 20, weight: 400),
-        primaryIconTheme: const IconThemeData(size: 20, weight: 400),
-        cardTheme: CardThemeData(
-          color: _slatePanel.withValues(alpha: 0.72),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: const BorderSide(color: SpacePalette.border),
-          ),
-        ),
-        colorScheme: const ColorScheme.dark(
-          primary: _alpineBlue,
-          secondary: _champagne,
-          surface: _slatePanel,
-          error: SpacePalette.red,
-        ),
-      ),
+      theme: buildSpaceTheme(),
       home: firebaseInitializationFailed
           ? const _FirebaseStartupErrorScreen()
           : StreamBuilder<User?>(
@@ -352,12 +347,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   String _profileUsername = 'AlpineSkier';
   int _profileAvatarIndex = 0;
   Uint8List? _profilePhotoBytes;
+  DateTime? _profileBirthDate;
+  bool _accountLoaded = false;
+  final ValueNotifier<Set<String>> _favoriteResortIds = ValueNotifier({});
+  String? _homeWeatherResortId;
+  Future<WeatherSnapshot>? _savedWeatherFuture;
+  DateTime? _savedWeatherRequestedAt;
   late final String _activeAccountKey = widget.user.uid;
   String get _liveLocationOptInPreferenceKey =>
       'live_location_opt_in_$_activeAccountKey';
   String get _backgroundLocationPromptPreferenceKey =>
       'background_location_prompted_$_activeAccountKey';
   late Future<void> _accountLoadFuture;
+  bool _startupSettled = false;
   final SkiAccountStorage _accountStorage = SkiAccountStorage();
   final List<Map<String, dynamic>> _cloudLeaderboard = [];
   final Set<String> _friendIds = {};
@@ -416,18 +418,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   _SkiZone? _recordingZone;
   Resort? _recordingResort;
   ResortIndex? _resortIndex;
+  Resort? _gpsResort;
+  Resort? _selectedIndexedResort;
+  Resort? _weatherSelectedResort;
   String? _resortIndexError;
   bool _resortsSourceDirty = true;
   final ResortDataService _resortData = ResortDataService();
   final Map<String, SkiMapDataset> _resortDatasets = {};
   final Map<String, Future<SkiMapDataset>> _resortDatasetLoads = {};
-  final Set<String> _prefetchedBundledResorts = {};
   Set<String> _visibleResortIds = {};
   List<Marker> _fallbackResortMarkers = [];
   List<_MapFeature> _telemetryFeatures = [];
   String? _telemetryMapError;
   DateTime? _telemetryRetryAfter;
   String? _telemetryResortId;
+  int _telemetryLoadGeneration = 0;
+  final TelemetryResortSelection _telemetrySelection =
+      TelemetryResortSelection();
   int _resortViewportGeneration = 0;
   Timer? _resortViewportTimer;
   Timer? _sessionTimer;
@@ -449,6 +456,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _hasBackgroundLocationPermission = false;
   bool _backgroundLocationPermissionPrompted = false;
   final GitHubUpdateService _githubUpdateService = GitHubUpdateService();
+  final GitHubUpdateController _updateController = GitHubUpdateController();
   DateTime? _lastUpdateCheckAt;
   DateTime? _lastUpdateAttemptAt;
   String? _lastUpdatePromptedKey;
@@ -541,6 +549,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _accountLoadFuture = _restoreActiveAccount();
+    final resortIndexFuture = _loadResortIndex();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _startDeferredServices();
+      unawaited(_finishStartup(resortIndexFuture));
+    });
+  }
+
+  void _startDeferredServices() {
     unawaited(_refreshBattery());
     _batteryTimer = Timer.periodic(
       const Duration(minutes: 1),
@@ -569,17 +587,60 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         debugPrint('Firebase auth state stream failed: $error\n$stackTrace');
       },
     );
-    _refreshAccountAggregates();
-    _homeWeatherFuture = _fetchHomeWeather(_selectedZone);
     _homeWeatherTimer = Timer.periodic(const Duration(minutes: 5), (_) {
       if (_isAppInForeground) _refreshHomeWeather();
     });
-    _friendMarkersNotifier.value = _createFriendMarkers();
     _startCloudSubscriptions();
-    _accountLoadFuture = _restoreActiveAccount();
-    _loadZoneGeoJson(_selectedZone);
-    unawaited(_loadResortIndex());
-    unawaited(_checkForUpdates());
+  }
+
+  Future<void> _finishStartup(Future<void> resortIndexFuture) async {
+    try {
+      await resortIndexFuture;
+      if (!mounted) return;
+      final index = _resortIndex;
+      if (index == null) {
+        unawaited(_loadZoneGeoJson(_selectedZone));
+      } else {
+        _updateGpsResort(_hasRealGpsFix ? _currentPosition : null);
+        final position = _hasRecentGpsFix ? _currentPosition : null;
+        if (position != null) {
+          final resort = index.nearest(position);
+          _telemetrySelection.observeGps(resort);
+          _syncTelemetryResort();
+          if (resort != null && _isRecording && !_isSessionPaused) {
+            _considerRecordingResort(resort);
+          }
+        }
+        unawaited(_refreshMapLibreSources());
+        _scheduleResortViewportUpdate();
+      }
+
+      await _accountLoadFuture;
+      if (!mounted) return;
+      _ensureSavedWeather();
+      if (index != null) await _reconcileHistoryResorts();
+      if (!mounted) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _explicitSignOutInProgress ||
+            _accountDeletionInProgress) {
+          return;
+        }
+        _startupSettled = true;
+        unawaited(_persistCurrentAccount());
+        unawaited(_finishStartupDialogs());
+      });
+      WidgetsBinding.instance.scheduleFrame();
+    } on Object catch (error, stackTrace) {
+      debugPrint('Could not complete dashboard startup: $error\n$stackTrace');
+    }
+  }
+
+  Future<void> _finishStartupDialogs() async {
+    await _checkRankUnlock();
+    if (mounted && !_explicitSignOutInProgress && !_accountDeletionInProgress) {
+      await _checkForUpdates();
+    }
   }
 
   void _applySavedAccount(Map<String, dynamic> data) {
@@ -591,6 +652,27 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           : _usernameFromEmail();
       _profileAvatarIndex = _jsonInt(profile['avatarIndex']);
       _profilePhotoBytes = _decodePhotoBytes(profile['photoBytes']);
+      try {
+        _profileBirthDate = parseBirthDate(profile['birthDate']);
+        final date = _profileBirthDate;
+        if (date != null &&
+            (date.year < 1900 || date.isAfter(DateTime.now()))) {
+          throw const FormatException(
+            'Birth date is outside the allowed range',
+          );
+        }
+      } on FormatException catch (error) {
+        _profileBirthDate = null;
+        debugPrint('Could not read profile birth date: $error');
+      }
+      final favorites = profile['favoriteResortIds'];
+      _favoriteResortIds.value = favorites is List
+          ? favorites.whereType<String>().where((id) => id.isNotEmpty).toSet()
+          : {};
+      final homeWeatherId = profile['homeWeatherResortId'];
+      _homeWeatherResortId = homeWeatherId is String && homeWeatherId.isNotEmpty
+          ? homeWeatherId
+          : null;
     } else {
       _profileUsername = _usernameFromEmail();
     }
@@ -640,12 +722,46 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _personalRecords = _PersonalRecords.empty;
         _refreshAccountAggregates();
       }
+      _accountLoaded = true;
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
-    await _persistCurrentAccount();
+  }
+
+  int get _qualifyingActivityCount => _sessions
+      .where(
+        (session) => isQualifyingActivity(
+          durationSeconds: session.durationSeconds,
+          distanceKm: session.totalDistanceKm ?? session.downhillDistanceKm,
+        ),
+      )
+      .length;
+
+  String get _rankPreferenceKey => 'last_seen_rank_tier_$_activeAccountKey';
+  bool _rankCheckBusy = false;
+
+  // Celebrates only tiers above the highest one already shown to this account.
+  Future<void> _checkRankUnlock() async {
+    if (_rankCheckBusy) return;
+    final rank = KrvrRank.forCount(_qualifyingActivityCount);
+    if (rank == KrvrRank.tier1) return;
+    _rankCheckBusy = true;
+    try {
+      final prefs = await _accountStorage.openPreferences();
+      if (prefs == null || !mounted) return;
+      final seen = prefs.getInt(_rankPreferenceKey) ?? 1;
+      if (rank.tier <= seen) return;
+      await prefs.setInt(_rankPreferenceKey, rank.tier);
+      if (!mounted) return;
+      await showRankUnlockedDialog(context, rank);
+    } on Object catch (error) {
+      debugPrint('Rank unlock check failed: $error');
+    } finally {
+      _rankCheckBusy = false;
+    }
   }
 
   void _refreshAccountAggregates() {
+    if (_startupSettled) unawaited(_checkRankUnlock());
     final now = DateTime.now();
     _todayStats = _SessionDataService.calculateDailyStats(_sessions, now);
     _personalRecords = _SessionDataService.calculatePersonalRecords(
@@ -672,9 +788,68 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _refreshHomeWeather() {
-    if (mounted) {
-      setState(() => _homeWeatherFuture = _fetchHomeWeather(_selectedZone));
-    }
+    final resort = _gpsResort;
+    final savedResort = _savedWeatherResort;
+    final lastRequested = _savedWeatherRequestedAt;
+    final refreshSaved =
+        savedResort != null &&
+        (lastRequested == null ||
+            DateTime.now().difference(lastRequested) >=
+                const Duration(minutes: 5));
+    if (!mounted || (resort == null && !refreshSaved)) return;
+    setState(() {
+      if (resort != null) {
+        _homeWeatherFuture = _fetchHomeWeather(_zoneForResort(resort));
+      }
+      if (refreshSaved) _requestSavedWeather(savedResort);
+    });
+  }
+
+  Resort? get _savedWeatherResort {
+    final id = _homeWeatherResortId;
+    return id == null ? null : _resortIndex?.byId(id);
+  }
+
+  void _requestSavedWeather(Resort resort) {
+    final future = const WeatherService().fetch(
+      resort.position.latitude,
+      resort.position.longitude,
+    );
+    unawaited(
+      future.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) {
+          debugPrint('Saved resort weather unavailable: $error\n$stack');
+        },
+      ),
+    );
+    _savedWeatherFuture = future;
+    _savedWeatherRequestedAt = DateTime.now();
+  }
+
+  void _ensureSavedWeather() {
+    final resort = _savedWeatherResort;
+    if (!mounted || resort == null || _savedWeatherFuture != null) return;
+    setState(() => _requestSavedWeather(resort));
+  }
+
+  static const _gpsResortRadiusMeters = 15000.0;
+
+  // Closest indexed resort within 15 km of a real GPS fix, otherwise null.
+  void _updateGpsResort(LatLng? point) {
+    final resort = point == null
+        ? null
+        : _resortIndex?.nearest(
+            point,
+            maxDistanceMeters: _gpsResortRadiusMeters,
+          );
+    if (resort?.id == _gpsResort?.id || !mounted) return;
+    setState(() {
+      _gpsResort = resort;
+      if (resort != null) {
+        _homeWeatherFuture = _fetchHomeWeather(_zoneForResort(resort));
+      }
+    });
   }
 
   Future<String?> _friendPhotoThumbnail(Object? value) async {
@@ -737,6 +912,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     'profile': {
       'username': _profileUsername,
       'avatarIndex': _profileAvatarIndex,
+      'birthDate': _profileBirthDate == null
+          ? null
+          : formatBirthDate(_profileBirthDate!),
+      'favoriteResortIds': _favoriteResortIds.value.toList(),
+      'homeWeatherResortId': _homeWeatherResortId,
       'photoBytes': _profilePhotoBytes == null
           ? null
           : base64Encode(_profilePhotoBytes!),
@@ -926,13 +1106,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _refreshAllFriendsFromCloud() {
-    for (final uid in _friendIds) {
-      _refreshFriendFromCloud(uid);
-    }
+    if (!mounted || _friendIds.isEmpty) return;
+    setState(() {
+      for (final uid in _friendIds) {
+        _updateFriendFromCloud(uid);
+      }
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
   }
 
   void _refreshFriendFromCloud(String uid) {
     if (!mounted) return;
+    setState(() {
+      _updateFriendFromCloud(uid);
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
+  }
+
+  void _updateFriendFromCloud(String uid) {
     final publicData = _friendProfiles[uid];
     final presence = _friendPresences[uid];
     final latitude = presence?['latitude'];
@@ -958,33 +1149,30 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ? rawUsername.trim()
         : uid;
 
-    setState(() {
-      _friends.removeWhere((friend) => friend.uid == uid);
-      if (position != null && lastSeenAt != null && ageMilliseconds != null) {
-        final stats = publicData?['todayStats'];
-        final statsMap = stats is Map<String, dynamic> ? stats : null;
-        _friends.add(
-          _Friend(
-            uid: uid,
-            username: username,
-            avatarIndex: _jsonInt(publicData?['avatarIndex']),
-            photoBytes: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
-            position: position,
-            lastSeenAt: lastSeenAt,
-            isLive:
-                math.max(0, ageMilliseconds) <=
-                _friendPresenceFreshDuration.inMilliseconds,
-            speedKmh: _jsonDouble(presence?['speedKmh']),
-            piste: '',
-            altitudeM: _jsonInt(presence?['altitudeM']),
-            downhillDistanceKm: _jsonDouble(statsMap?['downhillDistanceKm']),
-            verticalDropM: _jsonInt(statsMap?['verticalDropM']),
-            maxSpeedKmh: _jsonDouble(statsMap?['maxSpeedKmh']),
-          ),
-        );
-      }
-      _friendMarkersNotifier.value = _createFriendMarkers();
-    });
+    _friends.removeWhere((friend) => friend.uid == uid);
+    if (position != null && lastSeenAt != null && ageMilliseconds != null) {
+      final stats = publicData?['todayStats'];
+      final statsMap = stats is Map<String, dynamic> ? stats : null;
+      _friends.add(
+        _Friend(
+          uid: uid,
+          username: username,
+          avatarIndex: _jsonInt(publicData?['avatarIndex']),
+          photoBytes: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
+          position: position,
+          lastSeenAt: lastSeenAt,
+          isLive:
+              math.max(0, ageMilliseconds) <=
+              _friendPresenceFreshDuration.inMilliseconds,
+          speedKmh: _jsonDouble(presence?['speedKmh']),
+          piste: '',
+          altitudeM: _jsonInt(presence?['altitudeM']),
+          downhillDistanceKm: _jsonDouble(statsMap?['downhillDistanceKm']),
+          verticalDropM: _jsonInt(statsMap?['verticalDropM']),
+          maxSpeedKmh: _jsonDouble(statsMap?['maxSpeedKmh']),
+        ),
+      );
+    }
   }
 
   Future<void> _persistCurrentAccount() async {
@@ -1061,7 +1249,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _isAppInForeground = state == AppLifecycleState.resumed;
     if (!_isAppInForeground) _cancelMapEntryCentering();
     if (_isAppInForeground) unawaited(_refreshBattery());
-    if (_isAppInForeground) unawaited(_checkForUpdates());
+    if (_isAppInForeground && _startupSettled) {
+      unawaited(_checkForUpdates());
+    }
     if (_isAppInForeground) _refreshHomeWeather();
     if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_refreshBackgroundLocationPermission());
@@ -1088,37 +1278,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       )
       .toList(growable: false);
 
-  List<_LeaderboardEntry> _buildDailyLeaderboard() {
-    final now = DateTime.now();
-    final entries = _cloudLeaderboard
-        .where((user) => _friendIds.contains(user['uid']))
-        .map((user) {
-          final statsValue = user['todayStats'];
-          final stats = statsValue is Map<String, dynamic> ? statsValue : null;
-          final statsAreForToday = stats?['dateKey'] == _dateKey(now);
-          return _LeaderboardEntry(
-            username: user['username'] as String,
-            avatarIndex: _jsonInt(user['avatarIndex']),
-            photoBytes: null,
-            isCurrentUser: false,
-            downhillDistanceKm: statsAreForToday
-                ? _jsonDouble(stats?['downhillDistanceKm'])
-                : 0,
-            verticalDropM: statsAreForToday
-                ? _jsonInt(stats?['verticalDropM'])
-                : 0,
-            maxSpeedKmh: statsAreForToday
-                ? _jsonDouble(stats?['maxSpeedKmh'])
-                : 0,
-          );
-        })
-        .toList();
-    entries.sort(
-      (first, second) =>
-          second.downhillDistanceKm.compareTo(first.downhillDistanceKm),
-    );
-    return entries;
-  }
+  List<FriendLeaderboardEntry> _buildDailyLeaderboard() =>
+      buildFriendLeaderboard(
+        friendIds: _friendIds,
+        profiles: _friendProfiles,
+        publicUsers: _cloudLeaderboard,
+        photos: {
+          for (final uid in _friendIds)
+            uid: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
+        },
+        today: _dateKey(DateTime.now()),
+      );
 
   SkiMapCategory? _segmentCategory(_MapFeature feature, int index) =>
       skiMapCategory(
@@ -1155,9 +1325,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             color: color.withValues(alpha: opacity),
             strokeWidth: width,
             borderStrokeWidth: 0.8,
-            borderColor: (color == _obsidian ? _ivory : _obsidian).withValues(
-              alpha: opacity,
-            ),
+            borderColor: (color == skiMapHardColor ? _ivory : _obsidian)
+                .withValues(alpha: opacity),
             pattern: feature.isLift
                 ? StrokePattern.dashed(segments: const [6, 5])
                 : const StrokePattern.solid(),
@@ -1283,16 +1452,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _resortIndexError = null;
         _resortsSourceDirty = true;
       });
-      final resort = index.nearest(_currentPosition ?? _selectedZone.center);
-      if (resort != null) {
-        unawaited(_loadTelemetryResort(resort));
-        if (_isRecording && !_isSessionPaused && _hasRecentGpsFix) {
-          _considerRecordingResort(resort);
-        }
-      }
-      unawaited(_refreshMapLibreSources());
-      _scheduleResortViewportUpdate();
-      unawaited(_reconcileHistoryResorts());
     } on Object catch (error, stackTrace) {
       debugPrint('Resort index unavailable: $error\n$stackTrace');
       if (mounted) {
@@ -1317,7 +1476,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
       if (changed) {
         setState(() {});
-        await _persistCurrentAccount();
       }
     } on Object catch (error, stackTrace) {
       debugPrint('Could not update history resorts: $error\n$stackTrace');
@@ -1343,7 +1501,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               await rootBundle.loadString(asset),
               silvrettaOnly: resort.id == _ischglResortId,
             );
-            unawaited(_prefetchBundledResort(resort));
           } on Object catch (error, stackTrace) {
             debugPrint(
               'Bundled ${resort.name} data unavailable: $error\n$stackTrace',
@@ -1386,35 +1543,46 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     });
   }
 
-  Future<void> _prefetchBundledResort(Resort resort) async {
-    if (!_prefetchedBundledResorts.add(resort.id)) return;
-    try {
-      await _resortData.load(resort);
-    } on Object catch (error, stackTrace) {
-      _prefetchedBundledResorts.remove(resort.id);
-      debugPrint('Could not cache ${resort.name} detail: $error\n$stackTrace');
-    }
-  }
-
   Future<void> _loadTelemetryResort(Resort resort) async {
+    final generation = ++_telemetryLoadGeneration;
     _telemetryResortId = resort.id;
     if (mounted) setState(_clearTelemetryPistes);
     try {
       final dataset = await _loadResortDataset(resort);
-      if (!mounted || _telemetryResortId != resort.id) return;
+      if (!mounted || generation != _telemetryLoadGeneration) return;
       setState(() {
         _telemetryFeatures = dataset.features;
         _telemetryRetryAfter = null;
       });
     } on Object catch (error, stackTrace) {
       debugPrint('Could not load ${resort.name}: $error\n$stackTrace');
-      if (!mounted || _telemetryResortId != resort.id) return;
+      if (!mounted || generation != _telemetryLoadGeneration) return;
       setState(() {
         _clearTelemetryPistes();
         _telemetryMapError = 'Piste data unavailable for ${resort.name}';
         _telemetryRetryAfter = DateTime.now().add(const Duration(seconds: 30));
         _osmStatus = 'Could not load ${resort.name} map data';
       });
+    }
+  }
+
+  void _syncTelemetryResort({bool retryNow = false}) {
+    final resort = _telemetrySelection.active;
+    if (resort == null) {
+      if (_telemetryResortId != null || _telemetryMapError != null) {
+        _telemetryLoadGeneration++;
+        _telemetryResortId = null;
+        _telemetryRetryAfter = null;
+        setState(_clearTelemetryPistes);
+      }
+      return;
+    }
+    if (_telemetryResortId != resort.id ||
+        (_telemetryMapError != null &&
+            (retryNow ||
+                (_telemetryRetryAfter != null &&
+                    DateTime.now().isAfter(_telemetryRetryAfter!))))) {
+      unawaited(_loadTelemetryResort(resort));
     }
   }
 
@@ -1613,11 +1781,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final zone = _zoneForResort(resort);
     setState(() {
       _selectedZone = zone;
+      _selectedIndexedResort = resort;
+      _weatherSelectedResort = resort;
       _homeWeatherFuture = _fetchHomeWeather(zone);
       _mapViewCenter = resort.position;
       _mapViewZoom = 13;
     });
-    unawaited(_loadTelemetryResort(resort));
+    _telemetrySelection.select(resort);
+    _syncTelemetryResort(retryNow: true);
     if (_useMapLibre && !_mapLibreFailed) {
       _moveMapLibreCamera(resort.position, 13);
     } else if (_selectedTab == 2) {
@@ -1626,150 +1797,53 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _scheduleResortViewportUpdate();
   }
 
-  Future<void> _selectSkiZone(_SkiZone zone) async {
-    if (_isRecording || zone.id == _selectedZone.id) return;
+  void _toggleFavoriteResort(String id) {
+    final favorites = Set<String>.of(_favoriteResortIds.value);
+    if (!favorites.add(id)) favorites.remove(id);
+    _favoriteResortIds.value = favorites;
+    unawaited(_persistCurrentAccount());
+  }
+
+  void _openFavoriteWeather(Resort resort) {
+    _selectIndexedResort(resort);
+    setState(() => _selectedHomeSection = _HomeSection.weather);
+    _selectMainTab(0);
+  }
+
+  void _removeSavedWeather() {
     setState(() {
-      _selectedZone = zone;
-      _homeWeatherFuture = _fetchHomeWeather(zone);
-      _mapViewCenter = zone.center;
-      _mapViewZoom = zone.zoom;
-      _mapViewBearing = 0;
-      _selectedMapFeature = null;
-      _selectedMapPolylines = [];
-      _recordingZone = null;
+      _homeWeatherResortId = null;
+      _savedWeatherFuture = null;
+      _savedWeatherRequestedAt = null;
     });
-    await _loadZoneGeoJson(zone);
-    final id = zone.id == 'ischgl'
-        ? _ischglResortId
-        : zone.id == 'sinaia'
-        ? _sinaiaResortId
-        : zone.id;
-    final resort = _resortIndex?.byId(id);
-    if (resort != null) unawaited(_loadTelemetryResort(resort));
-    _scheduleResortViewportUpdate();
-    _publishLiveMapSnapshot();
-    _moveMapLibreCamera(zone.center, zone.zoom);
-    if (_selectedTab == 2 && (!_useMapLibre || _mapLibreFailed)) {
-      _mapController.move(zone.center, zone.zoom);
-    }
-    if (_shouldTrackLocation) unawaited(_ensureLocationTracking());
+    unawaited(_persistCurrentAccount());
   }
 
-  Future<void> _showZoneSelector() async {
-    final selectedZone = await showModalBottomSheet<_SkiZone>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (context) => SafeArea(
-        top: false,
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
-          decoration: const BoxDecoration(
-            color: _obsidian,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
-            border: Border(top: BorderSide(color: _champagne, width: 0.8)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 38,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: _mutedSlate,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 18),
-              const Text(
-                'SELECT RESORT / ZONE',
-                style: TextStyle(
-                  color: _champagne,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.2,
-                ),
-              ),
-              const SizedBox(height: 12),
-              for (final zone in _skiZones)
-                Material(
-                  color: Colors.transparent,
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                    leading: Icon(
-                      zone.id == 'bucharest_test'
-                          ? Icons.my_location
-                          : Icons.terrain,
-                      color: _champagne,
-                    ),
-                    title: Text(
-                      zone.name,
-                      style: const TextStyle(
-                        color: _ivory,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    subtitle: Text(
-                      '${zone.region} · ${zone.description}',
-                      style: const TextStyle(color: _mutedSlate, fontSize: 11),
-                    ),
-                    trailing: zone.id == _selectedZone.id
-                        ? const Icon(Icons.check_circle, color: _champagne)
-                        : null,
-                    onTap: _isRecording
-                        ? null
-                        : () => Navigator.pop(context, zone),
-                  ),
-                ),
-              if (_isRecording)
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: Text(
-                    'Stop the current session before changing zones.',
-                    style: TextStyle(color: _mutedSlate, fontSize: 11),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (selectedZone != null) await _selectSkiZone(selectedZone);
+  void _toggleSavedWeather(Resort resort, Future<WeatherSnapshot> weather) {
+    if (!_accountLoaded || _accountDeletionInProgress || _accountDeletionBusy) {
+      return;
+    }
+    if (_homeWeatherResortId == resort.id) {
+      _removeSavedWeather();
+      return;
+    }
+    setState(() {
+      _homeWeatherResortId = resort.id;
+      _savedWeatherFuture = weather;
+      _savedWeatherRequestedAt = DateTime.now();
+    });
+    unawaited(_persistCurrentAccount());
   }
 
-  String get _mapLibreStyleString {
-    switch (_mapStyleMode) {
-      case MapMode.light:
-        return skiMapLightStyle;
-      case MapMode.satellite:
-        return jsonEncode(<String, Object>{
-          'version': 8,
-          'glyphs':
-              'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-          'sources': <String, Object>{
-            'esri-world-imagery': <String, Object>{
-              'type': 'raster',
-              'tiles': <String>[
-                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-              ],
-              'tileSize': 256,
-              'maxzoom': 23,
-              'attribution': 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-            },
-          },
-          'layers': <Map<String, Object>>[
-            <String, Object>{
-              'id': 'esri-world-imagery-layer',
-              'type': 'raster',
-              'source': 'esri-world-imagery',
-            },
-          ],
-        });
-    }
+  void _openSavedWeather(Resort resort) {
+    setState(() {
+      _weatherSelectedResort = resort;
+      _selectedHomeSection = _HomeSection.weather;
+    });
+    _selectMainTab(0);
   }
+
+  String get _mapLibreStyleString => skiMapStyleString(_mapStyleMode);
 
   void _selectMapStyle(MapMode mode) {
     if (_mapStyleMode == mode) return;
@@ -1988,7 +2062,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             'isLift': feature.isLift,
             'category': _segmentCategory(feature, index)?.name ?? '',
             'color': feature.isLift
-                ? '#FFAD70'
+                ? '#FF7A1A'
                 : '#${_colorForDifficulty(feature.segmentDifficulties[index] ?? feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
             'outline':
                 !feature.isLift &&
@@ -1996,7 +2070,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                           feature.segmentDifficulties[index] ??
                               feature.difficulty,
                         ) ==
-                        _obsidian
+                        skiMapHardColor
                 ? '#F6F8FB'
                 : '#101520',
           },
@@ -2237,6 +2311,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             color: _ivory,
             fontSize: 26,
             fontWeight: FontWeight.bold,
+            fontFamily: spaceFontFamily,
           ),
         ),
         textDirection: TextDirection.ltr,
@@ -2287,7 +2362,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'properties': const <String, dynamic>{
           'kind': 'route-start',
           'label': 'START',
-          'color': '#FFAD70',
+          'color': '#FF7A1A',
         },
         'geometry': {
           'type': 'Point',
@@ -2466,7 +2541,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             15,
             8,
           ],
-          circleColor: '#FFAD70',
+          circleColor: '#FF7A1A',
           circleStrokeColor: '#FFFFFF',
           circleStrokeWidth: 1.5,
         ),
@@ -2488,11 +2563,32 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       await controller.addLineLayer(
         'ski-source',
+        'ski-pistes-glow',
+        maplibre.LineLayerProperties(
+          lineColor: const ['get', 'color'],
+          lineWidth: skiPisteGlowWidth,
+          lineOpacity: skiMapOpacityExpression(
+            _selectedSkiCategory.value,
+            skiPisteGlowOpacity,
+          ),
+        ),
+        filter: const [
+          '==',
+          ['get', 'isLift'],
+          false,
+        ],
+        enableInteraction: false,
+      );
+      await controller.addLineLayer(
+        'ski-source',
         'ski-pistes-outline',
         maplibre.LineLayerProperties(
           lineColor: const ['get', 'outline'],
-          lineWidth: 5.2,
-          lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 0.8),
+          lineWidth: skiPisteOutlineWidth,
+          lineOpacity: skiMapOpacityExpression(
+            _selectedSkiCategory.value,
+            skiPisteOutlineOpacity,
+          ),
         ),
         filter: const [
           '==',
@@ -2506,10 +2602,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'ski-pistes',
         maplibre.LineLayerProperties(
           lineColor: const ['get', 'color'],
-          lineWidth: 3.2,
+          lineWidth: skiPisteLineWidth,
           lineOpacity: skiMapOpacityExpression(
             _selectedSkiCategory.value,
-            0.94,
+            skiPisteLineOpacity,
           ),
         ),
         filter: const [
@@ -2522,10 +2618,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'ski-source',
         'ski-lifts',
         maplibre.LineLayerProperties(
-          lineColor: '#C77626',
-          lineWidth: 3,
+          lineColor: skiMapLiftColor,
+          lineWidth: skiMapLiftWidth,
           lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 1),
-          lineDasharray: const [2, 2],
+          lineDasharray: skiMapLiftDash,
         ),
         filter: const [
           '==',
@@ -2537,7 +2633,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'highlight-source',
         'selected-piste',
         maplibre.LineLayerProperties(
-          lineColor: '#FFAD70',
+          lineColor: '#FF7A1A',
           lineWidth: 7,
           lineOpacity: skiMapOpacityExpression(_selectedSkiCategory.value, 1),
         ),
@@ -2562,7 +2658,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'track-source',
         'recorded-track',
         const maplibre.LineLayerProperties(
-          lineColor: '#FFAD70',
+          lineColor: '#FF7A1A',
           lineWidth: 4,
           lineOpacity: 0.95,
         ),
@@ -2577,7 +2673,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           textField: '›',
           textFont: ['Noto Sans Regular'],
           textSize: 17,
-          textColor: '#FFAD70',
+          textColor: '#FF7A1A',
           textHaloColor: '#10151C',
           textHaloWidth: 1.5,
           textRotationAlignment: 'map',
@@ -2806,8 +2902,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _mapCategoryUpdatePending = false;
         final selected = _selectedSkiCategory.value;
         for (final (layer, opacity) in [
-          ('ski-pistes-outline', 0.8),
-          ('ski-pistes', 0.94),
+          ('ski-pistes-glow', skiPisteGlowOpacity),
+          ('ski-pistes-outline', skiPisteOutlineOpacity),
+          ('ski-pistes', skiPisteLineOpacity),
           ('ski-lifts', 1.0),
           ('selected-piste', 1.0),
         ]) {
@@ -3100,7 +3197,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _recordingWeather = null;
     if (initialResort != null) {
       _considerRecordingResort(initialResort);
-      unawaited(_loadTelemetryResort(initialResort));
+      _telemetrySelection.followGps(initialResort);
+      _syncTelemetryResort(retryNow: true);
     }
     _publishLiveMapSnapshot();
 
@@ -3509,17 +3607,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     if (!assessment.accepted) return;
 
+    _updateGpsResort(point);
     final nearbyResort = _resortIndex?.nearest(point);
-    if (nearbyResort != null) {
-      if (_telemetryResortId != nearbyResort.id ||
-          (_telemetryMapError != null &&
-              _telemetryRetryAfter != null &&
-              DateTime.now().isAfter(_telemetryRetryAfter!))) {
-        unawaited(_loadTelemetryResort(nearbyResort));
-      }
-    } else if (_resortIndex != null && _telemetryResortId != null) {
-      _telemetryResortId = null;
-      setState(_clearTelemetryPistes);
+    if (_resortIndex != null) {
+      _telemetrySelection.observeGps(nearbyResort);
+      _syncTelemetryResort();
     }
 
     final recordSample =
@@ -3768,7 +3860,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'Calling FirebaseAuth.signOut after account save; '
         'signedIn=${FirebaseAuth.instance.currentUser != null}.',
       );
-      await FirebaseAuth.instance.signOut();
+      await GoogleAuthService.signOut();
     } on FirebaseAuthException catch (error) {
       debugPrint('Sign out failed (${error.code}): ${error.message}');
       if (mounted) {
@@ -3786,7 +3878,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Widget _buildAccountTab() {
     final season = _currentSeasonSummary();
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 24, 20, 112),
+      padding: const EdgeInsets.fromLTRB(20, 24, 20, 140),
       children: [
         const Text(
           'ME',
@@ -3873,7 +3965,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 ),
               ),
               subtitle: Text(
-                widget.user.email ?? '',
+                '${widget.user.email ?? ''}\n${KrvrRank.forCount(_qualifyingActivityCount).label}',
                 style: const TextStyle(color: _mutedSlate),
               ),
               trailing: const Icon(Icons.chevron_right, color: _champagne),
@@ -3894,33 +3986,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             color: Colors.transparent,
             borderRadius: BorderRadius.circular(20),
             clipBehavior: Clip.antiAlias,
-            child: Column(
-              children: [
-                ListTile(
-                  leading: const Icon(
-                    Icons.manage_accounts_outlined,
-                    color: _champagne,
-                  ),
-                  title: const Text(
-                    'Profile and settings',
-                    style: TextStyle(color: _ivory),
-                  ),
-                  trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
-                  onTap: _accountDeletionInProgress || _accountDeletionBusy
-                      ? null
-                      : _showMyAccount,
-                ),
-                Divider(height: 1, color: Colors.white.withValues(alpha: 0.07)),
-                ListTile(
-                  leading: const Icon(Icons.logout, color: _mutedSlate),
-                  title: const Text(
-                    'Sign out',
-                    style: TextStyle(color: _ivory),
-                  ),
-                  trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
-                  onTap: _accountDeletionBusy ? null : _signOut,
-                ),
-              ],
+            child: ListTile(
+              leading: const Icon(Icons.logout, color: _mutedSlate),
+              title: const Text('Sign out', style: TextStyle(color: _ivory)),
+              trailing: const Icon(Icons.chevron_right, color: _mutedSlate),
+              onTap: _accountDeletionBusy ? null : _signOut,
             ),
           ),
         ),
@@ -4141,11 +4211,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreStyleReady = false;
     _mapLibreSourceIds.clear();
     _selectedSkiCategory.dispose();
+    _favoriteResortIds.dispose();
     _liveMapSnapshot.dispose();
     _navigationPlanNotifier.dispose();
     _friendMarkersNotifier.dispose();
     _cloudSyncStatusNotifier.dispose();
     _batteryPercentNotifier.dispose();
+    _updateController.dispose();
     super.dispose();
   }
 
@@ -4171,7 +4243,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return resort == null ? session : session.withResort(resort);
   }
 
-  void _showSessionDetail(_SkiSession session) {
+  void _showSessionDetail(_SkiSession session, {bool allowDelete = true}) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -4179,13 +4251,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       builder: (context) => _SessionDetailSheet(
         session: session,
         onDelete: () => _deleteSession(session),
+        allowDelete: allowDelete,
       ),
     );
   }
 
   void _deleteSession(_SkiSession session) {
     setState(() {
-      _sessions.removeWhere((savedSession) => identical(savedSession, session));
+      _sessions.removeWhere(
+        (savedSession) =>
+            savedSession.completedAt.isAtSameMomentAs(session.completedAt),
+      );
       _personalRecords = _PersonalRecords.empty;
       _refreshAccountAggregates();
     });
@@ -4193,6 +4269,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Future<_AccountProfile> _editAccountProfile() async {
+    await _accountLoadFuture;
+    if (!mounted) {
+      return _AccountProfile(
+        username: _profileUsername,
+        avatarIndex: _profileAvatarIndex,
+        photoBytes: _profilePhotoBytes,
+        birthDate: _profileBirthDate,
+      );
+    }
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -4201,6 +4286,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         username: _profileUsername,
         avatarIndex: _profileAvatarIndex,
         photoBytes: _profilePhotoBytes,
+        birthDate: _profileBirthDate,
         onSave: _saveAccountProfile,
       ),
     );
@@ -4208,11 +4294,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       username: _profileUsername,
       avatarIndex: _profileAvatarIndex,
       photoBytes: _profilePhotoBytes,
+      birthDate: _profileBirthDate,
     );
   }
 
   Future<void> _checkForUpdates({bool manual = false}) async {
     if (!mounted) return;
+    if (_updateController.isDownloading) {
+      if (manual) {
+        await _showUpdateDialog(
+          _updateController.release!,
+          _updateController.currentVersion!,
+        );
+      }
+      return;
+    }
     if (_isCheckingForUpdates) {
       if (manual) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -4300,18 +4396,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             (status == GitHubUpdateStatus.incompatibleBuild &&
                 _isAppInForeground)) {
           final message = switch (status) {
-            GitHubUpdateStatus.noRelease => 'No published GitHub release found.',
+            GitHubUpdateStatus.noRelease =>
+              'No published GitHub release found.',
             GitHubUpdateStatus.upToDate =>
               'You are up to date (v${packageInfo.version}+${packageInfo.buildNumber}).',
-            GitHubUpdateStatus.incompatibleBuild =>
-              'The newer release has an incompatible build number and cannot update this installation.',
+            GitHubUpdateStatus.incompatibleBuild => 'The newer release has an incompatible build number and cannot update this installation.',
             GitHubUpdateStatus.available => throw StateError(
               'An available update must be shown in the update dialog.',
             ),
           };
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(message)),
-          );
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(message)));
         }
         return;
       }
@@ -4348,7 +4443,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (manual && mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text('Update check failed: $error')));
+        ).showSnackBar(SnackBar(content: Text(
+          error is GitHubUpdateException
+              ? error.message
+              : 'Could not check for updates. Please try again.',
+        )));
       }
     } finally {
       _isCheckingForUpdates = false;
@@ -4360,17 +4459,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     String currentVersion,
   ) async {
     if (!mounted || _isUpdateDialogShowing) return;
+    _updateController.prepare(release, currentVersion);
     _isUpdateDialogShowing = true;
     try {
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (context) => GitHubUpdateDialog(
+        builder: (dialogContext) => GitHubUpdateDialog(
           release: release,
           currentVersion: currentVersion,
-          canInstall: !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
-          onInstall: (onProgress) =>
-              _downloadAndInstallRelease(release, onProgress: onProgress),
+          canInstall:
+              !kIsWeb && defaultTargetPlatform == TargetPlatform.android,
+          controller: _updateController,
+          onInstall: (onProgress) async {
+            try {
+              await _downloadAndInstallRelease(release, onProgress: onProgress);
+              if (mounted && !_isUpdateDialogShowing) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text(
+                    'Android installer opened. Confirm installation to finish updating.',
+                  )),
+                );
+              }
+            } on Object catch (error) {
+              if (mounted && !_isUpdateDialogShowing) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(
+                    error is GitHubUpdateException
+                        ? error.message
+                        : 'Update failed. Open My Account to try again.',
+                  )),
+                );
+              }
+              rethrow;
+            }
+          },
         ),
       );
     } finally {
@@ -4412,11 +4535,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             username: _profileUsername,
             avatarIndex: _profileAvatarIndex,
             photoBytes: _profilePhotoBytes,
+            birthDate: _profileBirthDate,
           ),
           cloudSyncStatus: _cloudSyncStatusNotifier,
           onEditProfile: _editAccountProfile,
           onCheckForUpdates: () => _checkForUpdates(manual: true),
+          updateController: _updateController,
           onSignOut: _signOut,
+          qualifyingActivities: _qualifyingActivityCount,
         ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) =>
             FadeTransition(
@@ -4443,6 +4569,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     String username,
     int avatarIndex,
     Uint8List? photoBytes,
+    DateTime? birthDate,
   ) async {
     await _accountLoadFuture;
     final cleanedUsername = username.trim();
@@ -4452,33 +4579,71 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _profileUsername = cleanedUsername;
       _profileAvatarIndex = avatarIndex;
       _profilePhotoBytes = photoBytes;
+      _profileBirthDate = birthDate;
       _refreshAccountAggregates();
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
     await _persistCurrentAccount();
   }
 
-  void _showFriendDetails(_Friend friend) {
+  void _showFriendDetails(_Friend friend) =>
+      _showFriendDetailsByUid(friend.uid);
+
+  void _showFriendDetailsByUid(String uid) {
+    final entry = _buildDailyLeaderboard()
+        .where((item) => item.uid == uid)
+        .firstOrNull;
+    if (entry == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('This person is no longer on your friends list.'),
+        ),
+      );
+      return;
+    }
+    final friend = _liveFriendWithUid(uid);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (context) => _FriendDetailsSheet(
+        entry: entry,
         friend: friend,
         onRemove: () {
           Navigator.of(context).pop();
-          _removeFriend(friend.uid);
+          _removeFriend(uid);
         },
-        onCenter: () {
-          Navigator.of(context).pop();
-          _centerOnFriend(friend);
-        },
-        onNavigate: () {
-          Navigator.of(context).pop();
-          _navigateToFriend(friend);
-        },
+        onCenter: friend == null
+            ? null
+            : () {
+                Navigator.of(context).pop();
+                _useFriendLocation(uid, navigate: false);
+              },
+        onNavigate: friend == null
+            ? null
+            : () {
+                Navigator.of(context).pop();
+                _useFriendLocation(uid, navigate: true);
+              },
       ),
     );
+  }
+
+  void _useFriendLocation(String uid, {required bool navigate}) {
+    final friend = _friendIds.contains(uid) ? _liveFriendWithUid(uid) : null;
+    if (friend == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('This friend’s location is no longer available.'),
+        ),
+      );
+      return;
+    }
+    if (navigate) {
+      _navigateToFriend(friend);
+    } else {
+      _centerOnFriend(friend);
+    }
   }
 
   void _centerOnFriend(_Friend friend) {
@@ -4828,66 +4993,47 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _navigationPlanNotifier.value = null;
   }
 
-  void _showAddFriendDialog() {
-    showDialog<void>(
+  Future<void> _showAddFriendDialog() async {
+    final sent = await showDialog<bool>(
       context: context,
-      builder: (context) => _AddFriendDialog(onAdd: _addFriend),
+      builder: (context) => AddFriendDialog(
+        onSearch: _findFriend,
+        onSendInvite: _addFriend,
+        avatarBuilder: (context, result) => _AlpineAvatar(
+          username: result.username,
+          avatarIndex: result.avatarIndex,
+          photoBytes: _decodePhotoBytes(
+            _friendPhotos[result.uid]?['photoBytes'],
+          ),
+          size: 52,
+        ),
+      ),
     );
+    if (sent == true && mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Friend invite sent.')));
+    }
   }
 
-  Future<bool> _addFriend(String username) async {
+  Future<FriendSearchResult?> _findFriend(String username) async {
     final cleanedName = username.trim();
-    if (cleanedName.length < 2) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Enter a username with at least 2 characters.'),
-        ),
-      );
-      return false;
-    }
     if (cleanedName.toLowerCase() == _profileUsername.toLowerCase()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('You cannot add your own account.')),
-      );
-      return false;
+      throw StateError('You cannot add your own account.');
     }
+    final result = await _repository.findUserProfile(cleanedName);
+    if (result?.uid == widget.user.uid) {
+      throw StateError('You cannot invite your own account.');
+    }
+    return result;
+  }
 
-    try {
-      final friendUid = await _repository.findUserId(cleanedName);
-      if (!mounted) return false;
-      if (friendUid == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No account found with that username.')),
-        );
-        return false;
-      }
-      if (friendUid == widget.user.uid) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('You cannot invite your own account.')),
-        );
-        return false;
-      }
-      await _repository.sendFriendInvite(
+  Future<void> _addFriend(FriendSearchResult result) =>
+      _repository.sendFriendInvite(
         senderUid: widget.user.uid,
-        recipientUid: friendUid,
+        recipientUid: result.uid,
         senderName: _profileUsername,
         senderEmail: widget.user.email,
       );
-      if (!mounted) return false;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Friend invite sent.')));
-      return true;
-    } on StateError catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
-      }
-      return false;
-    } on FirebaseException catch (error) {
-      _reportCloudError('add friend', error);
-      return false;
-    }
-  }
 
   Future<void> _respondToFriendInvite(
     FriendInvite invite, {
@@ -4952,12 +5098,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       builder: (context, live, child) => TelemetryDashboard(
         isRecording: _isRecording,
         isPaused: _isSessionPaused,
+        isSatellite: _mapStyleMode == MapMode.satellite,
         routeMap: TelemetryRouteMap(
           position: live.position,
-          fallbackCenter: _selectedZone.center,
+          fallbackCenter: _telemetrySelection.active?.position,
+          resortId: _telemetrySelection.active?.id,
+          preferResortCenter: _telemetrySelection.manuallySelected,
+          focusRevision: _telemetrySelection.focusRevision,
           trackSegments: live.trackSegments,
           trackRevision: live.trackRevision,
           features: _telemetryFeatures,
+          mapMode: _mapStyleMode,
+          is3DEnabled: _is3DEnabled,
         ),
         mapDataError: _telemetryMapError,
         speedKmh: _currentSpeedKmh,
@@ -5101,6 +5253,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _isRecording ? _maxSpeedKmh : 0,
     );
     final latestSession = _sessions.isEmpty ? null : _sessions.first;
+    final savedResort = _savedWeatherResort;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
@@ -5115,109 +5268,161 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
         ),
         const SizedBox(height: 4),
-        Text(
-          _selectedZone.name,
-          style: const TextStyle(color: _mutedSlate, fontSize: 12),
-        ),
-        const SizedBox(height: 16),
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Color(0xD9233862), Color(0xC9141B32), Color(0xD90C1020)],
-              stops: [0, 0.48, 1],
-            ),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+        if (_gpsResort != null)
+          Text(
+            _gpsResort!.name,
+            style: const TextStyle(color: _mutedSlate, fontSize: 12),
           ),
-          child: FutureBuilder<WeatherSnapshot>(
-            future: _homeWeatherFuture,
-            builder: (context, snapshot) {
-              if (snapshot.hasError) {
-                return Row(
-                  children: [
-                    const Icon(Icons.cloud_off_outlined, color: _mutedSlate),
-                    const SizedBox(width: 10),
-                    const Expanded(
-                      child: Text(
-                        'Mountain weather unavailable',
-                        style: TextStyle(color: _ivory),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Retry weather',
-                      onPressed: () => setState(
-                        () => _homeWeatherFuture = _fetchHomeWeather(
-                          _selectedZone,
+        if (_gpsResort != null) ...[
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xD9233862),
+                  Color(0xC9141B32),
+                  Color(0xD90C1020),
+                ],
+                stops: [0, 0.48, 1],
+              ),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+            ),
+            child: FutureBuilder<WeatherSnapshot>(
+              future: _homeWeatherFuture,
+              builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Row(
+                    children: [
+                      const Icon(Icons.cloud_off_outlined, color: _mutedSlate),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'Mountain weather unavailable',
+                          style: TextStyle(color: _ivory),
                         ),
                       ),
-                      icon: const Icon(Icons.refresh, color: _champagne),
-                    ),
-                  ],
-                );
-              }
-              final weather = snapshot.data;
-              return Row(
-                children: [
-                  const Icon(Icons.terrain, color: _champagne, size: 23),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'MOUNTAIN CONDITIONS · ${_selectedZone.weatherLocation}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: _mutedSlate,
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.65,
+                      IconButton(
+                        tooltip: 'Retry weather',
+                        onPressed: () => setState(
+                          () => _homeWeatherFuture = _fetchHomeWeather(
+                            _zoneForResort(_gpsResort!),
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        if (weather == null)
-                          const SizedBox(
-                            height: 24,
-                            width: 24,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: _champagne,
-                            ),
-                          )
-                        else
+                        icon: const Icon(Icons.refresh, color: _champagne),
+                      ),
+                    ],
+                  );
+                }
+                final weather = snapshot.data;
+                return Row(
+                  children: [
+                    const Icon(Icons.terrain, color: _champagne, size: 23),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Text(
-                            '${weather.condition}  ·  ${weather.snowDepth == null ? '—' : '${(weather.snowDepth! * 100).round()} cm snow'}',
+                            'MOUNTAIN CONDITIONS · ${_gpsResort?.country ?? ''}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              color: _ivory,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
+                              color: _mutedSlate,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.65,
                             ),
                           ),
-                      ],
+                          const SizedBox(height: 8),
+                          if (weather == null)
+                            const SizedBox(
+                              height: 24,
+                              width: 24,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: _champagne,
+                              ),
+                            )
+                          else
+                            Text(
+                              '${weather.condition}  ·  ${weather.snowDepth == null ? '—' : '${(weather.snowDepth! * 100).round()} cm snow'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: _ivory,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      weather?.temperature == null
+                          ? '—°'
+                          : '${weather!.temperature!.round()}°',
+                      style: const TextStyle(
+                        color: _ivory,
+                        fontSize: 34,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+        if (_homeWeatherResortId != null) ...[
+          const SizedBox(height: 16),
+          if (savedResort != null)
+            HomeWeatherCard(
+              resort: savedResort,
+              weather: _savedWeatherFuture,
+              onOpen: () => _openSavedWeather(savedResort),
+              onRetry: () => setState(() => _requestSavedWeather(savedResort)),
+            )
+          else
+            _LuxurySurface(
+              borderRadius: BorderRadius.circular(20),
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                children: [
+                  const Icon(Icons.push_pin_outlined, color: _champagne),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      _resortIndex == null && _resortIndexError == null
+                          ? 'Loading saved resort…'
+                          : 'Saved resort unavailable',
+                      style: const TextStyle(color: _ivory),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Text(
-                    weather?.temperature == null
-                        ? '—°'
-                        : '${weather!.temperature!.round()}°',
-                    style: const TextStyle(
-                      color: _ivory,
-                      fontSize: 34,
-                      fontWeight: FontWeight.w300,
+                  if (_resortIndexError != null)
+                    IconButton(
+                      tooltip: 'Retry resort index',
+                      onPressed: () async {
+                        await _loadResortIndex();
+                        if (mounted) _ensureSavedWeather();
+                      },
+                      icon: const Icon(Icons.refresh, color: _champagne),
                     ),
+                  IconButton(
+                    tooltip: 'Remove saved weather',
+                    onPressed: _accountDeletionInProgress || _accountDeletionBusy
+                        ? null
+                        : _removeSavedWeather,
+                    icon: const Icon(Icons.close, color: _mutedSlate),
                   ),
                 ],
-              );
-            },
-          ),
-        ),
+              ),
+            ),
+        ],
         const SizedBox(height: 14),
         _LuxuryScaleButton(
           onTap: _startSessionFromHome,
@@ -5342,15 +5547,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Widget _buildFriendsTab() {
     final leaderboard = _buildDailyLeaderboard();
-    final friendIds = _friendIds.toList()
-      ..sort((first, second) {
-        final firstName = _friendProfiles[first]?['username'];
-        final secondName = _friendProfiles[second]?['username'];
-        return (firstName is String ? firstName : first).compareTo(
-          secondName is String ? secondName : second,
-        );
-      });
-
     return CustomScrollView(
       slivers: [
         SliverPadding(
@@ -5385,7 +5581,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       icon: Icons.person_add_alt_1,
                       label: 'Add Friend',
                       active: true,
-                      onTap: _showAddFriendDialog,
+                      onTap: () => unawaited(_showAddFriendDialog()),
                     ),
                   ],
                 ),
@@ -5393,57 +5589,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 _buildPendingInvitesSection(),
                 const SizedBox(height: 10),
                 _buildLiveLocationSharingCard(),
-                const SizedBox(height: 18),
-                const Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'YOUR FRIENDS',
-                        style: TextStyle(
-                          color: _ivory,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.9,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      'LIVE STATUS',
-                      style: TextStyle(
-                        color: _mutedSlate,
-                        fontSize: 9,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.8,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
               ],
             ),
           ),
-        ),
-        SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          sliver: friendIds.isEmpty
-              ? SliverToBoxAdapter(
-                  child: _LuxurySurface(
-                    padding: const EdgeInsets.all(18),
-                    child: const Text(
-                      'Add friends to see their live-sharing status and mountain activity here.',
-                      style: TextStyle(
-                        color: _mutedSlate,
-                        fontSize: 12,
-                        height: 1.5,
-                      ),
-                    ),
-                  ),
-                )
-              : SliverList.builder(
-                  itemCount: friendIds.length,
-                  itemBuilder: (context, index) =>
-                      _buildFriendStatusCard(friendIds[index]),
-                ),
         ),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 22, 16, 0),
@@ -5493,6 +5641,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     child: _LeaderboardCard(
                       entry: leaderboard[index],
                       rank: index + 1,
+                      friend: _liveFriendWithUid(leaderboard[index].uid),
+                      onTap: () =>
+                          _showFriendDetailsByUid(leaderboard[index].uid),
                     ),
                   ),
                 ),
@@ -5859,84 +6010,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
-  Widget _buildFriendStatusCard(String uid) {
-    final profile = _friendProfiles[uid];
-    final rawUsername = profile?['username'];
-    final username = rawUsername is String && rawUsername.isNotEmpty
-        ? rawUsername
-        : 'Mountain friend';
-    final friend = _liveFriendWithUid(uid);
-    final status = _friendLocationStatus(friend);
-    final card = _LuxurySurface(
-      borderRadius: BorderRadius.circular(18),
-      padding: const EdgeInsets.all(13),
-      child: Row(
-        children: [
-          _AlpineAvatar(
-            username: username,
-            avatarIndex: _jsonInt(profile?['avatarIndex']),
-            photoBytes: null,
-            size: 44,
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  username,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: _ivory,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  status,
-                  style: TextStyle(
-                    color: friend == null
-                        ? _mutedSlate
-                        : friend.isLive
-                        ? _alpineBlue
-                        : _champagne,
-                    fontSize: 9,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Icon(
-            friend == null
-                ? Icons.location_off_outlined
-                : friend.isLive
-                ? Icons.my_location
-                : Icons.history,
-            color: friend == null
-                ? _mutedSlate
-                : friend.isLive
-                ? _alpineBlue
-                : _champagne,
-            size: 18,
-          ),
-        ],
-      ),
-    );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: friend == null
-          ? card
-          : _LuxuryScaleButton(
-              onTap: () => _centerOnFriend(friend),
-              child: card,
-            ),
-    );
-  }
-
   _Friend? _liveFriendWithUid(String uid) {
     for (final friend in _friends) {
       if (friend.uid == uid) return friend;
@@ -6187,10 +6260,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               top: 12,
               left: 16,
               right: 16,
-              child: ResortSearch(
-                index: _resortIndex,
-                error: _resortIndexError,
-                onSelected: _selectIndexedResort,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ResortSearch(
+                      index: _resortIndex,
+                      error: _resortIndexError,
+                      onSelected: _selectIndexedResort,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FavoriteResortsButton(
+                    index: _resortIndex,
+                    currentResort: _selectedIndexedResort ?? _gpsResort,
+                    favoriteIds: _favoriteResortIds,
+                    enabled:
+                        _accountLoaded &&
+                        !_accountDeletionInProgress &&
+                        !_accountDeletionBusy,
+                    onToggle: _toggleFavoriteResort,
+                    onOpenMap: _selectIndexedResort,
+                    onOpenWeather: _openFavoriteWeather,
+                  ),
+                ],
               ),
             ),
             Positioned(
@@ -6341,6 +6433,37 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  void _selectMainTab(int index) {
+    if (_accountDeletionInProgress || _accountDeletionBusy) return;
+    if (index == _selectedTab) return;
+    unawaited(HapticFeedback.selectionClick());
+    if (index == 2) {
+      _prepareMapEntry();
+    } else if (_selectedTab == 2) {
+      _resortViewportGeneration++;
+      _resortViewportTimer?.cancel();
+      _cancelMapEntryCentering();
+      _pendingFriendFocus = null;
+      _mapLibreStyleReady = false;
+      _mapLibreController = null;
+      _mapLibreLoadTimeout?.cancel();
+      _mapLibreLiveUpdateTimer?.cancel();
+    }
+    setState(() => _selectedTab = index);
+    if (index == 0 && _selectedHomeSection == _HomeSection.home) {
+      _refreshHomeWeather();
+    }
+    if (_shouldTrackLocation) {
+      if (index == 2 && !_hasRecentGpsFix) {
+        unawaited(_centerMapOnEntry());
+      } else {
+        unawaited(_ensureLocationTracking());
+      }
+    } else {
+      _stopLocationTracking();
+    }
+  }
+
   Widget _buildHomeTab() => Column(
     children: [
       Padding(
@@ -6375,6 +6498,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             elevationM: _selectedZone.weatherElevationM,
             resortIndex: _resortIndex,
             resortIndexError: _resortIndexError,
+            initialResort: _weatherSelectedResort,
+            onResortSelected: (resort) =>
+                setState(() => _weatherSelectedResort = resort),
+            homeResortId: _homeWeatherResortId,
+            onToggleHome: _toggleSavedWeather,
+            homePinEnabled:
+                _accountLoaded &&
+                !_accountDeletionInProgress &&
+                !_accountDeletionBusy,
           ),
           _HomeSection.me => _buildAccountTab(),
         },
@@ -6410,8 +6542,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         runs: session.runs,
                         downhillSeconds: session.downhillSeconds,
                         movingSeconds: session.movingSeconds,
+                        elapsedSeconds:
+                            session.startedAt == null ||
+                                session.completedAt.isBefore(session.startedAt!)
+                            ? null
+                            : session.completedAt
+                                  .difference(session.startedAt!)
+                                  .inSeconds,
                         weather: session.weather,
-                        onDetails: () => _showSessionDetail(session),
+                        onDetails: () =>
+                            _showSessionDetail(session, allowDelete: false),
+                        onDelete: () => _deleteSession(session),
                       ),
                     )
                     .toList(),
@@ -6464,45 +6605,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             ),
           ),
         ),
-        title: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: _showZoneSelector,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisAlignment: MainAxisAlignment.center,
+        title: const Text.rich(
+          TextSpan(
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w900,
+              letterSpacing: 1.5,
+              color: _ivory,
+            ),
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      _selectedZone.name.toUpperCase(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.9,
-                        color: _ivory,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  const Icon(
-                    Icons.keyboard_arrow_down,
-                    color: _champagne,
-                    size: 18,
-                  ),
-                ],
+              TextSpan(
+                text: 'K',
+                style: TextStyle(color: _champagne),
               ),
-              Text(
-                _osmStatus,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11, color: _mutedSlate),
-              ),
+              TextSpan(text: 'rvr'),
             ],
           ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
         actions: [
           Padding(
@@ -6561,62 +6681,33 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
         ],
       ),
-      bottomNavigationBar: _FloatingPillNavigationBar(
-        selectedIndex: _selectedTab,
-        destinations: const [
-          _PillNavItem(
-            icon: Icons.home_outlined,
-            selectedIcon: Icons.home_outlined,
-            label: 'Home',
-          ),
-          _PillNavItem(
-            icon: Icons.speed_outlined,
-            selectedIcon: Icons.speed_outlined,
-            label: 'Telemetry',
-          ),
-          _PillNavItem(
-            icon: Icons.map_outlined,
-            selectedIcon: Icons.map_outlined,
-            label: 'Map',
-          ),
-          _PillNavItem(
-            icon: Icons.history_outlined,
-            selectedIcon: Icons.history_outlined,
-            label: 'History',
-          ),
-        ],
-        onSelected: (index) {
-          if (_accountDeletionInProgress || _accountDeletionBusy) return;
-          if (index == _selectedTab) return;
-          unawaited(HapticFeedback.selectionClick());
-          if (index == 2) {
-            _prepareMapEntry();
-          } else if (_selectedTab == 2) {
-            _resortViewportGeneration++;
-            _resortViewportTimer?.cancel();
-            _cancelMapEntryCentering();
-            _pendingFriendFocus = null;
-            _mapLibreStyleReady = false;
-            _mapLibreController = null;
-            _mapLibreLoadTimeout?.cancel();
-            _mapLibreLiveUpdateTimer?.cancel();
-          }
-          setState(() {
-            _selectedTab = index;
-          });
-          if (index == 0 && _selectedHomeSection == _HomeSection.home) {
-            _refreshHomeWeather();
-          }
-          if (_shouldTrackLocation) {
-            if (index == 2 && !_hasRecentGpsFix) {
-              unawaited(_centerMapOnEntry());
-            } else {
-              unawaited(_ensureLocationTracking());
-            }
-          } else {
-            _stopLocationTracking();
-          }
-        },
+      bottomNavigationBar: RepaintBoundary(
+        child: _FloatingPillNavigationBar(
+          selectedIndex: _selectedTab,
+          destinations: const [
+            _PillNavItem(
+              icon: Icons.home_outlined,
+              selectedIcon: Icons.home_outlined,
+              label: 'Home',
+            ),
+            _PillNavItem(
+              icon: Icons.speed_outlined,
+              selectedIcon: Icons.speed_outlined,
+              label: 'Telemetry',
+            ),
+            _PillNavItem(
+              icon: Icons.map_outlined,
+              selectedIcon: Icons.map_outlined,
+              label: 'Map',
+            ),
+            _PillNavItem(
+              icon: Icons.history_outlined,
+              selectedIcon: Icons.history_outlined,
+              label: 'History',
+            ),
+          ],
+          onSelected: _selectMainTab,
+        ),
       ),
     );
   }
@@ -6635,11 +6726,7 @@ class _FloatingPillNavigationBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = switch (selectedIndex) {
-      0 || 2 => SpacePalette.blue,
-      1 => SpacePalette.red,
-      _ => SpacePalette.orange,
-    };
+    const accent = SpacePalette.orange;
     return SafeArea(
       top: false,
       minimum: const EdgeInsets.only(bottom: 7),
@@ -6648,7 +6735,7 @@ class _FloatingPillNavigationBar extends StatelessWidget {
         child: ClipRRect(
           borderRadius: BorderRadius.circular(36),
           child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            filter: ui.ImageFilter.blur(sigmaX: 6, sigmaY: 6),
             child: Container(
               height: 74,
               decoration: BoxDecoration(
@@ -7049,104 +7136,139 @@ class _FriendMapMarker extends StatelessWidget {
 }
 
 class _LeaderboardCard extends StatelessWidget {
-  final _LeaderboardEntry entry;
+  final FriendLeaderboardEntry entry;
   final int rank;
+  final _Friend? friend;
+  final VoidCallback onTap;
 
-  const _LeaderboardCard({required this.entry, required this.rank});
+  const _LeaderboardCard({
+    required this.entry,
+    required this.rank,
+    required this.friend,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
     final isPodium = rank <= 3;
     final rankColor = isPodium ? _champagne : _mutedSlate;
-    return _LuxurySurface(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-      borderRadius: BorderRadius.circular(17),
-      accent: entry.isCurrentUser || isPodium ? _champagne : null,
-      child: Row(
-        children: [
-          SizedBox(
-            width: 27,
-            child: Text(
-              rank.toString().padLeft(2, '0'),
-              style: TextStyle(
-                color: rankColor,
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
-          _AlpineAvatar(
-            username: entry.username,
-            avatarIndex: entry.avatarIndex,
-            photoBytes: entry.photoBytes,
-            size: 42,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  entry.username,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: _ivory,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  entry.isCurrentUser ? 'YOU · TODAY' : 'ISCHGL · TODAY',
-                  style: const TextStyle(
-                    color: _mutedSlate,
-                    fontSize: 8,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.7,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
+    return Semantics(
+      button: true,
+      label: 'View ${entry.username}, ${_friendLocationStatus(friend)}',
+      child: _LuxuryScaleButton(
+        onTap: onTap,
+        child: _LuxurySurface(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          borderRadius: BorderRadius.circular(17),
+          accent: isPodium ? _champagne : null,
+          child: Row(
             children: [
-              Text(
-                '${entry.downhillDistanceKm.toStringAsFixed(1)} km',
-                style: TextStyle(
-                  color: isPodium ? _champagne : _ivory,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w800,
-                  fontFeatures: const [FontFeature.tabularFigures()],
+              SizedBox(
+                width: 27,
+                child: Text(
+                  rank.toString().padLeft(2, '0'),
+                  style: TextStyle(
+                    color: rankColor,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
-              const SizedBox(height: 3),
-              Text(
-                '${entry.verticalDropM} m  ·  ${entry.maxSpeedKmh.toStringAsFixed(0)} km/h',
-                style: const TextStyle(
-                  color: _mutedSlate,
-                  fontSize: 8,
-                  fontFeatures: [FontFeature.tabularFigures()],
+              _AlpineAvatar(
+                username: entry.username,
+                avatarIndex: entry.avatarIndex,
+                photoBytes: entry.photoBytes,
+                size: 42,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.username,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _ivory,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _friendLocationStatus(friend),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _mutedSlate,
+                        fontSize: 8,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.7,
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              const SizedBox(width: 8),
+              Tooltip(
+                message: _friendLocationStatus(friend),
+                child: Icon(
+                  friend == null
+                      ? Icons.location_off_outlined
+                      : friend!.isLive
+                      ? Icons.my_location
+                      : Icons.history,
+                  color: friend == null
+                      ? _mutedSlate
+                      : friend!.isLive
+                      ? _alpineBlue
+                      : _champagne,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '${entry.downhillDistanceKm.toStringAsFixed(1)} km',
+                    style: TextStyle(
+                      color: isPodium ? _champagne : _ivory,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${entry.verticalDropM} m  ·  ${entry.maxSpeedKmh.toStringAsFixed(0)} km/h',
+                    style: const TextStyle(
+                      color: _mutedSlate,
+                      fontSize: 8,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
 }
 
 class _FriendDetailsSheet extends StatelessWidget {
-  final _Friend friend;
+  final FriendLeaderboardEntry entry;
+  final _Friend? friend;
   final VoidCallback onRemove;
-  final VoidCallback onCenter;
-  final VoidCallback onNavigate;
+  final VoidCallback? onCenter;
+  final VoidCallback? onNavigate;
 
   const _FriendDetailsSheet({
+    required this.entry,
     required this.friend,
     required this.onRemove,
     required this.onCenter,
@@ -7168,9 +7290,9 @@ class _FriendDetailsSheet extends StatelessWidget {
               Row(
                 children: [
                   _AlpineAvatar(
-                    username: friend.username,
-                    avatarIndex: friend.avatarIndex,
-                    photoBytes: friend.photoBytes,
+                    username: entry.username,
+                    avatarIndex: entry.avatarIndex,
+                    photoBytes: entry.photoBytes,
                     size: 58,
                   ),
                   const SizedBox(width: 14),
@@ -7179,7 +7301,7 @@ class _FriendDetailsSheet extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          friend.username,
+                          entry.username,
                           style: const TextStyle(
                             color: _ivory,
                             fontSize: 17,
@@ -7207,19 +7329,19 @@ class _FriendDetailsSheet extends StatelessWidget {
                     child: _FriendDetailMetric(
                       label: 'TODAY',
                       value:
-                          '${friend.downhillDistanceKm.toStringAsFixed(1)} km',
+                          '${entry.downhillDistanceKm.toStringAsFixed(1)} km',
                     ),
                   ),
                   Expanded(
                     child: _FriendDetailMetric(
                       label: 'VERTICAL',
-                      value: '${friend.verticalDropM} m',
+                      value: '${entry.verticalDropM} m',
                     ),
                   ),
                   Expanded(
                     child: _FriendDetailMetric(
                       label: 'ALTITUDE',
-                      value: '${friend.altitudeM} m',
+                      value: friend == null ? '--' : '${friend!.altitudeM} m',
                     ),
                   ),
                 ],
@@ -7227,83 +7349,93 @@ class _FriendDetailsSheet extends StatelessWidget {
               const SizedBox(height: 8),
               _FriendDetailMetric(
                 label: 'MAX SPEED',
-                value: '${friend.maxSpeedKmh.toStringAsFixed(0)} km/h',
+                value: '${entry.maxSpeedKmh.toStringAsFixed(0)} km/h',
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: _LuxuryScaleButton(
-                      onTap: onCenter,
-                      child: Container(
-                        height: 48,
-                        decoration: BoxDecoration(
-                          color: _slatePanel.withValues(alpha: 0.72),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.22),
-                          ),
-                        ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.my_location, size: 18),
-                            SizedBox(width: 7),
-                            Text(
-                              'Center on Friend',
-                              style: TextStyle(
-                                color: _ivory,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 11,
-                              ),
+              if (onCenter != null && onNavigate != null)
+                Row(
+                  children: [
+                    Expanded(
+                      child: _LuxuryScaleButton(
+                        onTap: onCenter!,
+                        child: Container(
+                          height: 48,
+                          decoration: BoxDecoration(
+                            color: _slatePanel.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.22),
                             ),
-                          ],
+                          ),
+                          child: const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.my_location, size: 18),
+                              SizedBox(width: 7),
+                              Text(
+                                'Center on Friend',
+                                style: TextStyle(
+                                  color: _ivory,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _LuxuryScaleButton(
-                      onTap: onNavigate,
-                      child: Container(
-                        height: 48,
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [_champagne, _warmAmber],
-                          ),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.28),
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: _champagne.withValues(alpha: 0.18),
-                              blurRadius: 12,
-                              offset: const Offset(0, 4),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _LuxuryScaleButton(
+                        onTap: onNavigate!,
+                        child: Container(
+                          height: 48,
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [_champagne, _warmAmber],
                             ),
-                          ],
-                        ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.navigation, size: 18, color: _obsidian),
-                            SizedBox(width: 7),
-                            Text(
-                              'Navigate',
-                              style: TextStyle(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.28),
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: _champagne.withValues(alpha: 0.18),
+                                blurRadius: 12,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.navigation,
+                                size: 18,
                                 color: _obsidian,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 12,
                               ),
-                            ),
-                          ],
+                              SizedBox(width: 7),
+                              Text(
+                                'Navigate',
+                                style: TextStyle(
+                                  color: _obsidian,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                )
+              else
+                const Text(
+                  'Location is not currently available.',
+                  style: TextStyle(color: _mutedSlate, fontSize: 11),
+                ),
               const SizedBox(height: 8),
               TextButton.icon(
                 onPressed: onRemove,
@@ -7676,104 +7808,15 @@ class _FriendDetailMetric extends StatelessWidget {
   }
 }
 
-class _AddFriendDialog extends StatefulWidget {
-  final Future<bool> Function(String) onAdd;
-
-  const _AddFriendDialog({required this.onAdd});
-
-  @override
-  State<_AddFriendDialog> createState() => _AddFriendDialogState();
-}
-
-class _AddFriendDialogState extends State<_AddFriendDialog> {
-  final TextEditingController _controller = TextEditingController();
-  bool _isAdding = false;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit(String username) async {
-    if (_isAdding) return;
-    setState(() => _isAdding = true);
-    final added = await widget.onAdd(username);
-    if (!mounted) return;
-    setState(() => _isAdding = false);
-    if (added) Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: _slatePanel,
-      title: const Text('Add a friend', style: TextStyle(color: _ivory)),
-      content: SizedBox(
-        width: 420,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _controller,
-                autofocus: true,
-                onSubmitted: _submit,
-                enabled: !_isAdding,
-                style: const TextStyle(color: _ivory),
-                decoration: InputDecoration(
-                  labelText: 'Enter their username',
-                  labelStyle: const TextStyle(color: _mutedSlate),
-                  prefixIcon: const Icon(Icons.search, color: _alpineBlue),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                      color: Colors.white.withValues(alpha: 0.18),
-                    ),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: const BorderSide(color: _champagne),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Live location is shared only while recording and after you accept each other’s friend requests.',
-                style: TextStyle(color: _mutedSlate, fontSize: 12, height: 1.4),
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _isAdding ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _isAdding ? null : () => _submit(_controller.text),
-          child: _isAdding
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Text('Send invite'),
-        ),
-      ],
-    );
-  }
-}
-
 class _MyAccountScreen extends StatefulWidget {
   final User user;
   final _AccountProfile profile;
   final ValueListenable<_CloudSyncStatus> cloudSyncStatus;
   final Future<_AccountProfile> Function() onEditProfile;
   final Future<void> Function() onCheckForUpdates;
+  final GitHubUpdateController updateController;
   final Future<void> Function() onSignOut;
+  final int qualifyingActivities;
 
   const _MyAccountScreen({
     required this.user,
@@ -7781,7 +7824,9 @@ class _MyAccountScreen extends StatefulWidget {
     required this.cloudSyncStatus,
     required this.onEditProfile,
     required this.onCheckForUpdates,
+    required this.updateController,
     required this.onSignOut,
+    required this.qualifyingActivities,
   });
 
   @override
@@ -7790,6 +7835,7 @@ class _MyAccountScreen extends StatefulWidget {
 
 class _MyAccountScreenState extends State<_MyAccountScreen> {
   late _AccountProfile _profile = widget.profile;
+  KrvrRank get _rank => KrvrRank.forCount(widget.qualifyingActivities);
   final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
 
   Future<void> _editProfile() async {
@@ -7916,14 +7962,49 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            const Text(
-                              'SILVRETTA ARENA RIDER',
-                              style: TextStyle(
-                                color: _mutedSlate,
-                                fontSize: 9,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.7,
-                              ),
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _rank.label.toUpperCase(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: _champagne,
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.7,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                GestureDetector(
+                                  onTap: () => showRankInfoDialog(
+                                    context,
+                                    widget.qualifyingActivities,
+                                  ),
+                                  child: Container(
+                                    width: 18,
+                                    height: 18,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: _mutedSlate,
+                                        width: 1,
+                                      ),
+                                    ),
+                                    child: const Text(
+                                      '?',
+                                      style: TextStyle(
+                                        color: _mutedSlate,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ],
                         ),
@@ -7975,9 +8056,28 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                       ),
                       const SizedBox(height: 14),
                       _AccountDetailRow(
-                        label: 'FIREBASE UID',
-                        value: widget.user.uid,
-                        icon: Icons.fingerprint,
+                        label: 'DATE OF BIRTH',
+                        value: _profile.birthDate == null
+                            ? 'Not set'
+                            : '${MaterialLocalizations.of(context).formatMediumDate(_profile.birthDate!)} · '
+                                  '${ageInYears(_profile.birthDate!, DateTime.now())} years',
+                        icon: Icons.cake_outlined,
+                      ),
+                      const SizedBox(height: 8),
+                      PasswordResetAction(
+                        email: widget.user.email,
+                        supportsPassword: widget.user.providerData.any(
+                          (provider) => provider.providerId == 'password',
+                        ),
+                        sendResetEmail: (email) async {
+                          final auth = FirebaseAuth.instance;
+                          if (auth.currentUser?.uid != widget.user.uid) {
+                            throw FirebaseAuthException(
+                              code: 'user-token-expired',
+                            );
+                          }
+                          await auth.sendPasswordResetEmail(email: email);
+                        },
                       ),
                     ],
                   ),
@@ -8050,32 +8150,48 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                         ),
                         const SizedBox(width: 11),
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                'CHECK FOR UPDATES',
-                                style: TextStyle(
-                                  color: _ivory,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.6,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              FutureBuilder<PackageInfo>(
-                                future: _packageInfo,
-                                builder: (context, snapshot) => Text(
-                                  snapshot.hasData
-                                      ? 'Krvr v${snapshot.data!.version} · check GitHub Releases'
-                                      : 'Check GitHub Releases for a newer APK',
-                                  style: const TextStyle(
-                                    color: _mutedSlate,
-                                    fontSize: 10,
+                          child: ListenableBuilder(
+                            listenable: widget.updateController,
+                            builder: (context, _) {
+                              final update = widget.updateController;
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    update.isDownloading
+                                        ? 'UPDATE IN PROGRESS'
+                                        : 'CHECK FOR UPDATES',
+                                    style: const TextStyle(
+                                      color: _ivory,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.6,
+                                    ),
                                   ),
-                                ),
-                              ),
-                            ],
+                                  const SizedBox(height: 4),
+                                  FutureBuilder<PackageInfo>(
+                                    future: _packageInfo,
+                                    builder: (context, snapshot) => Text(
+                                      update.isDownloading
+                                          ? update.totalBytes > 0
+                                              ? update.receivedBytes >= update.totalBytes
+                                                  ? 'Preparing installer · tap for details'
+                                                  : 'Downloading ${(100 * update.receivedBytes / update.totalBytes).clamp(0, 100).round()}% · tap for details'
+                                              : 'Downloading update · tap for details'
+                                          : update.errorMessage != null
+                                              ? 'Update failed · tap to check again'
+                                              : snapshot.hasData
+                                                  ? 'Krvr v${snapshot.data!.version}+${snapshot.data!.buildNumber} · check GitHub Releases'
+                                                  : 'Check GitHub Releases for a newer APK',
+                                      style: const TextStyle(
+                                        color: _mutedSlate,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
                           ),
                         ),
                         Icon(
@@ -8084,6 +8200,53 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                         ),
                       ],
                     ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _LuxurySurface(
+                  borderRadius: BorderRadius.circular(20),
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'LEGAL',
+                        style: TextStyle(
+                          color: _champagne,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.9,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Terms & Conditions'),
+                        trailing: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: _champagne,
+                        ),
+                        onTap: () => showLegalDocumentSheet(
+                          context,
+                          title: 'Terms & Conditions',
+                          text: kTermsAndConditionsText,
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Privacy Policy'),
+                        trailing: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: _champagne,
+                        ),
+                        onTap: () => showLegalDocumentSheet(
+                          context,
+                          title: 'Privacy Policy',
+                          text: kPrivacyPolicyText,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 26),
@@ -8133,18 +8296,87 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
   }
 }
 
+class GitHubUpdateController extends ChangeNotifier {
+  GitHubRelease? release;
+  String? currentVersion;
+  bool isDownloading = false;
+  int receivedBytes = 0;
+  int totalBytes = -1;
+  String? errorMessage;
+  bool installerOpened = false;
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void prepare(GitHubRelease selectedRelease, String installedVersion) {
+    if (isDownloading) return;
+    if (release?.tagName != selectedRelease.tagName ||
+        release?.apkAssetUrl != selectedRelease.apkAssetUrl) {
+      receivedBytes = 0;
+      totalBytes = -1;
+      errorMessage = null;
+      installerOpened = false;
+    }
+    release = selectedRelease;
+    currentVersion = installedVersion;
+    _notify();
+  }
+
+  Future<void> start(
+    GitHubRelease selectedRelease,
+    String installedVersion,
+    Future<void> Function(void Function(int, int)) install,
+  ) async {
+    if (isDownloading) return;
+    release = selectedRelease;
+    currentVersion = installedVersion;
+    isDownloading = true;
+    receivedBytes = 0;
+    totalBytes = -1;
+    errorMessage = null;
+    installerOpened = false;
+    _notify();
+    try {
+      await install((received, total) {
+        receivedBytes = received;
+        totalBytes = total;
+        _notify();
+      });
+      installerOpened = true;
+    } on Object catch (error, stackTrace) {
+      debugPrint('Update installation failed: $error\n$stackTrace');
+      errorMessage = error is GitHubUpdateException
+          ? error.message
+          : 'Update failed. Please try again.';
+    } finally {
+      isDownloading = false;
+      _notify();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
+
 class GitHubUpdateDialog extends StatefulWidget {
   const GitHubUpdateDialog({
     super.key,
     required this.release,
     required this.currentVersion,
     required this.canInstall,
+    required this.controller,
     required this.onInstall,
   });
 
   final GitHubRelease release;
   final String currentVersion;
   final bool canInstall;
+  final GitHubUpdateController controller;
   final Future<void> Function(
     void Function(int receivedBytes, int totalBytes) onProgress,
   )
@@ -8155,36 +8387,6 @@ class GitHubUpdateDialog extends StatefulWidget {
 }
 
 class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
-  bool _isDownloading = false;
-  int _receivedBytes = 0;
-  int _totalBytes = -1;
-  String? _errorMessage;
-  bool _installerOpened = false;
-
-  Future<void> _startUpdate() async {
-    setState(() {
-      _isDownloading = true;
-      _receivedBytes = 0;
-      _totalBytes = -1;
-      _errorMessage = null;
-      _installerOpened = false;
-    });
-    try {
-      await widget.onInstall((receivedBytes, totalBytes) {
-        if (!mounted) return;
-        setState(() {
-          _receivedBytes = receivedBytes;
-          _totalBytes = totalBytes;
-        });
-      });
-      if (mounted) setState(() => _installerOpened = true);
-    } on Object catch (error) {
-      if (mounted) setState(() => _errorMessage = error.toString());
-    } finally {
-      if (mounted) setState(() => _isDownloading = false);
-    }
-  }
-
   String _formatSize(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
@@ -8192,19 +8394,20 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.controller,
+    builder: (context, _) {
+    final update = widget.controller;
     final notes = widget.release.body.isEmpty
         ? 'No release notes were provided.'
         : widget.release.body.length <= 3200
         ? widget.release.body
         : '${widget.release.body.substring(0, 3200)}\n\n[Release notes trimmed]';
-    final progress = _totalBytes > 0
-        ? (_receivedBytes / _totalBytes).clamp(0.0, 1.0).toDouble()
+    final progress = update.totalBytes > 0
+        ? (update.receivedBytes / update.totalBytes).clamp(0.0, 1.0).toDouble()
         : null;
 
-    return PopScope<void>(
-      canPop: !_isDownloading,
-      child: AlertDialog(
+    return AlertDialog(
         backgroundColor: _slatePanel,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
@@ -8277,7 +8480,7 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
                     style: TextStyle(color: _warmAmber, fontSize: 11),
                   ),
                 ],
-                if (_isDownloading) ...[
+                if (update.isDownloading) ...[
                   const SizedBox(height: 18),
                   LinearProgressIndicator(
                     value: progress,
@@ -8286,21 +8489,23 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
                   ),
                   const SizedBox(height: 7),
                   Text(
-                    _totalBytes > 0
-                        ? '${_formatSize(_receivedBytes)} / ${_formatSize(_totalBytes)}'
-                        : '${_formatSize(_receivedBytes)} downloaded',
+                    update.totalBytes > 0
+                        ? '${_formatSize(update.receivedBytes)} / ${_formatSize(update.totalBytes)}'
+                        : '${_formatSize(update.receivedBytes)} downloaded',
                     style: const TextStyle(color: _mutedSlate, fontSize: 10),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
-                    'Android will ask you to confirm installation.',
-                    style: TextStyle(color: _mutedSlate, fontSize: 10),
+                  Text(
+                    update.totalBytes > 0 && update.receivedBytes >= update.totalBytes
+                        ? 'Preparing the Android installer…'
+                        : 'Android will ask you to confirm installation.',
+                    style: const TextStyle(color: _mutedSlate, fontSize: 10),
                   ),
                 ],
-                if (_errorMessage != null) ...[
+                if (update.errorMessage != null) ...[
                   const SizedBox(height: 12),
                   Text(
-                    _errorMessage!,
+                    update.errorMessage!,
                     style: const TextStyle(
                       color: _intermediateCoral,
                       fontSize: 11,
@@ -8308,7 +8513,7 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
                     ),
                   ),
                 ],
-                if (_installerOpened) ...[
+                if (update.installerOpened) ...[
                   const SizedBox(height: 12),
                   const Text(
                     'Android installer opened. Confirm installation to finish updating.',
@@ -8321,17 +8526,20 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: _isDownloading
-                ? null
-                : () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(context).pop(),
             child: Text(
-              _installerOpened ? 'Close' : 'Later',
+              update.isDownloading ? 'Hide' : update.installerOpened ? 'Close' : 'Later',
               style: const TextStyle(color: _mutedSlate),
             ),
           ),
           FilledButton(
-            onPressed: !_isDownloading && widget.canInstall && widget.release.hasApk
-                ? _startUpdate
+            onPressed:
+                !update.isDownloading && widget.canInstall && widget.release.hasApk
+                ? () => unawaited(update.start(
+                    widget.release,
+                    widget.currentVersion,
+                    widget.onInstall,
+                  ))
                 : null,
             style: FilledButton.styleFrom(
               backgroundColor: _champagne,
@@ -8339,7 +8547,7 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
               disabledBackgroundColor: _mutedSlate.withValues(alpha: 0.2),
             ),
             child: Text(
-              _isDownloading
+              update.isDownloading
                   ? 'Downloading…'
                   : !widget.canInstall
                   ? 'Android only'
@@ -8349,9 +8557,9 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
             ),
           ),
         ],
-      ),
     );
-  }
+    },
+  );
 }
 
 class _AccountDetailRow extends StatelessWidget {
@@ -8406,10 +8614,12 @@ class _AccountEditorSheet extends StatefulWidget {
   final String username;
   final int avatarIndex;
   final Uint8List? photoBytes;
+  final DateTime? birthDate;
   final Future<void> Function(
     String username,
     int avatarIndex,
     Uint8List? photoBytes,
+    DateTime? birthDate,
   )
   onSave;
 
@@ -8417,6 +8627,7 @@ class _AccountEditorSheet extends StatefulWidget {
     required this.username,
     required this.avatarIndex,
     required this.photoBytes,
+    required this.birthDate,
     required this.onSave,
   });
 
@@ -8429,6 +8640,7 @@ class _AccountEditorSheetState extends State<_AccountEditorSheet> {
   late final TextEditingController _usernameController;
   late int _avatarIndex;
   Uint8List? _photoBytes;
+  DateTime? _birthDate;
   bool _isPickingPhoto = false;
   bool _isSaving = false;
 
@@ -8438,6 +8650,7 @@ class _AccountEditorSheetState extends State<_AccountEditorSheet> {
     _usernameController = TextEditingController(text: widget.username);
     _avatarIndex = widget.avatarIndex;
     _photoBytes = widget.photoBytes;
+    _birthDate = widget.birthDate;
   }
 
   @override
@@ -8494,6 +8707,7 @@ class _AccountEditorSheetState extends State<_AccountEditorSheet> {
         _usernameController.text.trim(),
         _avatarIndex,
         _photoBytes,
+        _birthDate,
       );
     } finally {
       if (mounted) setState(() => _isSaving = false);
@@ -8618,6 +8832,16 @@ class _AccountEditorSheetState extends State<_AccountEditorSheet> {
                         ? 'Enter a username with at least 2 characters.'
                         : null,
                     onChanged: (_) => setState(() {}),
+                  ),
+                  const SizedBox(height: 14),
+                  BirthDateField(
+                    date: _birthDate,
+                    enabled: !_isSaving,
+                    onChanged: (date) => setState(() => _birthDate = date),
+                    decoration: _accountInputDecoration(
+                      'Date of birth (optional)',
+                      Icons.cake_outlined,
+                    ),
                   ),
                   const SizedBox(height: 18),
                   SizedBox(
@@ -9176,8 +9400,13 @@ LatLng _centerOfTrack(List<LatLng> points) {
 class _SessionDetailSheet extends StatelessWidget {
   final _SkiSession session;
   final VoidCallback onDelete;
+  final bool allowDelete;
 
-  const _SessionDetailSheet({required this.session, required this.onDelete});
+  const _SessionDetailSheet({
+    required this.session,
+    required this.onDelete,
+    this.allowDelete = true,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -9460,14 +9689,15 @@ class _SessionDetailSheet extends StatelessWidget {
                   ],
                 ),
               ),
-              TextButton.icon(
-                onPressed: confirmDelete,
-                icon: const Icon(Icons.delete_outline, size: 17),
-                label: const Text('Delete session'),
-                style: TextButton.styleFrom(
-                  foregroundColor: _intermediateCoral,
+              if (allowDelete)
+                TextButton.icon(
+                  onPressed: confirmDelete,
+                  icon: const Icon(Icons.delete_outline, size: 17),
+                  label: const Text('Delete session'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: _intermediateCoral,
+                  ),
                 ),
-              ),
             ],
           ),
         ),

@@ -1,11 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:latlong2/latlong.dart';
 import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
 import 'package:material_ui/material_ui.dart';
 
 import '../ski_map_data.dart';
-import '../theme/space_theme.dart';
 import 'map_mode_selector.dart';
 import 'ski_map_art.dart';
 import 'ski_map_relief.dart';
@@ -26,7 +26,7 @@ Map<String, dynamic> _pisteSegment(SkiMapFeature feature, int index) {
     'id': '${feature.id}|$index',
     'properties': {
       'color': '#${color.toARGB32().toRadixString(16).substring(2)}',
-      'outline': color == SpacePalette.background ? '#F6F8FB' : '#101520',
+      'outline': color == skiMapHardColor ? '#F6F8FB' : '#101520',
     },
     'geometry': {
       'type': 'LineString',
@@ -46,12 +46,31 @@ Map<String, dynamic> telemetryPisteGeoJson(List<SkiMapFeature> features) =>
             if (feature.segments[i].length >= 2) _pisteSegment(feature, i),
     ]);
 
+Map<String, dynamic> telemetryLiftGeoJson(List<SkiMapFeature> features) =>
+    _collection([
+      for (final feature in features)
+        if (feature.isLift)
+          for (var i = 0; i < feature.segments.length; i++)
+            if (feature.segments[i].length >= 2)
+              {
+                'type': 'Feature',
+                'id': '${feature.id}|$i',
+                'properties': <String, dynamic>{},
+                'geometry': {
+                  'type': 'LineString',
+                  'coordinates': [
+                    for (final point in feature.segments[i])
+                      [point.longitude, point.latitude],
+                  ],
+                },
+              },
+    ]);
+
 Map<String, dynamic> telemetryPisteLabelGeoJson(
   List<SkiMapFeature> features,
 ) => _collection([
   for (final feature in features)
-    if (!feature.isLift &&
-        (feature.numberRef != null || feature.name?.trim().isNotEmpty == true))
+    if (feature.numberRef != null || feature.name?.trim().isNotEmpty == true)
       if (skiMapLabelPosition(feature) case final point?)
         {
           'type': 'Feature',
@@ -100,13 +119,23 @@ class TelemetryRouteMap extends StatefulWidget {
     required this.trackSegments,
     required this.trackRevision,
     required this.features,
+    this.resortId,
+    this.preferResortCenter = false,
+    this.focusRevision = 0,
+    this.mapMode = MapMode.light,
+    this.is3DEnabled = false,
   });
 
   final LatLng? position;
-  final LatLng fallbackCenter;
+  final LatLng? fallbackCenter;
+  final String? resortId;
+  final bool preferResortCenter;
+  final int focusRevision;
   final List<List<LatLng>> trackSegments;
   final int trackRevision;
   final List<SkiMapFeature> features;
+  final MapMode mapMode;
+  final bool is3DEnabled;
 
   @override
   State<TelemetryRouteMap> createState() => _TelemetryRouteMapState();
@@ -122,6 +151,8 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
   bool _trackDirty = true;
   bool _positionDirty = true;
   bool _centerOnFirstFix = false;
+  bool _centerOnFallbackChange = false;
+  bool _centerOnResortChange = false;
   String? _error;
   int _generation = 0;
 
@@ -135,7 +166,7 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
     _loadTimer?.cancel();
     _loadTimer = Timer(const Duration(seconds: 18), () {
       if (mounted && !_styleReady) {
-        setState(() => _error = 'Light map could not be loaded.');
+        setState(() => _error = 'Map could not be loaded.');
       }
     });
   }
@@ -143,13 +174,28 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
   @override
   void didUpdateWidget(covariant TelemetryRouteMap oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.mapMode != widget.mapMode ||
+        oldWidget.is3DEnabled != widget.is3DEnabled) {
+      _resetMap();
+      return;
+    }
     if (!identical(oldWidget.features, widget.features)) _pistesDirty = true;
     if (oldWidget.trackRevision != widget.trackRevision) _trackDirty = true;
     if (oldWidget.position != widget.position) {
       _positionDirty = true;
-      if (oldWidget.position == null && widget.position != null) {
+      if (oldWidget.position == null &&
+          widget.position != null &&
+          !widget.preferResortCenter) {
         _centerOnFirstFix = true;
       }
+    }
+    if (oldWidget.resortId != widget.resortId ||
+        oldWidget.focusRevision != widget.focusRevision) {
+      _centerOnResortChange = true;
+    }
+    if (widget.position == null &&
+        oldWidget.fallbackCenter != widget.fallbackCenter) {
+      _centerOnFallbackChange = true;
     }
     unawaited(_refreshSources());
   }
@@ -179,7 +225,7 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       await controller.addHillshadeLayer(
         'telemetry-dem',
         'telemetry-hillshade',
-        skiMapHillshade(MapMode.light),
+        skiMapHillshade(widget.mapMode),
       );
       if ((await controller.getSourceIds()).contains('openmaptiles')) {
         await controller.addImage(
@@ -208,6 +254,10 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
         telemetryPisteGeoJson(widget.features),
       );
       await controller.addGeoJsonSource(
+        'telemetry-lifts',
+        telemetryLiftGeoJson(widget.features),
+      );
+      await controller.addGeoJsonSource(
         'telemetry-labels',
         telemetryPisteLabelGeoJson(widget.features),
       );
@@ -221,11 +271,21 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       );
       await controller.addLineLayer(
         'telemetry-pistes',
+        'telemetry-piste-glow',
+        const maplibre.LineLayerProperties(
+          lineColor: ['get', 'color'],
+          lineWidth: skiPisteGlowWidth,
+          lineOpacity: skiPisteGlowOpacity,
+        ),
+        enableInteraction: false,
+      );
+      await controller.addLineLayer(
+        'telemetry-pistes',
         'telemetry-piste-outline',
         const maplibre.LineLayerProperties(
           lineColor: ['get', 'outline'],
-          lineWidth: 5.2,
-          lineOpacity: 0.8,
+          lineWidth: skiPisteOutlineWidth,
+          lineOpacity: skiPisteOutlineOpacity,
         ),
         enableInteraction: false,
       );
@@ -234,8 +294,19 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
         'telemetry-piste-lines',
         const maplibre.LineLayerProperties(
           lineColor: ['get', 'color'],
-          lineWidth: 3.2,
-          lineOpacity: 0.94,
+          lineWidth: skiPisteLineWidth,
+          lineOpacity: skiPisteLineOpacity,
+        ),
+        enableInteraction: false,
+      );
+      await controller.addLineLayer(
+        'telemetry-lifts',
+        'telemetry-lift-lines',
+        const maplibre.LineLayerProperties(
+          lineColor: skiMapLiftColor,
+          lineWidth: skiMapLiftWidth,
+          lineOpacity: 1,
+          lineDasharray: skiMapLiftDash,
         ),
         enableInteraction: false,
       );
@@ -267,7 +338,7 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       await controller.addLineLayer(
         'telemetry-track',
         'telemetry-track-line',
-        const maplibre.LineLayerProperties(lineColor: '#FFAD70', lineWidth: 5),
+        const maplibre.LineLayerProperties(lineColor: '#FF7A1A', lineWidth: 5),
         enableInteraction: false,
       );
       await controller.addCircleLayer(
@@ -275,12 +346,21 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
         'telemetry-position-marker',
         const maplibre.CircleLayerProperties(
           circleRadius: 8,
-          circleColor: '#FFAD70',
+          circleColor: '#FF7A1A',
           circleStrokeColor: '#FFFFFF',
           circleStrokeWidth: 2,
         ),
         enableInteraction: false,
       );
+      if (kIsWeb) {
+        await controller.setTerrain(
+          skiMapTerrain(
+            widget.mapMode,
+            enabled: widget.is3DEnabled,
+            source: 'telemetry-dem',
+          ),
+        );
+      }
       if (!mounted ||
           generation != _generation ||
           !identical(controller, _controller)) {
@@ -295,7 +375,7 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       debugPrint('Telemetry map setup failed: $error\n$stackTrace');
       if (mounted && generation == _generation) {
         _loadTimer?.cancel();
-        setState(() => _error = 'Light map layers could not be loaded.');
+        setState(() => _error = 'Map layers could not be loaded.');
       }
     } finally {
       if (generation == _generation) _installing = false;
@@ -313,12 +393,18 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
           (_pistesDirty ||
               _trackDirty ||
               _positionDirty ||
-              _centerOnFirstFix)) {
+              _centerOnFirstFix ||
+              _centerOnFallbackChange ||
+              _centerOnResortChange)) {
         if (_pistesDirty) {
           _pistesDirty = false;
           await controller.setGeoJsonSource(
             'telemetry-pistes',
             telemetryPisteGeoJson(widget.features),
+          );
+          await controller.setGeoJsonSource(
+            'telemetry-lifts',
+            telemetryLiftGeoJson(widget.features),
           );
           await controller.setGeoJsonSource(
             'telemetry-labels',
@@ -339,15 +425,46 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
             telemetryPositionGeoJson(widget.position),
           );
         }
-        if (_centerOnFirstFix && widget.position != null) {
+        if (_centerOnResortChange) {
+          _centerOnResortChange = false;
           _centerOnFirstFix = false;
-          final position = widget.position!;
-          await controller.animateCamera(
-            maplibre.CameraUpdate.newLatLngZoom(
-              maplibre.LatLng(position.latitude, position.longitude),
-              15,
-            ),
-          );
+          _centerOnFallbackChange = false;
+          final center = widget.resortId == null
+              ? widget.position
+              : widget.fallbackCenter;
+          if (center != null) {
+            await controller.animateCamera(
+              maplibre.CameraUpdate.newLatLngZoom(
+                maplibre.LatLng(center.latitude, center.longitude),
+                14,
+              ),
+            );
+          }
+        }
+        if (_centerOnFirstFix) {
+          _centerOnFirstFix = false;
+          _centerOnFallbackChange = false;
+          final position = widget.position;
+          if (position != null) {
+            await controller.animateCamera(
+              maplibre.CameraUpdate.newLatLngZoom(
+                maplibre.LatLng(position.latitude, position.longitude),
+                15,
+              ),
+            );
+          }
+        }
+        if (_centerOnFallbackChange) {
+          _centerOnFallbackChange = false;
+          if (widget.position == null && widget.fallbackCenter != null) {
+            final center = widget.fallbackCenter!;
+            await controller.animateCamera(
+              maplibre.CameraUpdate.newLatLngZoom(
+                maplibre.LatLng(center.latitude, center.longitude),
+                14,
+              ),
+            );
+          }
         }
       }
     } on Object catch (error, stackTrace) {
@@ -360,17 +477,20 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
     }
   }
 
-  void _retry() {
-    setState(() {
-      _generation++;
-      _controller = null;
-      _styleReady = false;
-      _installing = false;
-      _refreshing = false;
-      _error = null;
-    });
+  void _resetMap() {
+    _generation++;
+    _controller = null;
+    _styleReady = false;
+    _installing = false;
+    _refreshing = false;
+    _centerOnFirstFix = false;
+    _centerOnFallbackChange = false;
+    _centerOnResortChange = false;
+    _error = null;
     _startLoadTimer();
   }
+
+  void _retry() => setState(_resetMap);
 
   @override
   void dispose() {
@@ -383,16 +503,20 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
   @override
   Widget build(BuildContext context) {
     final generation = _generation;
-    final center = widget.position ?? widget.fallbackCenter;
+    final center = widget.preferResortCenter
+        ? widget.fallbackCenter ?? widget.position
+        : widget.position ?? widget.fallbackCenter;
+    final target = center ?? const LatLng(0, 0);
     return Stack(
       fit: StackFit.expand,
       children: [
         maplibre.MapLibreMap(
           key: ValueKey(generation),
-          styleString: skiMapLightStyle,
+          styleString: skiMapStyleString(widget.mapMode),
           initialCameraPosition: maplibre.CameraPosition(
-            target: maplibre.LatLng(center.latitude, center.longitude),
-            zoom: 14,
+            target: maplibre.LatLng(target.latitude, target.longitude),
+            zoom: center == null ? 4 : 14,
+            tilt: widget.is3DEnabled ? 60 : 0,
           ),
           minMaxZoomPreference: const maplibre.MinMaxZoomPreference(4, 23),
           annotationOrder: const [],

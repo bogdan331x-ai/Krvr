@@ -1,25 +1,38 @@
-import 'dart:convert';
+import 'dart:ui' as ui;
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/screens/history_screen.dart';
 import 'package:flutter_application_ski/services/gpx_exporter.dart';
+import 'package:flutter_application_ski/services/weather_service.dart';
+import 'package:flutter_application_ski/theme/space_theme.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'helpers/space_test_fonts.dart';
+
 class _MemoryTileProvider extends TileProvider {
-  final _image = MemoryImage(
-    base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
-    ),
-  );
+  final _image = MemoryImage(_tileBytes);
 
   @override
   ImageProvider getImage(TileCoordinates coordinates, TileLayer options) =>
       _image;
 }
 
+late Uint8List _tileBytes;
+
 void main() {
+  setUpAll(() async {
+    await loadSpaceTestFonts();
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder).drawColor(const Color(0xFF111827), BlendMode.src);
+    final image = await recorder.endRecording().toImage(1, 1);
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    _tileBytes = data!.buffer.asUint8List();
+    image.dispose();
+  });
   test('GPX retains real timestamps, altitude and escaped session name', () {
     final points = [
       HistoryPoint(
@@ -105,6 +118,7 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildSpaceTheme(),
         home: Scaffold(
           body: HistoryScreen(sessions: [session('1', 10), session('2', 20)]),
         ),
@@ -112,11 +126,31 @@ void main() {
     );
     await tester.tap(find.text('Ski 1'));
     await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
     expect(find.text('10.0 km/h'), findsWidgets);
     await tester.pageBack();
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Ski 2'));
     await tester.tap(find.text('Ski 2'));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
     await tester.pumpAndSettle();
     expect(find.text('20.0 km/h'), findsWidgets);
   });
@@ -130,6 +164,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildSpaceTheme(),
         home: Scaffold(
           body: HistoryScreen(
             tileProvider: _MemoryTileProvider(),
@@ -173,6 +208,7 @@ void main() {
   ) async {
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildSpaceTheme(),
         home: Scaffold(
           body: HistoryScreen(
             tileProvider: _MemoryTileProvider(),
@@ -198,9 +234,9 @@ void main() {
     );
     await tester.tap(find.text('Old session'));
     await tester.pumpAndSettle();
-    await tester.dragFrom(const Offset(795, 550), const Offset(0, -1800));
+    await tester.tap(find.byTooltip('Activity options'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Export GPX'));
+    await tester.tap(find.text('Share GPX'));
     await tester.pumpAndSettle();
     expect(find.text('GPS timestamps unavailable'), findsOneWidget);
     expect(find.textContaining('Strava requires timestamps'), findsOneWidget);
@@ -225,6 +261,7 @@ void main() {
     ];
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildSpaceTheme(),
         home: Scaffold(
           body: HistoryScreen(
             tileProvider: _MemoryTileProvider(),
@@ -261,5 +298,288 @@ void main() {
     await tester.pump();
     final markers = tester.widget<MarkerLayer>(find.byType(MarkerLayer));
     expect(markers.markers.last.point, points.first.position);
+  });
+
+  testWidgets('delete requires confirmation and returns to history', (
+    tester,
+  ) async {
+    var deleted = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: StatefulBuilder(
+          builder: (context, update) => Scaffold(
+            body: HistoryScreen(
+              sessions: deleted
+                  ? []
+                  : [
+                      HistorySession(
+                        id: 'delete',
+                        name: 'Ski day',
+                        dateLabel: 'Today',
+                        durationLabel: '01:00:00',
+                        distanceKm: 5,
+                        downhillDistanceKm: 4,
+                        verticalDropM: 300,
+                        averageSpeedKmh: 20,
+                        maxSpeedKmh: 50,
+                        route: const [],
+                        samples: const [],
+                        onDetails: () {},
+                        onDelete: () => update(() => deleted = true),
+                      ),
+                    ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Ski day'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Activity options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(deleted, isFalse);
+    await tester.tap(find.byTooltip('Activity options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+    await tester.pumpAndSettle();
+    expect(deleted, isTrue);
+    expect(find.text('No sessions yet'), findsOneWidget);
+  });
+
+  testWidgets('speed chart displays selected speed and recorded weather', (
+    tester,
+  ) async {
+    final points = [
+      HistoryPoint(
+        position: const LatLng(46, 10),
+        time: DateTime.utc(2026, 1, 1),
+        altitude: 1000,
+        speed: 12,
+      ),
+      HistoryPoint(
+        position: const LatLng(46.001, 10.001),
+        time: DateTime.utc(2026, 1, 1, 0, 0, 10),
+        altitude: 1100,
+        speed: 70,
+      ),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: HistoryScreen(
+            tileProvider: _MemoryTileProvider(),
+            sessions: [
+              HistorySession(
+                id: 'speed',
+                name: 'Ski day',
+                dateLabel: 'Today',
+                durationLabel: '00:01:00',
+                distanceKm: 2,
+                downhillDistanceKm: 1,
+                verticalDropM: 100,
+                averageSpeedKmh: 20,
+                maxSpeedKmh: 70,
+                route: points.map((point) => point.position).toList(),
+                samples: points,
+                movingSeconds: 30,
+                elapsedSeconds: 100,
+                weather: const WeatherSnapshot(
+                  temperature: -5,
+                  humidity: 80,
+                  windSpeed: 12,
+                  snowDepth: 0.4,
+                  code: 71,
+                ),
+                onDetails: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Ski day'));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -350),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Snow'), findsOneWidget);
+    expect(find.textContaining('Wind 12 km/h'), findsOneWidget);
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1000),
+    );
+    await tester.pumpAndSettle();
+    final chart = tester.getRect(
+      find.byKey(const ValueKey('history-chart-Speed (km/h)')),
+    );
+    await tester.tapAt(Offset(chart.right - 5, chart.center.dy));
+    await tester.pump();
+    expect(find.text('70.0 km/h'), findsWidgets);
+    expect(find.text('Speed (km/h) · 70.0'), findsOneWidget);
+    expect(find.text('00:01:40'), findsOneWidget);
+  });
+
+  testWidgets('activity preview and stats fit on a small screen', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 600);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: HistoryScreen(
+            sessions: [
+              HistorySession(
+                id: 'preview',
+                name: 'A very long mountain resort name',
+                dateLabel: '17 Dec 2026',
+                durationLabel: '03:40:00',
+                distanceKm: 42.5,
+                downhillDistanceKm: 38,
+                verticalDropM: 1800,
+                averageSpeedKmh: 20,
+                maxSpeedKmh: 80,
+                route: const [],
+                samples: const [],
+                onDetails: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('A very long mountain resort name'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stats'), findsOneWidget);
+    await tester.tap(find.byTooltip('Activity options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Share activity'));
+    await tester.pumpAndSettle();
+    expect(find.text('KRVR'), findsOneWidget);
+    expect(find.text('42.50 km'), findsWidgets);
+    expect(find.widgetWithText(FilledButton, 'Share activity'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const ValueKey('history-detail-list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('sharing produces a GPX file and a PNG activity card', (
+    tester,
+  ) async {
+    final temporary = Directory.systemTemp.createTempSync('krvr-share-test-');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const pathChannel = MethodChannel('plugins.flutter.io/path_provider');
+    const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+    final shared = <(String, Uint8List)>[];
+    messenger.setMockMethodCallHandler(
+      pathChannel,
+      (call) async => temporary.path,
+    );
+    messenger.setMockMethodCallHandler(shareChannel, (call) async {
+      final arguments = Map<Object?, Object?>.from(call.arguments as Map);
+      final path = (arguments['paths'] as List).single as String;
+      shared.add((path, File(path).readAsBytesSync()));
+      return 'shared';
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(pathChannel, null);
+      messenger.setMockMethodCallHandler(shareChannel, null);
+      temporary.deleteSync(recursive: true);
+    });
+
+    final point = HistoryPoint(
+      position: const LatLng(46, 10),
+      time: DateTime.utc(2026, 1, 1),
+      altitude: 1234,
+      speed: 20,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: HistoryScreen(
+            tileProvider: _MemoryTileProvider(),
+            sessions: [
+              HistorySession(
+                id: 'sharing',
+                name: 'Ski day',
+                dateLabel: 'Today',
+                durationLabel: '01:00:00',
+                distanceKm: 5,
+                downhillDistanceKm: 4,
+                verticalDropM: 300,
+                averageSpeedKmh: 20,
+                maxSpeedKmh: 50,
+                route: [point.position],
+                samples: [point],
+                onDetails: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Ski day'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Activity options'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Share GPX'));
+      for (var i = 0; i < 100 && shared.isEmpty; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(shared, hasLength(1));
+    expect(shared.first.$1, endsWith('ski-session-sharing.gpx'));
+    expect(
+      String.fromCharCodes(shared.first.$2),
+      contains('<ele>1234.0</ele>'),
+    );
+
+    await tester.tap(find.byTooltip('Activity options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Share activity'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, 'Share activity'));
+      for (var i = 0; i < 100 && shared.length < 2; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(shared, hasLength(2));
+    expect(shared.last.$1, endsWith('krvr-activity-sharing.png'));
+    expect(shared.last.$2.take(8), [137, 80, 78, 71, 13, 10, 26, 10]);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -38,9 +39,7 @@ class ResortDataService {
     final cached = prefs?.getString(key);
     if (cached != null) {
       try {
-        return await parseSkiMapGeoJsonInIsolate(
-          resortDetailAsGeoJson(cached, resort.id),
-        );
+        return await _parseResortDetail(cached, resort.id);
       } on FormatException catch (error) {
         debugPrint('Invalid cached resort ${resort.id}: $error');
         await prefs!.remove(key);
@@ -57,9 +56,7 @@ class ResortDataService {
       throw StateError('Resort data request failed (${response.statusCode})');
     }
     final raw = utf8.decode(response.bodyBytes);
-    final parsed = await parseSkiMapGeoJsonInIsolate(
-      resortDetailAsGeoJson(raw, resort.id),
-    );
+    final parsed = await _parseResortDetail(raw, resort.id);
     if (prefs != null) {
       final cachePrefs = prefs;
       _cacheWrites = _cacheWrites
@@ -87,6 +84,9 @@ class ResortDataService {
 
   void dispose() => _client.close();
 }
+
+Future<SkiMapDataset> _parseResortDetail(String raw, String resortId) =>
+    Isolate.run(() => parseSkiMapGeoJson(resortDetailAsGeoJson(raw, resortId)));
 
 String resortDetailAsGeoJson(String raw, String resortId) {
   final decoded = jsonDecode(raw);

@@ -182,7 +182,9 @@ class HistorySession {
     this.runs,
     this.downhillSeconds,
     this.movingSeconds,
+    this.elapsedSeconds,
     this.weather,
+    this.onDelete,
   });
 
   final String id;
@@ -200,5 +202,7 @@ class HistorySession {
   final int? runs;
   final int? downhillSeconds;
   final int? movingSeconds;
+  final int? elapsedSeconds;
   final WeatherSnapshot? weather;
+  final VoidCallback? onDelete;
 }

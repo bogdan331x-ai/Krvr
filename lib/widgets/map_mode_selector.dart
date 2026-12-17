@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/space_theme.dart';
+
 enum MapMode { satellite, light }
 
 class MapModeSelector extends StatelessWidget {
@@ -31,7 +33,7 @@ class MapModeSelector extends StatelessWidget {
       ),
       backgroundColor: WidgetStateProperty.resolveWith(
         (states) => states.contains(WidgetState.selected)
-            ? const Color(0xFFFFAD70)
+            ? SpacePalette.orange
             : const Color(0xE61A1E27),
       ),
       foregroundColor: WidgetStateProperty.resolveWith(
@@ -42,7 +44,7 @@ class MapModeSelector extends StatelessWidget {
       side: WidgetStateProperty.resolveWith(
         (states) => BorderSide(
           color: states.contains(WidgetState.selected)
-              ? const Color(0xFFFFAD70)
+              ? SpacePalette.orange
               : Colors.white.withValues(alpha: 0.14),
         ),
       ),

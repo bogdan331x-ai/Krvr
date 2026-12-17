@@ -28,6 +28,11 @@ class WeatherScreen extends StatefulWidget {
     this.resortIndex,
     this.resortIndexError,
     this.weatherLoader,
+    this.initialResort,
+    this.onResortSelected,
+    this.homeResortId,
+    this.onToggleHome,
+    this.homePinEnabled = true,
   });
 
   final String name;
@@ -37,6 +42,12 @@ class WeatherScreen extends StatefulWidget {
   final int? elevationM;
   final ResortIndex? resortIndex;
   final String? resortIndexError;
+  final Resort? initialResort;
+  final ValueChanged<Resort>? onResortSelected;
+  final String? homeResortId;
+  final void Function(Resort resort, Future<WeatherSnapshot> weather)?
+  onToggleHome;
+  final bool homePinEnabled;
   final Future<WeatherSnapshot> Function(
     double latitude,
     double longitude, {
@@ -61,15 +72,28 @@ class _WeatherScreenState extends State<WeatherScreen> {
   @override
   void initState() {
     super.initState();
+    _selectedResort = widget.initialResort;
     _load();
   }
 
   @override
   void didUpdateWidget(covariant WeatherScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.latitude != widget.latitude ||
-        oldWidget.longitude != widget.longitude ||
-        oldWidget.elevationM != widget.elevationM) {
+    final initial = widget.initialResort;
+    final initialChanged =
+        oldWidget.initialResort?.id != initial?.id ||
+        oldWidget.initialResort?.position != initial?.position;
+    if (initialChanged &&
+        initial != null &&
+        (_selectedResort?.id != initial.id ||
+            _selectedResort?.position != initial.position)) {
+      _selectedResort = initial;
+      _load();
+    } else if (initial == null &&
+        (initialChanged ||
+            oldWidget.latitude != widget.latitude ||
+            oldWidget.longitude != widget.longitude ||
+            oldWidget.elevationM != widget.elevationM)) {
       _selectedResort = null;
       _load();
     }
@@ -91,12 +115,45 @@ class _WeatherScreenState extends State<WeatherScreen> {
         child: ResortSearch(
           index: widget.resortIndex,
           error: widget.resortIndexError,
-          onSelected: (resort) => setState(() {
-            _selectedResort = resort;
-            _load();
-          }),
+          onSelected: (resort) {
+            setState(() {
+              _selectedResort = resort;
+              _load();
+            });
+            widget.onResortSelected?.call(resort);
+          },
         ),
       ),
+      if (_selectedResort case final resort?)
+        if (widget.onToggleHome != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton.icon(
+                onPressed: widget.homePinEnabled
+                    ? () => widget.onToggleHome!(resort, _weather)
+                    : null,
+                icon: Icon(
+                  widget.homeResortId == resort.id
+                      ? Icons.push_pin
+                      : Icons.push_pin_outlined,
+                  size: 18,
+                ),
+                label: Text(
+                  widget.homeResortId == resort.id
+                      ? 'Remove from Home'
+                      : widget.homeResortId == null
+                      ? 'Add to Home'
+                      : 'Replace Home location',
+                ),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _weatherGold,
+                  side: BorderSide(color: _weatherGold.withValues(alpha: 0.55)),
+                ),
+              ),
+            ),
+          ),
       Expanded(
         child: FutureBuilder<WeatherSnapshot>(
           future: _weather,
@@ -239,7 +296,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                   color: _weatherText,
                   fontSize: 68,
                   height: 0.95,
-                  fontWeight: FontWeight.w300,
+                  fontWeight: FontWeight.w700,
                   letterSpacing: -3,
                 ),
               ),
@@ -1181,7 +1238,7 @@ class _SunArcPainter extends CustomPainter {
       9,
       Paint()
         ..shader =
-            const RadialGradient(colors: [_weatherGold, Color(0x00FFAD70)])
+            const RadialGradient(colors: [_weatherGold, Color(0x00FF7A1A)])
                 .createShader(
                   Rect.fromCircle(
                     center: Offset(sunX, size.height * 0.7),

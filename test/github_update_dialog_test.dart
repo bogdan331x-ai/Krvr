@@ -20,6 +20,8 @@ void main() {
     final firstAttempt = Completer<void>();
     final secondAttempt = Completer<void>();
     var attempts = 0;
+    final controller = GitHubUpdateController();
+    addTearDown(controller.dispose);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -27,6 +29,7 @@ void main() {
             release: release,
             currentVersion: '0.2.7+8',
             canInstall: true,
+            controller: controller,
             onInstall: (onProgress) {
               attempts++;
               onProgress(10, 100);
@@ -42,14 +45,28 @@ void main() {
     expect(find.text('10 B / 100 B'), findsOneWidget);
     expect(
       tester
-          .widget<TextButton>(find.widgetWithText(TextButton, 'Later'))
+          .widget<TextButton>(find.widgetWithText(TextButton, 'Hide'))
           .onPressed,
-      isNull,
+      isNotNull,
     );
 
     firstAttempt.completeError(const GitHubUpdateException('Download failed.'));
     await tester.pump();
     expect(find.text('Download failed.'), findsOneWidget);
+    controller.prepare(release, '0.2.7+8');
+    expect(controller.errorMessage, 'Download failed.');
+    controller.prepare(
+      const GitHubRelease(
+        tagName: 'v0.3.0+30',
+        name: 'v0.3.0',
+        body: '',
+        htmlUrl: '',
+      ),
+      '0.2.9+29',
+    );
+    expect(controller.errorMessage, isNull);
+    controller.prepare(release, '0.2.7+8');
+    await tester.pump();
     await tester.tap(find.text('Update Now'));
     await tester.pump();
     expect(attempts, 2);
@@ -75,6 +92,8 @@ void main() {
       htmlUrl: '',
     );
 
+    final controller = GitHubUpdateController();
+    addTearDown(controller.dispose);
     Future<void> render(GitHubRelease value, bool canInstall) =>
         tester.pumpWidget(
           MaterialApp(
@@ -83,6 +102,7 @@ void main() {
                 release: value,
                 currentVersion: '0.2.7+8',
                 canInstall: canInstall,
+                controller: controller,
                 onInstall: (_) async => fail('Install must remain disabled'),
               ),
             ),
@@ -116,4 +136,63 @@ void main() {
       isNull,
     );
   });
+
+  testWidgets(
+    'hiding and reopening keeps progress and prevents duplicate installs',
+    (tester) async {
+      final controller = GitHubUpdateController();
+      addTearDown(controller.dispose);
+      final completion = Completer<void>();
+      late void Function(int, int) reportProgress;
+      var attempts = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => GitHubUpdateDialog(
+                    release: release,
+                    currentVersion: '0.2.9+29',
+                    canInstall: true,
+                    controller: controller,
+                    onInstall: (progress) {
+                      attempts++;
+                      reportProgress = progress;
+                      return completion.future;
+                    },
+                  ),
+                ),
+                child: const Text('Open updates'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open updates'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Update Now'));
+      await tester.pump();
+      reportProgress(25, 100);
+      await tester.pump();
+      await tester.tap(find.text('Hide'));
+      await tester.pumpAndSettle();
+      expect(find.text('Open updates'), findsOneWidget);
+      reportProgress(75, 100);
+      await tester.tap(find.text('Open updates'));
+      await tester.pumpAndSettle();
+      expect(find.text('75 B / 100 B'), findsOneWidget);
+      expect(controller.isDownloading, isTrue);
+      expect(attempts, 1);
+      await controller.start(release, '0.2.9+29', (_) async {
+        attempts++;
+      });
+      expect(attempts, 1);
+      completion.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Close'), findsOneWidget);
+    },
+  );
 }

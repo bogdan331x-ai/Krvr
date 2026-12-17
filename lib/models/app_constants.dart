@@ -23,7 +23,7 @@ const _skiZones = [
     id: 'ischgl',
     name: 'Ischgl // Silvretta',
     region: 'Austria / Switzerland',
-    description: 'Silvretta Arena piste and lift network',
+    description: 'Ischgl piste and lift network',
     center: LatLng(46.974, 10.279),
     zoom: 11.5,
     weatherPoint: LatLng(46.9823, 10.3374),

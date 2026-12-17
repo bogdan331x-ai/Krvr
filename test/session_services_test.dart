@@ -303,6 +303,42 @@ void main() {
   });
 
   test(
+    'private profile dates, favorites and saved weather survive restore',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final storage = SkiAccountStorage();
+      Map<String, Object?>? cloud;
+      await storage.saveAccount(
+        accountKey: 'skier',
+        accountData: () => {
+          'profile': {
+            'username': 'skier',
+            'birthDate': '2000-02-29',
+            'favoriteResortIds': ['sinaia', 'other'],
+            'homeWeatherResortId': 'sinaia',
+          },
+          'sessions': <Object>[],
+        },
+        saveToCloud: (data) async => cloud = data,
+        onError: (error, stack) => fail('$error\n$stack'),
+      );
+      final local = await storage.readAccountData('skier');
+      expect(local?['profile']['birthDate'], '2000-02-29');
+      expect(local?['profile']['favoriteResortIds'], ['sinaia', 'other']);
+      expect(local?['profile']['homeWeatherResortId'], 'sinaia');
+      final restored = await storage.loadAccount(
+        accountKey: 'skier',
+        preferences: await storage.openPreferences(),
+        loadFromCloud: () async => Map<String, dynamic>.from(cloud!),
+        onCloudError: (error) => fail('$error'),
+      );
+      expect(restored?['profile']['birthDate'], '2000-02-29');
+      expect(restored?['profile']['favoriteResortIds'], ['sinaia', 'other']);
+      expect(restored?['profile']['homeWeatherResortId'], 'sinaia');
+    },
+  );
+
+  test(
     'restores cloud data while preserving a locally cached profile photo',
     () async {
       SharedPreferences.setMockInitialValues({

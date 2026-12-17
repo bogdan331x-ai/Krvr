@@ -1,9 +1,54 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/screens/weather_screen.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
+import 'package:flutter_application_ski/theme/space_theme.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'helpers/space_test_fonts.dart';
+
 void main() {
+  setUpAll(loadSpaceTestFonts);
+  testWidgets('weather screen fits a small screen with enlarged text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 600);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: WeatherScreen(
+            name: 'Sinaia',
+            location: 'Cota 2000',
+            latitude: 45.35,
+            longitude: 25.49,
+            elevationM: 2000,
+            weatherLoader: (latitude, longitude, {elevationM}) async =>
+                const WeatherSnapshot(
+                  temperature: -12,
+                  humidity: 99,
+                  windSpeed: 30,
+                  windDirection: 45,
+                  snowDepth: 0.5,
+                  code: 0,
+                  pressure: 1015,
+                  visibility: 7300,
+                  uvIndex: 5,
+                  precipitation: 0,
+                ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('weather metrics fit the available width at phone sizes', (
     tester,
   ) async {
@@ -24,6 +69,7 @@ void main() {
       for (final scale in [1.0, 1.6]) {
         await tester.pumpWidget(
           MaterialApp(
+            theme: buildSpaceTheme(),
             builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context)
                   .copyWith(textScaler: TextScaler.linear(scale)),

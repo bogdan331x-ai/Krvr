@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_application_ski/screens/weather_screen.dart';
 import 'package:flutter_application_ski/services/resort_data_service.dart';
 import 'package:flutter_application_ski/services/resort_index.dart';
+import 'package:flutter_application_ski/services/telemetry_resort_selection.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
 import 'package:flutter_application_ski/ski_map_data.dart';
 
@@ -19,6 +20,62 @@ const otherId = 'abcdefabcdefabcdefabcdefabcdefabcdefabcd';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('telemetry follows GPS and preserves a manual selection until a move', () {
+    const first = Resort(
+      id: resortId,
+      name: 'First',
+      country: 'A',
+      position: LatLng(46, 10),
+    );
+    const second = Resort(
+      id: otherId,
+      name: 'Second',
+      country: 'B',
+      position: LatLng(45, 25),
+    );
+    final selection = TelemetryResortSelection();
+    expect(selection.active, isNull);
+    selection.observeGps(null);
+    expect(selection.active, isNull);
+    selection.observeGps(first);
+    expect(selection.active, first);
+    selection.select(second);
+    selection.observeGps(first);
+    selection.observeGps(null);
+    expect(selection.active, second);
+    expect(selection.manuallySelected, isTrue);
+    selection.observeGps(first);
+    expect(selection.active, second);
+    expect(selection.manuallySelected, isTrue);
+    selection.observeGps(second);
+    expect(selection.active, second);
+    expect(selection.manuallySelected, isFalse);
+    selection.observeGps(null);
+    expect(selection.active, isNull);
+  });
+
+  test('first GPS fix does not override an earlier manual selection', () {
+    const selected = Resort(
+      id: resortId,
+      name: 'Selected',
+      country: 'A',
+      position: LatLng(46, 10),
+    );
+    const nearby = Resort(
+      id: otherId,
+      name: 'Nearby',
+      country: 'B',
+      position: LatLng(45, 25),
+    );
+    final selection = TelemetryResortSelection()..select(selected);
+    selection.observeGps(nearby);
+    expect(selection.active, selected);
+    expect(selection.manuallySelected, isTrue);
+    selection.followGps(nearby);
+    expect(selection.active, nearby);
+    expect(selection.manuallySelected, isFalse);
+  });
 
   test('bundled index searches and matches the existing resorts', () async {
     final index = await ResortIndex.load();

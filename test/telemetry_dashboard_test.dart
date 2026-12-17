@@ -1,8 +1,12 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/widgets/telemetry_dashboard.dart';
+import 'package:flutter_application_ski/theme/space_theme.dart';
+
+import 'helpers/space_test_fonts.dart';
 
 void main() {
+  setUpAll(loadSpaceTestFonts);
   for (final screenHeight in [600.0, 1200.0]) {
     for (final safeBottom in [0.0, 24.0]) {
       testWidgets(
@@ -21,6 +25,7 @@ void main() {
           var mapTaps = 0;
           await tester.pumpWidget(
             MaterialApp(
+              theme: buildSpaceTheme(),
               home: Scaffold(
                 extendBody: true,
                 bottomNavigationBar: const SafeArea(
@@ -164,6 +169,7 @@ void main() {
     ) async {
       await tester.pumpWidget(
         MaterialApp(
+          theme: buildSpaceTheme(),
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context)
                 .copyWith(textScaler: TextScaler.linear(textScale)),

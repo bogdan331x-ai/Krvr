@@ -23,16 +23,9 @@ class HomeSectionBar extends StatelessWidget {
     Icons.cloud_outlined,
     Icons.person_outline,
   ];
-  static const _accents = [
-    SpacePalette.blue,
-    SpacePalette.orange,
-    SpacePalette.blue,
-    SpacePalette.red,
-  ];
-
   @override
   Widget build(BuildContext context) {
-    final accent = _accents[selectedIndex];
+    const accent = SpacePalette.orange;
     return SizedBox(
       height: 38,
       child: ClipRRect(
@@ -67,8 +60,8 @@ class HomeSectionBar extends StatelessWidget {
                             end: Alignment.bottomRight,
                             colors: [
                               accent.withValues(alpha: 0.26),
-                              SpacePalette.blue.withValues(alpha: 0.12),
-                              SpacePalette.red.withValues(alpha: 0.08),
+                              SpacePalette.orangeLight.withValues(alpha: 0.12),
+                              SpacePalette.orangeDeep.withValues(alpha: 0.08),
                               SpacePalette.orange.withValues(alpha: 0.1),
                             ],
                             stops: const [0, 0.38, 0.72, 1],

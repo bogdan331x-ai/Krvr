@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive.dart';
 import 'package:path_provider/path_provider.dart';
@@ -203,7 +204,8 @@ class GitHubUpdateService {
             'The APK download was incomplete. Please try again.',
           );
         }
-        await _validateApk(partialFile);
+        final partialPath = partialFile.path;
+        await Isolate.run(() => _validateApk(File(partialPath)));
         await partialFile.rename(apkFile.path);
         return apkFile;
       } on Object catch (error, stackTrace) {

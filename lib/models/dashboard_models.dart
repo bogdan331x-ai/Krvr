@@ -199,11 +199,13 @@ class _AccountProfile {
   final String username;
   final int avatarIndex;
   final Uint8List? photoBytes;
+  final DateTime? birthDate;
 
   const _AccountProfile({
     required this.username,
     required this.avatarIndex,
     required this.photoBytes,
+    required this.birthDate,
   });
 }
 
@@ -336,26 +338,6 @@ class _PersonalRecords {
       ),
     );
   }
-}
-
-class _LeaderboardEntry {
-  final String username;
-  final int avatarIndex;
-  final Uint8List? photoBytes;
-  final bool isCurrentUser;
-  final double downhillDistanceKm;
-  final int verticalDropM;
-  final double maxSpeedKmh;
-
-  const _LeaderboardEntry({
-    required this.username,
-    required this.avatarIndex,
-    required this.photoBytes,
-    required this.isCurrentUser,
-    required this.downhillDistanceKm,
-    required this.verticalDropM,
-    required this.maxSpeedKmh,
-  });
 }
 
 class _LiveMapSnapshot {

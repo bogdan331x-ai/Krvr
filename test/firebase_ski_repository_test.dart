@@ -5,6 +5,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/firebase_ski_repository.dart';
 
 void main() {
+  test('friend search reads public avatar and available activity count', () {
+    final result = FriendSearchResult.fromDocument('uid', {
+      'username': ' Rider ',
+      'avatarIndex': 2,
+      'activityCount': 12,
+    });
+    expect(result.uid, 'uid');
+    expect(result.username, 'Rider');
+    expect(result.avatarIndex, 2);
+    expect(result.activityCount, 12);
+    expect(
+      FriendSearchResult.fromDocument('legacy', {'username': 'Legacy'})
+          .activityCount,
+      isNull,
+    );
+    expect(
+      FriendSearchResult.fromDocument('bad', {
+        'username': 'Bad',
+        'activityCount': -1,
+      }).activityCount,
+      isNull,
+    );
+    expect(
+      () => FriendSearchResult.fromDocument('uid', {'username': ''}),
+      throwsFormatException,
+    );
+  });
+
   test('sanitizes non-finite numbers before JSON or Firestore writes', () {
     final sanitized = sanitizeAccountData({
       'todayStats': {'distance': double.nan, 'speed': double.infinity},

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:diacritic/diacritic.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -31,7 +32,8 @@ class ResortIndex {
   final Map<String, Resort> _byId;
   final Map<Resort, String> _searchText = {};
 
-  static Future<ResortIndex> load() async => ResortIndex.parse(
+  static Future<ResortIndex> load() async => compute(
+    ResortIndex.parse,
     await rootBundle.loadString('assets/data/resorts_index.json'),
   );
 

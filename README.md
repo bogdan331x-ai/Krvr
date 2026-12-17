@@ -4,9 +4,26 @@ Krvr is a Flutter ski tracking application.
 
 Friends, Weather and Account are available in the Home tab.
 
+## Legal documents
+
+Terms & Conditions and the Privacy Policy are available in My Account and
+during account creation. The email sign-up form requires acceptance; Google
+sign-in asks for acceptance on every attempt, including for existing accounts.
+This UI does not store a consent history. The documents should be reviewed by
+legal counsel before release.
+
+## Email authentication
+
+After entering an email, choose Sign in or Create account. Firebase email
+enumeration protection can prevent the app from determining whether an account
+exists, so the app does not probe accounts with a random password. A
+`user-not-found` or ambiguous `invalid-credential` response opens account
+creation; the latter can also mean a wrong password, so existing users can
+return to Sign in or reset their password.
+
 ## Android releases
 
-Current app version: 0.2.8 (build 9).
+Current app version: 0.2.9 (build 29).
 
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
 
@@ -29,15 +46,19 @@ For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.2.8` with the signed APK to make it available to the
-in-app checker. Each release must increase Android's build number and use the
+app version. Publish `v0.2.9+29` with the signed APK to make this build visible
+to installations already on an earlier 0.2.9 build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
-The app checks the Krvr GitHub Releases page automatically and from Account.
+The app checks the Krvr GitHub Releases page automatically and from My Account.
+On Android, choose **Update Now** to download the APK and open the installer.
+The progress dialog can be hidden while the download continues; return to
+**My Account** to see its progress. Downloads do not continue if the app exits.
 Version tags follow semantic-version precedence; build metadata is normally
-ignored. An explicitly numeric build in a tag such as `v0.2.8+9` is also
+ignored. An explicitly numeric build in a tag such as `v0.2.9+29` is also
 compared with the installed build number, while a tag without one never triggers
-an update for the same version. The Android installer requires user confirmation.
+an update for the same version. The Android installer requires user confirmation and may require
+permission to install unknown apps.
 If the APK is missing or the platform is not Android, installation is disabled.
 
 ## iOS builds
@@ -119,14 +140,26 @@ shared only with users the owner has added as friends. Deploy the updated
 `firestore.rules` before using this feature; existing users publish their
 thumbnail on their next account save.
 
+Friend search shows a profile preview before sending an invite. The public
+profile exposes the preset avatar and the total number of recorded activities
+to signed-in users; sessions stay private and photos are shared only with
+permitted friends.
+Existing accounts publish their activity count on their next successful account
+save, so older profiles may temporarily show the count as unavailable.
+The friends leaderboard includes friends without a live location; location
+actions are available only while their shared location is available.
+
 ## Session history and GPX
 
 Telemetry shows the recorded route above an expandable stats sheet. Start a
 session, then use Pause/Resume or Stop. Pausing excludes time and movement from
 the recording while live GPS and opted-in location sharing continue. Resuming
 starts a new route segment, including for short pauses.
-Telemetry uses the same OpenFreeMap Light style and hillshade as Map, with the
-nearby resort's pistes and available labels, without the full Map controls.
+Telemetry uses the same map data and styling as Map for one resort at a time.
+It follows the nearby GPS resort, or a resort explicitly selected on Map.
+A manual selection remains active until GPS enters a different resort or a
+recording starts at a nearby resort. Without GPS or a selection, no resort is
+loaded. The route and GPS marker remain visible independently of the resort.
 
 Recordings and saved tracks are matched to the nearest indexed resort within
 20 km, using sampled track points where available. The index contains resort
@@ -135,6 +168,9 @@ nearby match is saved as an unknown resort.
 
 The History tab shows saved routes and session statistics. New recordings save
 timestamped GPS samples, enabling altitude and speed charts and GPX sharing.
+Open an activity's menu to share a GPX file, preview and share a PNG card
+containing the displayed map and statistics, or delete the session after
+confirmation. Map tiles in the shared card depend on network availability.
 Older routes can be exported without timestamps or elevation; Strava may reject
 such files. Sessions without coordinates cannot be exported.
 
@@ -143,12 +179,17 @@ altitude drop of at least 3 m between samples and speed above 2 km/h. A climb,
 stop, missing reading, or gap over 30 seconds ends a run. Moving time sums
 intervals with speed above 2 km/h and excludes gaps over 30 seconds. Metrics
 remain unavailable where there are not enough usable samples. Existing distance,
-vertical and speed calculations are unchanged.
+vertical and speed calculations are unchanged. Duration excludes pauses;
+elapsed time includes them and is unavailable for sessions without a start time.
 
 Weather is provided by Open-Meteo without an API key. A current weather snapshot
 is requested for the detected resort during a new recording when available; older sessions
 show unavailable weather. Home conditions refresh every five minutes while the
 app is active, when returning to Home, and when the app resumes.
+In Weather, search for a resort and select **Add to Home** to save one resort
+in the account profile. Selecting another resort lets you replace it, and
+**Remove from Home** clears it. The saved forecast is separate from GPS-based
+mountain conditions; tapping its Home card opens Weather for that resort.
 
 ## Account deletion
 

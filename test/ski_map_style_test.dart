@@ -5,8 +5,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/widgets/map_mode_selector.dart';
 import 'package:flutter_application_ski/widgets/ski_map_art.dart';
 import 'package:flutter_application_ski/widgets/ski_map_relief.dart';
+import 'package:flutter_application_ski/theme/space_theme.dart';
+
+import 'helpers/space_test_fonts.dart';
 
 void main() {
+  setUpAll(loadSpaceTestFonts);
   testWidgets('map artwork renders usable PNG images', (tester) async {
     await tester.runAsync(() async {
       for (final render in [renderForestPattern, renderSkierMarker]) {
@@ -33,9 +37,16 @@ void main() {
   testWidgets('map selector switches between Satellite and Light', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(320, 600);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     var mode = MapMode.satellite;
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildSpaceTheme(),
         home: StatefulBuilder(
           builder: (context, setState) => Scaffold(
             body: MapModeSelector(

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing version tag to publish (for example v0.2.8)
+        description: Existing version tag to publish (for example v0.2.9+29)
         required: true
-        default: v0.2.8
+        default: v0.2.9+29
         type: string
 
 permissions:

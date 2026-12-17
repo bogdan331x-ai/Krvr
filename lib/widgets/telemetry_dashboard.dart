@@ -21,6 +21,7 @@ class TelemetryDashboard extends StatefulWidget {
     required this.onStartStop,
     required this.onPauseResume,
     this.mapDataError,
+    this.isSatellite = false,
   });
 
   final bool isRecording;
@@ -39,6 +40,7 @@ class TelemetryDashboard extends StatefulWidget {
   final VoidCallback onStartStop;
   final VoidCallback onPauseResume;
   final String? mapDataError;
+  final bool isSatellite;
 
   @override
   State<TelemetryDashboard> createState() => _TelemetryDashboardState();
@@ -157,12 +159,15 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
                 color: const Color(0xBB101629),
                 borderRadius: BorderRadius.circular(6),
               ),
-              child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 child: Text(
-                  '© OpenFreeMap / OpenMapTiles · © OpenStreetMap contributors\n'
-                  'Elevation © AWS Terrain Tiles / Mapzen',
-                  style: TextStyle(color: Colors.white, fontSize: 9),
+                  widget.isSatellite
+                      ? 'Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community\n'
+                            '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen'
+                      : '© OpenFreeMap / OpenMapTiles · © OpenStreetMap contributors\n'
+                            'Elevation © AWS Terrain Tiles / Mapzen',
+                  style: const TextStyle(color: Colors.white, fontSize: 9),
                 ),
               ),
             ),

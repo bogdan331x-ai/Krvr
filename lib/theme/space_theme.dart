@@ -1,16 +1,69 @@
 import 'package:material_ui/material_ui.dart';
 
 abstract final class SpacePalette {
-  static const background = Color(0xFF070912);
-  static const night = Color(0xFF0B0E1A);
-  static const surface = Color(0xFF141B2D);
-  static const text = Color(0xFFF4F7FF);
+  static const background = Color(0xFF090D16);
+  static const night = Color(0xFF0B101B);
+  static const surface = Color(0xFF111827);
+  static const text = Color(0xFFF8FAFC);
   static const muted = Color(0xFFA8B5CB);
   static const blue = Color(0xFF82C5FF);
-  static const orange = Color(0xFFFFAD70);
-  static const orangeDeep = Color(0xFFF48757);
+  static const orange = Color(0xFFFF7A1A);
+  static const orangeLight = Color(0xFFFFA34D);
+  static const orangeDeep = Color(0xFFD94800);
   static const red = Color(0xFFFF7B82);
   static const border = Color(0x20FFFFFF);
+}
+
+const spaceFontFamily = 'PlusJakartaSans';
+
+ThemeData buildSpaceTheme() {
+  final base = ThemeData.dark();
+  final text = base.textTheme.apply(
+    fontFamily: spaceFontFamily,
+    bodyColor: SpacePalette.text,
+    displayColor: SpacePalette.text,
+  );
+  final typography = text.copyWith(
+    displayLarge: text.displayLarge?.copyWith(fontWeight: FontWeight.w700),
+    displayMedium: text.displayMedium?.copyWith(fontWeight: FontWeight.w700),
+    displaySmall: text.displaySmall?.copyWith(fontWeight: FontWeight.w700),
+    headlineLarge: text.headlineLarge?.copyWith(fontWeight: FontWeight.w700),
+    headlineMedium: text.headlineMedium?.copyWith(fontWeight: FontWeight.w700),
+    headlineSmall: text.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+    titleLarge: text.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+    titleMedium: text.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+    titleSmall: text.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+    bodyLarge: text.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+    bodyMedium: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+    bodySmall: text.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+    labelLarge: text.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+    labelMedium: text.labelMedium?.copyWith(fontWeight: FontWeight.w700),
+    labelSmall: text.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+  );
+  return base.copyWith(
+    scaffoldBackgroundColor: SpacePalette.background,
+    textTheme: typography,
+    primaryTextTheme: typography,
+    iconTheme: const IconThemeData(size: 20, weight: 400),
+    primaryIconTheme: const IconThemeData(size: 20, weight: 400),
+    cardTheme: CardThemeData(
+      color: SpacePalette.surface.withValues(alpha: 0.72),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: const BorderSide(color: SpacePalette.border),
+      ),
+    ),
+    colorScheme: const ColorScheme.dark(
+      primary: SpacePalette.orange,
+      onPrimary: SpacePalette.background,
+      secondary: SpacePalette.orangeLight,
+      onSecondary: SpacePalette.background,
+      surface: SpacePalette.surface,
+      onSurface: SpacePalette.text,
+      error: SpacePalette.red,
+    ),
+  );
 }
 
 class SpaceBackground extends StatelessWidget {

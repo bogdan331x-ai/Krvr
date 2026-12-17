@@ -7,7 +7,46 @@ import 'package:flutter_application_ski/widgets/accent_reflection.dart';
 import 'package:flutter_application_ski/widgets/home_section_bar.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'helpers/space_test_fonts.dart';
+
 void main() {
+  setUpAll(loadSpaceTestFonts);
+
+  testWidgets('application theme provides the bundled font to text and buttons', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: Column(
+            children: [
+              const Text('Mountain conditions'),
+              FilledButton(onPressed: () {}, child: const Text('Start')),
+            ],
+          ),
+        ),
+      ),
+    );
+    final style = tester
+        .widget<DefaultTextStyle>(
+          find.ancestor(
+            of: find.text('Mountain conditions'),
+            matching: find.byType(DefaultTextStyle),
+          ).first,
+        )
+        .style;
+    expect(style.fontFamily, spaceFontFamily);
+    expect(style.fontWeight, FontWeight.w600);
+    final button = tester.widget<FilledButton>(find.byType(FilledButton));
+    final context = tester.element(find.byType(FilledButton));
+    expect(
+      button.style?.backgroundColor?.resolve({}) ??
+          Theme.of(context).colorScheme.primary,
+      SpacePalette.orange,
+    );
+  });
+
   testWidgets('home submenu stays compact and selects each section', (
     tester,
   ) async {
@@ -19,10 +58,10 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             key: UniqueKey(),
+            theme: buildSpaceTheme(),
             builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(
-                context,
-              ).copyWith(textScaler: TextScaler.linear(scale)),
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(scale)),
               child: child!,
             ),
             home: Scaffold(
@@ -73,7 +112,9 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('home submenu disables interaction when requested', (tester) async {
+  testWidgets('home submenu disables interaction when requested', (
+    tester,
+  ) async {
     var changed = false;
     await tester.pumpWidget(
       MaterialApp(
@@ -112,30 +153,31 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('accent reflection follows the selected tab without blocking taps', (
-    tester,
-  ) async {
-    var taps = 0;
-    Widget buildBar(int selected, Color accent) => MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: RepaintBoundary(
-            key: const ValueKey('bar'),
-            child: SizedBox(
-              width: 320,
-              height: 74,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(36),
-                child: ColoredBox(
-                  color: SpacePalette.background,
-                  child: AccentReflection(
-                    selectedIndex: selected,
-                    itemCount: 4,
-                    accent: accent,
-                    horizontalInset: 7,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => taps++,
+  testWidgets(
+    'accent reflection follows the selected tab without blocking taps',
+    (tester) async {
+      var taps = 0;
+      Widget buildBar(int selected, Color accent) => MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: RepaintBoundary(
+              key: const ValueKey('bar'),
+              child: SizedBox(
+                width: 320,
+                height: 74,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(36),
+                  child: ColoredBox(
+                    color: SpacePalette.background,
+                    child: AccentReflection(
+                      selectedIndex: selected,
+                      itemCount: 4,
+                      accent: accent,
+                      horizontalInset: 7,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => taps++,
+                      ),
                     ),
                   ),
                 ),
@@ -143,45 +185,63 @@ void main() {
             ),
           ),
         ),
-      ),
-    );
-
-    Future<int> channelAt(int x, int y, int channel) async {
-      final boundary = tester.renderObject<RenderRepaintBoundary>(
-        find.byKey(const ValueKey('bar')),
       );
-      final result = await tester.runAsync(() async {
-        final image = await boundary.toImage(pixelRatio: 1);
-        try {
-          final bytes = await image.toByteData(
-            format: ui.ImageByteFormat.rawRgba,
-          );
-          return bytes!.getUint8((y * image.width + x) * 4 + channel);
-        } finally {
-          image.dispose();
-        }
-      });
-      return result!;
-    }
 
-    await tester.pumpWidget(buildBar(0, SpacePalette.blue));
-    await tester.pump();
-    expect(await channelAt(45, 60, 2), greaterThan(await channelAt(275, 60, 2)));
-    expect(await channelAt(45, 1, 2), greaterThan(await channelAt(275, 1, 2)));
-    await tester.tap(find.byType(AccentReflection));
-    expect(taps, 1);
+      Future<int> channelAt(int x, int y, int channel) async {
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(const ValueKey('bar')),
+        );
+        final result = await tester.runAsync(() async {
+          final image = await boundary.toImage(pixelRatio: 1);
+          try {
+            final bytes = await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            );
+            return bytes!.getUint8((y * image.width + x) * 4 + channel);
+          } finally {
+            image.dispose();
+          }
+        });
+        return result!;
+      }
 
-    await tester.pumpWidget(buildBar(3, SpacePalette.red));
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(await channelAt(275, 60, 0), greaterThan(await channelAt(45, 60, 0)));
-    expect(await channelAt(275, 1, 0), greaterThan(await channelAt(45, 1, 0)));
+      await tester.pumpWidget(buildBar(0, SpacePalette.blue));
+      await tester.pump();
+      expect(
+        await channelAt(45, 60, 2),
+        greaterThan(await channelAt(275, 60, 2)),
+      );
+      expect(
+        await channelAt(45, 1, 2),
+        greaterThan(await channelAt(275, 1, 2)),
+      );
+      await tester.tap(find.byType(AccentReflection));
+      expect(taps, 1);
 
-    await tester.pumpWidget(buildBar(1, SpacePalette.orange));
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(await channelAt(122, 60, 1), greaterThan(await channelAt(275, 60, 1)));
-    expect(await channelAt(122, 1, 1), greaterThan(await channelAt(275, 1, 1)));
-    expect(tester.takeException(), isNull);
-  });
+      await tester.pumpWidget(buildBar(3, SpacePalette.red));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        await channelAt(275, 60, 0),
+        greaterThan(await channelAt(45, 60, 0)),
+      );
+      expect(
+        await channelAt(275, 1, 0),
+        greaterThan(await channelAt(45, 1, 0)),
+      );
+
+      await tester.pumpWidget(buildBar(1, SpacePalette.orange));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        await channelAt(122, 60, 1),
+        greaterThan(await channelAt(275, 60, 1)),
+      );
+      expect(
+        await channelAt(122, 1, 1),
+        greaterThan(await channelAt(275, 1, 1)),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

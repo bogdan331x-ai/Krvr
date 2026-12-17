@@ -19,10 +19,11 @@ maplibre.HillshadeLayerProperties skiMapHillshade(MapMode mode) {
 maplibre.TerrainProperties? skiMapTerrain(
   MapMode mode, {
   required bool enabled,
+  String source = 'terrain-dem',
 }) {
   if (!enabled) return null;
   return maplibre.TerrainProperties(
-    source: 'terrain-dem',
+    source: source,
     exaggeration: mode == MapMode.light ? 1.3 : 1.15,
   );
 }
