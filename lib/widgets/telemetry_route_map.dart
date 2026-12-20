@@ -228,7 +228,12 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       final token = await mapbox.MapboxOptions.accessToken;
       if (!mounted || generation != _generation) return;
       if (token.isEmpty) {
-        _showFallback('Mapbox access token is missing.', generation);
+        _showFallback(
+          MapConfig.accessToken.isEmpty
+              ? MapConfig.missingAccessTokenMessage
+              : 'Mapbox access token is unavailable.',
+          generation,
+        );
         return;
       }
       setState(() => _checkingToken = false);

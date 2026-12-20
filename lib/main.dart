@@ -662,6 +662,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _mapLibreFailed = !_mapboxAvailable;
   String? _mapFailureReason = _mapboxAvailable
       ? null
+      : (kIsWeb ||
+                defaultTargetPlatform == TargetPlatform.android ||
+                defaultTargetPlatform == TargetPlatform.iOS) &&
+            MapConfig.accessToken.isEmpty
+      ? MapConfig.missingAccessTokenMessage
       : 'Mapbox is unavailable on this device or its access token is missing.';
   bool _mapLibreStyleReady = false;
   bool _mapLibreLayersInstalling = false;

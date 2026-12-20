@@ -1,3 +1,13 @@
+# Krvr 0.3.1
+
+- Tokenul public Mapbox este inclus în buildul de release, cu verificare explicită.
+- Updaterul selectează APK-ul corespunzător tag-ului de release.
+
+# Krvr 0.3.0+31
+
+- Diagnostic clar pentru lipsa tokenului public Mapbox și instrucțiuni pentru
+  includerea lui în APK la compilare.
+
 # Krvr 0.3.0
 
 - Procesare extinsă a pârtiilor: filtre mai permisive, conversie pentru

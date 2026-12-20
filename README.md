@@ -23,7 +23,7 @@ return to Sign in or reset their password.
 
 ## Android releases
 
-Current app version: 0.3.0 (build 30). See [CHANGELOG.md](CHANGELOG.md) for
+Current app version: 0.3.1 (build 32). See [CHANGELOG.md](CHANGELOG.md) for
 release notes and known limitations.
 
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
@@ -43,11 +43,28 @@ build rather than falling back. When no signing configuration is present, local
 release builds use the debug key with a warning. CI requires release credentials.
 Debug-signed APKs cannot update installations signed with another key.
 
+For Mapbox, copy `mapbox.local.json.example` to the ignored
+`mapbox.local.json` and set `MAPBOX_ACCESS_TOKEN` to a public `pk.*` token.
+Never put a secret `sk.*` token in the app. Optionally set
+`MAPBOX_STYLE_MONOCHROME` to override the default style URL. Build with:
+
+```powershell
+flutter build apk --release --dart-define-from-file=mapbox.local.json
+adb -s <android-device-id> install -r build\app\outputs\flutter-apk\app-release.apk
+```
+
+The define is compiled into the APK, not loaded from the local file on the
+phone. Rebuild and reinstall an existing APK if the token was missing. The
+Android method-channel fallback has no native handler in this project; neither
+the app manifest nor app resources provide a token. Do not uninstall an existing
+app to work around a signing mismatch without backing up its data.
+
 For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
-`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and
+the public `pk.*` token in `MAPBOX_ACCESS_TOKEN`.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.3.0+30` with the signed APK to make this build visible
+app version. Publish `v0.3.1` with the signed APK to make this build visible
 to installations on an earlier build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
@@ -56,7 +73,7 @@ On Android, choose **Update Now** to download the APK and open the installer.
 The progress dialog can be hidden while the download continues; return to
 **My Account** to see its progress. Downloads do not continue if the app exits.
 Version tags follow semantic-version precedence; build metadata is normally
-ignored. An explicitly numeric build in a tag such as `v0.3.0+30` is also
+ignored. An explicitly numeric build in a tag such as `v0.3.1+32` is also
 compared with the installed build number, while a tag without one never triggers
 an update for the same version. The Android installer requires user confirmation and may require
 permission to install unknown apps.

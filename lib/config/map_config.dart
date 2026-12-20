@@ -9,6 +9,9 @@ abstract final class MapConfig {
     'MAPBOX_STYLE_MONOCHROME',
   );
   static const accessToken = String.fromEnvironment('MAPBOX_ACCESS_TOKEN');
+  static const missingAccessTokenMessage =
+      'MAPBOX_ACCESS_TOKEN is missing. Rebuild with '
+      '--dart-define-from-file=mapbox.local.json using a public token.';
   static const _channel = MethodChannel('krvr/map_config');
 
   static String get monochromeStyleUrl => _configuredMonochromeStyleUrl.isEmpty
@@ -42,7 +45,7 @@ abstract final class MapConfig {
     }
     final token = await resolveAccessToken();
     if (token.isEmpty) {
-      debugPrint('Mapbox access token is missing.');
+      debugPrint(missingAccessTokenMessage);
       return;
     }
     MapboxOptions.setAccessToken(token);

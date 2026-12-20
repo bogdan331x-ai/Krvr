@@ -139,11 +139,16 @@ void main() {
       expect(status('v0.2.9', '0.2.9', '29'), GitHubUpdateStatus.upToDate);
       expect(status('v0.2.9+29', '0.2.9', '29'), GitHubUpdateStatus.upToDate);
       expect(status('v0.2.9+30', '0.2.9', '29'), GitHubUpdateStatus.available);
-      expect(status('v0.3.0+29', '0.2.9', '29'), GitHubUpdateStatus.incompatibleBuild);
+      expect(
+        status('v0.3.0+29', '0.2.9', '29'),
+        GitHubUpdateStatus.incompatibleBuild,
+      );
       expect(status('v0.3.0+30', '0.2.9', '29'), GitHubUpdateStatus.available);
     });
 
     test('uses an explicit numeric release build without update loops', () {
+      expect(status('v0.3.0+31', '0.3.0', '30'), GitHubUpdateStatus.available);
+      expect(status('v0.3.0+31', '0.3.0', '31'), GitHubUpdateStatus.upToDate);
       expect(status('v0.2.8+10', '0.2.8', '9'), GitHubUpdateStatus.available);
       expect(status('v0.2.8+10', '0.2.8', '10'), GitHubUpdateStatus.upToDate);
       expect(status('v0.2.8+9', '0.2.8', '10'), GitHubUpdateStatus.upToDate);
@@ -163,6 +168,17 @@ void main() {
       expect(status('v0.2.8+10', '0.2.8', ''), GitHubUpdateStatus.upToDate);
     });
 
+    test('recognizes 0.3.1 with and without a numeric build tag', () {
+      for (final tag in ['0.3.1', 'v0.3.1', 'v0.3.1+32']) {
+        expect(status(tag, '0.3.0', '31'), GitHubUpdateStatus.available);
+        expect(status(tag, '0.3.1', '32'), GitHubUpdateStatus.upToDate);
+      }
+      expect(
+        status('v0.3.1+32', '0.3.0', '32'),
+        GitHubUpdateStatus.incompatibleBuild,
+      );
+    });
+
     test('preserves prerelease precedence even with a newer build', () {
       expect(
         status('v0.2.8-rc.2+20', '0.2.8', '9'),
@@ -176,6 +192,25 @@ void main() {
   });
 
   group('GitHubRelease parsing', () {
+    test('selects the workflow APK for each 0.3.1 tag format', () {
+      for (final tag in ['v0.3.1', 'v0.3.1+32']) {
+        final assetName = 'ski-app-$tag.apk';
+        final release = GitHubRelease.fromJson({
+          'tag_name': tag,
+          'assets': [
+            {
+              'name': assetName,
+              'browser_download_url':
+                  'https://github.com/bogdan331x-ai/Krvr/releases/download/$tag/$assetName',
+            },
+          ],
+        });
+
+        expect(release!.apkAssetName, assetName);
+        expect(release.hasApk, isTrue);
+      }
+    });
+
     test('finds an APK asset case-insensitively', () {
       final release = GitHubRelease.fromJson({
         'tag_name': 'v0.4.0',
@@ -184,8 +219,12 @@ void main() {
         'html_url': 'https://github.com/bogdan331x-ai/ski-tracking-app/releases/tag/v0.4.0',
         'assets': [
           {
+            'name': 'ski-app-v0.3.0.apk',
+            'browser_download_url': 'https://github.com/bogdan331x-ai/Krvr/releases/download/v0.3.0/ski-app-v0.3.0.apk',
+          },
+          {
             'name': 'ski-app-v0.4.0.APK',
-            'browser_download_url': 'https://github.com/bogdan331x-ai/ski-tracking-app/releases/download/v0.4.0/ski-app.apk',
+            'browser_download_url': 'https://github.com/bogdan331x-ai/ski-tracking-app/releases/download/v0.4.0/ski-app-v0.4.0.APK',
           },
         ],
       });
@@ -195,6 +234,20 @@ void main() {
       expect(release.body, 'Bug fixes');
       expect(release.apkAssetName, 'ski-app-v0.4.0.APK');
       expect(release.hasApk, isTrue);
+    });
+
+    test('does not select an APK for a different release tag', () {
+      final release = GitHubRelease.fromJson({
+        'tag_name': 'v0.3.1',
+        'assets': [
+          {
+            'name': 'ski-app-v0.3.0.apk',
+            'browser_download_url': 'https://github.com/bogdan331x-ai/Krvr/releases/download/v0.3.0/ski-app-v0.3.0.apk',
+          },
+        ],
+      });
+
+      expect(release!.hasApk, isFalse);
     });
 
     test(
@@ -219,7 +272,7 @@ void main() {
         'tag_name': 'v0.5.0',
         'assets': [
           {
-            'name': 'app.apk',
+            'name': 'ski-app-v0.5.0.apk',
             'browser_download_url': 'https://example.com/app.apk',
           },
         ],
@@ -232,7 +285,7 @@ void main() {
         'tag_name': 'v0.2.8',
         'assets': [
           {
-            'name': 'app.apk',
+            'name': 'ski-app-v0.2.8.apk',
             'browser_download_url': 'http://github.com/app.apk',
           },
         ],

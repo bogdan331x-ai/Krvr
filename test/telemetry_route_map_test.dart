@@ -830,7 +830,10 @@ void main() {
     expect(fake.style.sourceAdds, sourceAdds);
     expect(fake.style.layers, hasLength(layerCount));
     expect(fake.style.sources['telemetry-pistes']!['features'], isNotEmpty);
-    expect(fake.style.lineLayouts['telemetry-piste-glow']!['line-cap'], 'round');
+    expect(
+      fake.style.lineLayouts['telemetry-piste-glow']!['line-cap'],
+      'round',
+    );
     expect(find.byType(mapbox.MapWidget), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
@@ -856,7 +859,8 @@ void main() {
     await tester.pump();
     expect(find.byType(mapbox.MapWidget), findsNothing);
     expect(find.byType(fallback.FlutterMap), findsOneWidget);
-    expect(find.text('Mapbox access token is missing.'), findsOneWidget);
+    expect(find.textContaining('MAPBOX_ACCESS_TOKEN'), findsOneWidget);
+    expect(find.textContaining('--dart-define-from-file='), findsOneWidget);
     expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
     expect(
       tester

@@ -33,6 +33,31 @@ void main() {
     expect(await MapConfig.resolveAccessToken(), 'pk.native-test-token');
   });
 
+  test('Missing token logs the required build define', () async {
+    if (MapConfig.accessToken.isNotEmpty) return;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel('krvr/map_config');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+      debugPrint = previousDebugPrint;
+    });
+
+    await MapConfig.configure();
+
+    expect(messages, hasLength(1));
+    expect(messages.single, contains('MAPBOX_ACCESS_TOKEN'));
+    expect(messages.single, contains('--dart-define-from-file='));
+  });
+
   test(
     'Dart-defined token takes priority over Android configuration',
     () async {

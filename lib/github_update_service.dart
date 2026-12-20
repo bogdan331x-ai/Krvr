@@ -49,7 +49,7 @@ class GitHubRelease {
       final url = asset['browser_download_url'];
       final uri = url is String ? Uri.tryParse(url) : null;
       if (name is String &&
-          name.toLowerCase().endsWith('.apk') &&
+          name.toLowerCase() == 'ski-app-$tagName.apk'.toLowerCase() &&
           url is String &&
           uri?.scheme == 'https' &&
           uri?.host == 'github.com') {

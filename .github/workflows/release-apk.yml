@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: Existing version tag to publish (for example v0.2.9+29)
+        description: Existing version tag to publish (for example v0.3.1)
         required: true
-        default: v0.2.9+29
+        default: v0.3.1
         type: string
 
 permissions:
@@ -57,16 +57,22 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MAPBOX_ACCESS_TOKEN: ${{ secrets.MAPBOX_ACCESS_TOKEN }}
         run: |
           set -euo pipefail
           : "${ANDROID_KEYSTORE_BASE64:?Android release keystore secret is required}"
           : "${ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
           : "${ANDROID_KEY_ALIAS:?Android release key alias is required}"
           : "${ANDROID_KEY_PASSWORD:?Android release key password is required}"
+          : "${MAPBOX_ACCESS_TOKEN:?Mapbox public access token secret is required}"
+          case "$MAPBOX_ACCESS_TOKEN" in
+            pk.?*) ;;
+            *) echo "MAPBOX_ACCESS_TOKEN must be a public Mapbox token (pk.*)." >&2; exit 1 ;;
+          esac
           umask 077
           trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-          flutter build apk --release
+          flutter build apk --release --dart-define=MAPBOX_ACCESS_TOKEN="$MAPBOX_ACCESS_TOKEN"
 
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/ski-app-${RELEASE_TAG}.apk"
