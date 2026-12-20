@@ -1,0 +1,29 @@
+# Krvr 0.3.0
+
+- Procesare extinsă a pârtiilor: filtre mai permisive, conversie pentru
+  `LineString`, `MultiLineString`, `Polygon` și `MultiPolygon`, buffer implicit
+  de 1.500 m la utilizarea unui bounding box și contoare pentru intrări și
+  motive de excludere.
+- Conexiuni colorate după dificultate și categorie neagră păstrată pentru
+  `black`, `expert`, `severe` și `noir`.
+- Afișare/ascundere parolă, card persistent pentru pârtia selectată, căutare în
+  History cu date `dd.MM.yyyy` și atribuire Mapbox păstrată.
+- Markere 3D squircle pentru prieteni, cu accente portocalii și de stare;
+  centrare și navigare orientativă folosind instalații și pârtii din datele
+  locale.
+- Partajare adaptivă a locației: interval normal de 10 minute, bump la
+  interacțiune și fereastră live de 5 minute. Locația proprie are marker
+  circular, fără săgeată, aliniat cu ecranul.
+- Conectare Strava OAuth, export GPX și auto-upload cu coadă de retry; funcțiile
+  Firebase sunt pregătite pentru configurare și deploy, fără secrete în cod.
+
+## Limitări cunoscute
+
+- Raportarea pipeline-ului nu contorizează încă toate geometriile nesuportate;
+  un segment care traversează bounding box-ul fără niciun vârf în zona cu
+  buffer poate fi exclus.
+- Navigarea către prieteni este orientativă, nu o rută calculată pe un graf
+  conectat. Actualizările în fundal depind de permisiuni și de Android.
+- Strava necesită configurarea și publicarea Firebase Functions și nu a fost
+  verificat cap-coadă cu un cont real. Dacă răspunsul unui upload se pierde,
+  verifică Strava înainte de a reîncerca, pentru a evita duplicatele.

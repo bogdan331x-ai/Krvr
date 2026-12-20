@@ -38,87 +38,170 @@ List<HistoryPoint> decodeHistoryPoints(String encoded) {
 String buildSessionGpx(String name, List<HistoryPoint> points) =>
     const GpxExporter().fromPoints(name: name, points: points);
 
-class HistoryScreen extends StatelessWidget {
-  const HistoryScreen({super.key, required this.sessions, this.tileProvider});
+class HistoryScreen extends StatefulWidget {
+  const HistoryScreen({
+    super.key,
+    required this.sessions,
+    this.tileProvider,
+    this.extraCardBuilder,
+  });
 
   final List<HistorySession> sessions;
   final TileProvider? tileProvider;
+  final Widget Function(HistorySession session)? extraCardBuilder;
+
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  final _searchController = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<HistorySession> get _filteredSessions {
+    if (_normalizeHistorySearch(_query).isEmpty) return widget.sessions;
+    return widget.sessions
+        .where((session) => historySessionMatchesSearch(session, _query))
+        .toList(growable: false);
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (sessions.isEmpty) {
+    final sessions = _filteredSessions;
+    if (widget.sessions.isEmpty) {
       return const Center(child: Text('No sessions yet'));
     }
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 20, 16, 112),
-      itemCount: sessions.length,
-      itemBuilder: (context, index) {
-        final session = sessions[index];
-        return Card(
-          margin: const EdgeInsets.only(bottom: 16),
-          child: InkWell(
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => _HistoryDetail(
-                  session: session,
-                  tileProvider: tileProvider,
-                ),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: TextField(
+            controller: _searchController,
+            onChanged: (value) => setState(() => _query = value),
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              labelText: 'Search activities',
+              hintText: 'Name, location or dd.MM.yyyy',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      onPressed: () {
+                        _searchController.clear();
+                        setState(() => _query = '');
+                      },
+                      icon: const Icon(Icons.clear),
+                    ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
               ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ListTile(
-                  title: Text(session.name),
-                  subtitle: Text(session.dateLabel),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  child: _MetricGrid(
-                    metrics: [
-                      (
-                        'Distance',
-                        session.distanceKm == null
-                            ? 'Unavailable'
-                            : '${session.distanceKm!.toStringAsFixed(2)} km',
-                      ),
-                      ('Duration', session.durationLabel),
-                      (
-                        'Max speed',
-                        '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
-                      ),
-                      (
-                        'Runs (est.)',
-                        session.runs?.toString() ?? 'Unavailable',
-                      ),
-                      ('Vertical', '${session.verticalDropM} m'),
-                      (
-                        'Downhill',
-                        '${session.downhillDistanceKm.toStringAsFixed(2)} km',
-                      ),
-                    ],
-                  ),
-                ),
-                SizedBox(
-                  height: 160,
-                  child: IgnorePointer(
-                    child: _RouteMap(
-                      route: session.route,
-                      segments: _routeSegments(session),
-                      tileProvider: tileProvider,
-                    ),
-                  ),
-                ),
-              ],
-            ),
           ),
-        );
-      },
+        ),
+        Expanded(
+          child: sessions.isEmpty
+              ? const Center(child: Text('No matching activities'))
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
+                  itemCount: sessions.length,
+                  itemBuilder: (context, index) {
+                    final session = sessions[index];
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 16),
+                      child: InkWell(
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => _HistoryDetail(
+                              session: session,
+                              tileProvider: widget.tileProvider,
+                            ),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            ListTile(
+                              title: Text(session.name),
+                              subtitle: Text(session.dateLabel),
+                            ),
+                            if (widget.extraCardBuilder != null)
+                              widget.extraCardBuilder!(session),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 8,
+                              ),
+                              child: _MetricGrid(
+                                metrics: [
+                                  (
+                                    'Distance',
+                                    session.distanceKm == null
+                                        ? 'Unavailable'
+                                        : '${session.distanceKm!.toStringAsFixed(2)} km',
+                                  ),
+                                  ('Duration', session.durationLabel),
+                                  (
+                                    'Max speed',
+                                    '${session.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                                  ),
+                                  (
+                                    'Runs (est.)',
+                                    session.runs?.toString() ?? 'Unavailable',
+                                  ),
+                                  ('Vertical', '${session.verticalDropM} m'),
+                                  (
+                                    'Downhill',
+                                    '${session.downhillDistanceKm.toStringAsFixed(2)} km',
+                                  ),
+                                ],
+                              ),
+                            ),
+                            SizedBox(
+                              height: 160,
+                              child: IgnorePointer(
+                                child: _RouteMap(
+                                  route: session.route,
+                                  segments: _routeSegments(session),
+                                  tileProvider: widget.tileProvider,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
+}
+
+String _normalizeHistorySearch(String value) =>
+    value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+bool historySessionMatchesSearch(HistorySession session, String query) {
+  final normalizedQuery = _normalizeHistorySearch(query);
+  if (normalizedQuery.isEmpty) return true;
+  final date = session.dateLabel.trim().toLowerCase();
+  final searchable = _normalizeHistorySearch('${session.name} $date');
+  if (searchable.contains(normalizedQuery)) return true;
+  final dateMatch = RegExp(r'(\d{1,2})\.(\d{1,2})\.(\d{4})').firstMatch(date);
+  if (dateMatch == null) return false;
+  final day = dateMatch.group(1)!;
+  final month = dateMatch.group(2)!;
+  final year = dateMatch.group(3)!;
+  final normalizedDate =
+      '${day.padLeft(2, '0')}.${month.padLeft(2, '0')}.$year';
+  return normalizedDate.toLowerCase().contains(normalizedQuery);
 }
 
 class _HistoryDetail extends StatefulWidget {
@@ -449,7 +532,10 @@ class _HistoryDetailState extends State<_HistoryDetail> {
                       'Moving time (est.)',
                       _duration(session.movingSeconds),
                     ),
-                    _DetailValue('Elapsed time', _duration(session.elapsedSeconds)),
+                    _DetailValue(
+                      'Elapsed time',
+                      _duration(session.elapsedSeconds),
+                    ),
                     _DetailValue(
                       'Downhill time (est.)',
                       _duration(session.downhillSeconds),

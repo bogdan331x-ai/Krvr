@@ -16,11 +16,13 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' as mapbox;
 import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'auth_screen.dart';
+import 'config/map_config.dart';
 import 'firebase_options.dart';
 import 'firebase_ski_repository.dart';
 import 'github_update_service.dart';
@@ -32,6 +34,7 @@ import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
 import 'services/google_auth_service.dart';
 import 'services/gps_fix_filter.dart';
+import 'services/location_watch_policy.dart';
 import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
 import 'services/session_estimates.dart';
@@ -41,6 +44,9 @@ import 'services/ski_activity_analyzer.dart';
 import 'services/telemetry_resort_selection.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
+import 'services/gpx_exporter.dart';
+import 'strava_models.dart';
+import 'strava_service.dart';
 import 'theme/space_theme.dart';
 import 'widgets/accent_reflection.dart';
 import 'widgets/add_friend_dialog.dart';
@@ -50,24 +56,192 @@ import 'widgets/home_weather_card.dart';
 import 'widgets/legal_document_sheet.dart';
 import 'widgets/favorite_resorts.dart';
 import 'widgets/map_edge_zoom.dart';
-import 'widgets/map_mode_selector.dart';
+import 'widgets/mapbox_style_support.dart';
 import 'widgets/password_reset_action.dart';
 import 'widgets/resort_search.dart';
-import 'widgets/ski_map_art.dart';
 import 'widgets/ski_map_category.dart';
 import 'widgets/ski_map_category_selector.dart';
-import 'widgets/ski_map_relief.dart';
 import 'widgets/ski_map_style.dart';
 import 'widgets/rank_dialogs.dart';
 import 'widgets/telemetry_dashboard.dart';
 import 'widgets/telemetry_route_map.dart';
+import 'widgets/user_location_map.dart';
 
 part 'models/app_constants.dart';
 part 'models/dashboard_models.dart';
 part 'services/session_data_service.dart';
 
+bool _mapboxAvailable = false;
+
+/// Translates the existing GL style properties into Mapbox style-spec layers.
+class _MapboxStyleAdapter {
+  _MapboxStyleAdapter(this.map);
+
+  final mapbox.MapboxMap map;
+
+  Future<Set<String>> getSourceIds() async => (await map.getStyleSources())
+      .whereType<mapbox.StyleObjectInfo>()
+      .map((s) => s.id)
+      .toSet();
+
+  Future<void> addImage(String id, Uint8List bytes) =>
+      map.addImage(id, 1, mapbox.StyleImage.bytes(bytes));
+
+  Future<void> addGeoJsonSource(
+    String id,
+    Map<String, dynamic> data, {
+    Map<String, Object> options = const {},
+  }) => upsertMapboxGeoJsonSource(map, id, data, options: options);
+
+  Future<void> setGeoJsonSource(String id, Map<String, dynamic> data) =>
+      map.setStyleSourceProperty(id, 'data', jsonEncode(data));
+
+  Future<void> setLayerProperties(
+    String id,
+    maplibre.LayerProperties properties,
+  ) async {
+    for (final entry in properties.toJson().entries) {
+      await map.setStyleLayerProperty(id, entry.key, entry.value);
+    }
+  }
+
+  Future<void> _addLayer(
+    String type,
+    String source,
+    String id,
+    maplibre.LayerProperties properties, {
+    Object? filter,
+    double? minzoom,
+    double? maxzoom,
+  }) async {
+    final paint = <String, dynamic>{};
+    final layout = <String, dynamic>{};
+    const symbolPaint = {
+      'icon-opacity',
+      'icon-color',
+      'icon-halo-color',
+      'icon-halo-width',
+      'icon-halo-blur',
+      'icon-translate',
+      'icon-translate-anchor',
+      'text-opacity',
+      'text-color',
+      'text-halo-color',
+      'text-halo-width',
+      'text-halo-blur',
+      'text-translate',
+      'text-translate-anchor',
+    };
+    for (final entry in properties.toJson().entries) {
+      final isLayout = type == 'symbol'
+          ? !symbolPaint.contains(entry.key)
+          : entry.key == 'visibility' ||
+                entry.key == 'line-cap' ||
+                entry.key == 'line-join' ||
+                entry.key == 'line-miter-limit' ||
+                entry.key == 'line-round-limit';
+      (isLayout ? layout : paint)[entry.key] = entry.value;
+    }
+    await map.addStyleLayer(
+      jsonEncode({
+        'id': id,
+        'type': type,
+        'source': source,
+        'filter': ?filter,
+        'minzoom': ?minzoom,
+        'maxzoom': ?maxzoom,
+        if (paint.isNotEmpty) 'paint': paint,
+        if (layout.isNotEmpty) 'layout': layout,
+      }),
+      null,
+    );
+  }
+
+  Future<void> addCircleLayer(
+    String source,
+    String id,
+    maplibre.CircleLayerProperties properties, {
+    Object? filter,
+    double? minzoom,
+    double? maxzoom,
+    bool? enableInteraction,
+  }) => _addLayer(
+    'circle',
+    source,
+    id,
+    properties,
+    filter: filter,
+    minzoom: minzoom,
+    maxzoom: maxzoom,
+  );
+
+  Future<void> addLineLayer(
+    String source,
+    String id,
+    maplibre.LineLayerProperties properties, {
+    Object? filter,
+    double? minzoom,
+    double? maxzoom,
+    bool? enableInteraction,
+  }) => _addLayer(
+    'line',
+    source,
+    id,
+    properties,
+    filter: filter,
+    minzoom: minzoom,
+    maxzoom: maxzoom,
+  );
+
+  Future<void> addSymbolLayer(
+    String source,
+    String id,
+    maplibre.SymbolLayerProperties properties, {
+    Object? filter,
+    double? minzoom,
+    double? maxzoom,
+    bool? enableInteraction,
+  }) => _addLayer(
+    'symbol',
+    source,
+    id,
+    properties,
+    filter: filter,
+    minzoom: minzoom,
+    maxzoom: maxzoom,
+  );
+
+  Future<void> addFillLayer(
+    String source,
+    String id,
+    maplibre.FillLayerProperties properties, {
+    Object? filter,
+    double? minzoom,
+    double? maxzoom,
+    bool? enableInteraction,
+  }) => _addLayer(
+    'fill',
+    source,
+    id,
+    properties,
+    filter: filter,
+    minzoom: minzoom,
+    maxzoom: maxzoom,
+  );
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await MapConfig.configure();
+  if (kIsWeb ||
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS) {
+    try {
+      _mapboxAvailable = (await mapbox.MapboxOptions.accessToken).isNotEmpty;
+    } on Object catch (error, stackTrace) {
+      debugPrint('Mapbox configuration unavailable: $error\n$stackTrace');
+    }
+  }
   try {
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
       await Firebase.initializeApp();
@@ -163,6 +337,13 @@ String _friendLocationStatus(_Friend? friend) {
   if (age <= const Duration(seconds: 45)) return 'Last seen just now';
   final minutes = (age.inSeconds + 59) ~/ 60;
   return 'Last seen $minutes min ago';
+}
+
+String _relativeFriendUpdate(DateTime lastSeenAt) {
+  final seconds = math.max(0, DateTime.now().difference(lastSeenAt).inSeconds);
+  if (seconds < 5) return 'just now';
+  if (seconds < 60) return '${seconds}s ago';
+  return '${seconds ~/ 60}m ago';
 }
 
 String _dateKey(DateTime date) =>
@@ -341,6 +522,8 @@ enum _HomeSection { home, friends, weather, me }
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     with WidgetsBindingObserver {
   final FirebaseSkiRepository _repository = FirebaseSkiRepository();
+  late final StravaService _strava = StravaService(widget.user.uid);
+  late final Future<void> _stravaInitialization;
 
   int _selectedTab = 0;
   _HomeSection _selectedHomeSection = _HomeSection.home;
@@ -383,9 +566,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int _incomingFriendInviteGeneration = 0;
   Timer? _friendPresenceExpiryTimer;
   Timer? _liveLocationHeartbeatTimer;
+  Timer? _watchRequestDebounce;
+  Timer? _incomingBumpTimer;
+  StreamSubscription<Map<String, DateTime>>? _locationWatchSubscription;
+  final _locationWatchPolicy = LocationWatchPolicy();
+  Map<String, DateTime> _incomingWatches = {};
+  Map<String, DateTime> _authorizedWatches = {};
+  final _watchRequestThrottle = WatchRequestThrottle();
+  DateTime? _lastIncomingBumpAt;
+  DateTime? _lastLocationAttemptAt;
+  DateTime? _outgoingWatchExpiresAt;
+  String? _outgoingWatchUid;
+  bool _watchRequestFailed = false;
+  bool _locationRefreshInProgress = false;
+  bool _pendingLocationBump = false;
+  Future<void> _watchWriteQueue = Future<void>.value();
   Future<void> _presenceWriteQueue = Future<void>.value();
-  DateTime? _lastPresencePublishedAt;
-  LatLng? _lastPresencePublishedPosition;
   _PersonalRecords _personalRecords = _PersonalRecords.empty;
   late _DailyStats _todayStats = _DailyStats.emptyFor(DateTime.now());
   final List<_Friend> _friends = [];
@@ -443,6 +639,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Timer? _mapLibreLiveUpdateTimer;
   StreamSubscription<User?>? _authStateSubscription;
   StreamSubscription<Position>? _positionSubscription;
+  static const resortDetailMinZoom = 11.5;
   bool _explicitSignOutInProgress = false;
   bool _accountDeletionInProgress = false;
   bool _accountDeletionBusy = false;
@@ -462,9 +659,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   String? _lastUpdatePromptedKey;
   bool _isCheckingForUpdates = false;
   bool _isUpdateDialogShowing = false;
-  bool _mapLibreFailed = false;
+  bool _mapLibreFailed = !_mapboxAvailable;
+  String? _mapFailureReason = _mapboxAvailable
+      ? null
+      : 'Mapbox is unavailable on this device or its access token is missing.';
   bool _mapLibreStyleReady = false;
   bool _mapLibreLayersInstalling = false;
+  bool _mapLibreStyleReloadPending = false;
+  bool _mapLibreStyleLoaded = false;
+  int _mapLibreStyleEpoch = 0;
+  Timer? _mapboxTerrainDiagnosticTimer;
+  final MapboxReliefQueue _mapboxReliefQueue = MapboxReliefQueue();
+  bool _mapboxTerrainUpdating = false;
   final Set<String> _mapLibreSourceIds = {};
   bool _mapLibreRefreshing = false;
   bool _mapLibreRefreshPending = false;
@@ -477,6 +683,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     'live-source',
     'track-source',
     'resorts-source',
+    'navigation-source',
   };
   String _locationStatus = 'GPS waiting';
   LatLng? _currentPosition;
@@ -491,12 +698,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   double? _lastAltitudeM;
 
   bool _showReliefContours = true;
-  bool _useMapLibre = true;
-  MapMode _mapStyleMode = MapMode.light;
+  bool _useMapLibre = _mapboxAvailable;
   int _mapStyleGeneration = 0;
+  int? _mapboxViewportGeneration;
+  mapbox.CameraViewportState? _mapboxInitialViewport;
   bool _is3DEnabled = true;
   final MapController _mapController = MapController();
-  maplibre.MapLibreMapController? _mapLibreController;
+  _MapboxStyleAdapter? _mapLibreController;
   final Set<String> _mapLibreAvatarImages = {};
   LatLng _mapViewCenter = _ischglCenter;
   double? _mapViewZoom;
@@ -540,6 +748,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     null,
   );
   _MapFeature? _selectedMapFeature;
+  String? _selectedFriendUid;
   final List<_SkiSession> _sessions = [];
 
   double get _averageSpeedKmh =>
@@ -549,6 +758,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _stravaInitialization = _strava.initialize();
     _accountLoadFuture = _restoreActiveAccount();
     final resortIndexFuture = _loadResortIndex();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -959,6 +1169,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _startCloudSubscriptions() {
+    _locationWatchSubscription = _repository
+        .watchLocationRequests(widget.user.uid)
+        .listen(
+          _updateIncomingWatches,
+          onError: (Object error) {
+            _reportStreamError('location watch update', error);
+          },
+        );
     _friendPresenceExpiryTimer = Timer.periodic(
       const Duration(seconds: 10),
       (_) => _refreshAllFriendsFromCloud(),
@@ -1026,7 +1244,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _syncFriendSubscriptions(List<String> friendIds) {
-    final nextIds = friendIds.toSet();
+    final nextIds = friendIds.where((uid) => uid != widget.user.uid).toSet();
     final removedIds = _friendIds.difference(nextIds);
     for (final uid in removedIds) {
       unawaited(_friendProfileSubscriptions.remove(uid)?.cancel());
@@ -1038,6 +1256,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _friendPhotos.remove(uid);
     }
     if (removedIds.isNotEmpty && mounted) {
+      if (removedIds.contains(_selectedFriendUid)) _stopWatchingFriend();
       setState(() {
         _friends.removeWhere((friend) => removedIds.contains(friend.uid));
         _friendMarkersNotifier.value = _createFriendMarkers();
@@ -1046,6 +1265,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _friendIds
       ..clear()
       ..addAll(nextIds);
+    _updateIncomingWatches(_incomingWatches);
 
     for (final uid in nextIds) {
       if (!_friendProfileSubscriptions.containsKey(uid)) {
@@ -1229,7 +1449,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool get _shouldTrackLocation =>
       _isRecording ||
-      _shareLiveLocationEnabled ||
       (_isAppInForeground &&
           (_selectedTab == 1 ||
               _selectedTab == 2 ||
@@ -1247,6 +1466,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground) unawaited(_strava.processQueue());
+    if (!_isAppInForeground) _stopWatchingFriend();
+    if (_isAppInForeground && _selectedTab == 2 && _selectedFriendUid != null) {
+      _requestFriendWatch(_selectedFriendUid!);
+    }
+    if (_isAppInForeground && _shareLiveLocationEnabled) {
+      unawaited(_refreshSharedLocation());
+    }
     if (!_isAppInForeground) _cancelMapEntryCentering();
     if (_isAppInForeground) unawaited(_refreshBattery());
     if (_isAppInForeground && _startupSettled) {
@@ -1267,10 +1494,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       .map(
         (friend) => Marker(
           point: friend.position,
-          width: 128,
-          height: 96,
+          width: 138,
+          height: 118,
           alignment: Alignment.bottomCenter,
-          child: _FriendMapMarker(
+          child: _PremiumFriendMapMarker(
             friend: friend,
             onTap: () => _showFriendDetails(friend),
           ),
@@ -1293,7 +1520,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   SkiMapCategory? _segmentCategory(_MapFeature feature, int index) =>
       skiMapCategory(
         isLift: feature.isLift,
-        difficulty: feature.segmentDifficulties[index] ?? feature.difficulty,
+        difficulty: resolveAdjacentSegmentDifficulty(
+          _mapFeatures,
+          index < feature.segmentDifficulties.length
+              ? feature.segmentDifficulties[index]
+              : feature.difficulty,
+          feature.segments[index].first,
+          feature.segments[index].last,
+        ),
       );
 
   ({List<Polyline> glow, List<Polyline<_MapFeature>> lines})
@@ -1302,11 +1536,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final lines = <Polyline<_MapFeature>>[];
     for (final feature in features) {
       for (var index = 0; index < feature.segments.length; index++) {
+        final resolvedDifficulty = resolveAdjacentSegmentDifficulty(
+          features,
+          index < feature.segmentDifficulties.length
+              ? feature.segmentDifficulties[index]
+              : feature.difficulty,
+          feature.segments[index].first,
+          feature.segments[index].last,
+        );
         final color = feature.isLift
             ? _champagne
-            : _colorForDifficulty(
-                feature.segmentDifficulties[index] ?? feature.difficulty,
-              );
+            : _colorForDifficulty(resolvedDifficulty);
         final opacity = skiMapCategoryOpacity(
           _segmentCategory(feature, index),
           selected,
@@ -1615,7 +1855,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (!_useMapLibre || _mapLibreFailed) {
       _updateFallbackResortMarkers(index, zoom);
     }
-    if (zoom < 11.5) {
+    if (zoom < resortDetailMinZoom) {
       _visibleResortIds = {};
       _resortDatasets.removeWhere(
         (id, _) => id != _telemetryResortId && id != _recordingResort?.id,
@@ -1631,11 +1871,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       final controller = _mapLibreController;
       if (_useMapLibre && !_mapLibreFailed) {
         if (controller == null || !_mapLibreStyleReady) return;
-        final bounds = await controller.getVisibleRegion();
-        south = bounds.southwest.latitude;
-        north = bounds.northeast.latitude;
-        west = bounds.southwest.longitude;
-        east = bounds.northeast.longitude;
+        final camera = await controller.map.getCameraState();
+        final bounds = await controller.map.coordinateBoundsForCamera(
+          mapbox.CameraOptions(
+            center: camera.center,
+            zoom: camera.zoom,
+            bearing: camera.bearing,
+            pitch: camera.pitch,
+            padding: camera.padding,
+          ),
+        );
+        south = bounds.southwest.coordinates.lat.toDouble();
+        north = bounds.northeast.coordinates.lat.toDouble();
+        west = bounds.southwest.coordinates.lng.toDouble();
+        east = bounds.northeast.coordinates.lng.toDouble();
       } else {
         final bounds = _mapController.camera.visibleBounds;
         south = bounds.south;
@@ -1692,7 +1941,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _updateFallbackResortMarkers(ResortIndex index, double zoom) {
-    if (zoom >= 11.5) {
+    if (zoom >= resortDetailMinZoom) {
       if (_fallbackResortMarkers.isNotEmpty) {
         setState(() => _fallbackResortMarkers = []);
       }
@@ -1786,11 +2035,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _homeWeatherFuture = _fetchHomeWeather(zone);
       _mapViewCenter = resort.position;
       _mapViewZoom = 13;
+      if (_useMapLibre && !_mapLibreFailed) {
+        _mapViewTilt = 60;
+        if (_mapLibreController == null ||
+            !_mapLibreStyleReady ||
+            _mapboxTerrainUpdating) {
+          _is3DEnabled = true;
+        }
+        if (_mapLibreController == null) _mapboxViewportGeneration = null;
+      }
     });
     _telemetrySelection.select(resort);
     _syncTelemetryResort(retryNow: true);
     if (_useMapLibre && !_mapLibreFailed) {
-      _moveMapLibreCamera(resort.position, 13);
+      if (!_is3DEnabled && !_mapboxTerrainUpdating) {
+        unawaited(_setMapPerspective(true, logStatus: false));
+      }
+      _moveMapLibreCamera(resort.position, 13, tilt: 60);
     } else if (_selectedTab == 2) {
       _mapController.move(resort.position, 13);
     }
@@ -1843,100 +2104,77 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _selectMainTab(0);
   }
 
-  String get _mapLibreStyleString => skiMapStyleString(_mapStyleMode);
+  String get _mapLibreStyleString => MapConfig.monochromeStyleUrl;
 
-  void _selectMapStyle(MapMode mode) {
-    if (_mapStyleMode == mode) return;
-    _rememberMapLibreCamera();
-    _mapLibreStyleReady = false;
-    _mapLibreLayersInstalling = false;
-    _mapLibreSourceIds.clear();
-    _mapLibreLoadTimeout?.cancel();
-    _mapLibreLiveUpdateTimer?.cancel();
-    _mapLibreRefreshToken++;
-    _mapLibreController = null;
-    _mapStyleGeneration++;
-    setState(() => _mapStyleMode = mode);
-    if (_mapLibreFailed || !_useMapLibre) return;
-    _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
-      if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
-    });
-  }
-
-  void _rememberMapLibreCamera() {
-    final position = _mapLibreController?.cameraPosition;
-    if (position == null) return;
+  void _handleMapLibreCameraMove(mapbox.CameraState position) {
     _mapViewCenter = LatLng(
-      position.target.latitude,
-      position.target.longitude,
+      position.center.coordinates.lat.toDouble(),
+      position.center.coordinates.lng.toDouble(),
     );
     _mapViewZoom = position.zoom;
     _mapViewBearing = position.bearing;
-    _mapViewTilt = position.tilt;
-  }
-
-  void _handleMapLibreCameraMove(maplibre.CameraPosition position) {
-    _mapViewCenter = LatLng(
-      position.target.latitude,
-      position.target.longitude,
-    );
-    _mapViewZoom = position.zoom;
-    _mapViewBearing = position.bearing;
-    _mapViewTilt = position.tilt;
+    _mapViewTilt = position.pitch;
   }
 
   void _handleMapLibreCameraIdle() {
     if (!_mapLibreStyleReady) return;
-    final controller = _mapLibreController;
-    final position = controller?.cameraPosition;
-    if (controller == null || position == null) return;
-    _handleMapLibreCameraMove(position);
     _scheduleResortViewportUpdate();
-    final cameraIs3D = position.tilt >= 30;
-    if (_is3DEnabled != cameraIs3D && mounted) {
-      setState(() => _is3DEnabled = cameraIs3D);
-      if (kIsWeb) {
-        unawaited(_updateMapTerrain(controller, cameraIs3D));
-      }
-    }
-  }
-
-  Future<void> _updateMapTerrain(
-    maplibre.MapLibreMapController controller,
-    bool enabled,
-  ) async {
-    try {
-      await controller.setTerrain(
-        skiMapTerrain(_mapStyleMode, enabled: enabled),
-      );
-    } on Object catch (error, stackTrace) {
-      debugPrint('MapLibre terrain toggle failed: $error\n$stackTrace');
-      if (mounted && identical(controller, _mapLibreController)) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('3D terrain could not be updated.')),
-        );
-      }
-    }
   }
 
   Future<void> _toggleMapPerspective() async {
     if (_mapLibreFailed || !_useMapLibre) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('3D view requires the MapLibre map.')),
+        const SnackBar(content: Text('3D view requires the Mapbox map.')),
       );
       return;
     }
-    final enabled = !_is3DEnabled;
-    setState(() => _is3DEnabled = enabled);
+    await _setMapPerspective(!_is3DEnabled, logStatus: true);
+  }
+
+  Future<void> _setMapPerspective(
+    bool enabled, {
+    required bool logStatus,
+  }) async {
     final controller = _mapLibreController;
+    if (controller == null || !_mapLibreStyleReady || _mapboxTerrainUpdating) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Map terrain is not ready yet.')),
+      );
+      return;
+    }
+    _mapboxTerrainDiagnosticTimer?.cancel();
+    setState(() {
+      _is3DEnabled = enabled;
+      _mapboxTerrainUpdating = true;
+    });
+    final applied = await _mapboxReliefQueue.apply(
+      controller.map,
+      styleUri: _mapLibreStyleString,
+      enabled: enabled,
+      logStatus: logStatus,
+      isCurrent: () => mounted && identical(controller, _mapLibreController),
+    );
+    if (!mounted || !identical(controller, _mapLibreController)) return;
+    final desired = _is3DEnabled;
+    setState(() {
+      _mapboxTerrainUpdating = false;
+      if (!applied && desired == enabled) _is3DEnabled = !enabled;
+    });
+    if (desired != enabled) {
+      unawaited(_setMapPerspective(desired, logStatus: false));
+      return;
+    }
+    if (!applied) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Map terrain could not be updated.')),
+      );
+      return;
+    }
     _moveMapLibreCamera(
       _mapViewCenter,
       _mapViewZoom ?? _selectedZone.zoom,
       tilt: enabled ? 60 : 0,
     );
-    if (kIsWeb && _mapLibreStyleReady && controller != null) {
-      await _updateMapTerrain(controller, enabled);
-    }
   }
 
   void _resetMapBearing() {
@@ -1961,9 +2199,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _prepareMapEntry({LatLng? target}) {
     _cancelMapEntryCentering();
+    _mapboxTerrainDiagnosticTimer?.cancel();
+    _mapboxTerrainUpdating = false;
     _mapStyleGeneration++;
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
+    _mapLibreStyleLoaded = false;
     _mapLibreController = null;
     _pendingFriendFocus = null;
     _mapViewCenter =
@@ -2063,16 +2304,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             'category': _segmentCategory(feature, index)?.name ?? '',
             'color': feature.isLift
                 ? '#FF7A1A'
-                : '#${_colorForDifficulty(feature.segmentDifficulties[index] ?? feature.difficulty).toARGB32().toRadixString(16).substring(2)}',
-            'outline':
-                !feature.isLift &&
-                    _colorForDifficulty(
-                          feature.segmentDifficulties[index] ??
-                              feature.difficulty,
-                        ) ==
-                        skiMapHardColor
-                ? '#F6F8FB'
-                : '#101520',
+                : '#${_colorForDifficulty(resolveAdjacentSegmentDifficulty(_mapFeatures, index < feature.segmentDifficulties.length ? feature.segmentDifficulties[index] : feature.difficulty, feature.segments[index].first, feature.segments[index].last)).toARGB32().toRadixString(16).substring(2)}',
+            'outline': '#101520',
           },
           'geometry': <String, dynamic>{
             'type': 'LineString',
@@ -2207,15 +2440,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final features = <Map<String, dynamic>>[];
     final point = live.position;
     if (point != null) {
-      features.add({
-        'type': 'Feature',
-        'id': 'live-user',
-        'properties': {'kind': 'user'},
-        'geometry': {
-          'type': 'Point',
-          'coordinates': [point.longitude, point.latitude],
-        },
-      });
+      features.add(userLocationFeature(point, _profileUsername));
       if (live.accuracyM != null && live.accuracyM! > 0) {
         final ring = _accuracyRing(point, live.accuracyM!);
         features.add({
@@ -2235,6 +2460,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'id': 'friend-${friend.uid}',
         'properties': {
           'kind': 'friend',
+          'uid': friend.uid,
           'label': friend.username,
           'avatar': _mapLibreAvatarId(friend),
         },
@@ -2253,29 +2479,42 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Future<Uint8List> _renderMapLibreAvatar(_Friend friend) async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
-    const center = Offset(32, 32);
-    canvas.drawCircle(center, 32, Paint()..color = _charcoal);
-    canvas.drawCircle(center, 30, Paint()..color = _champagne);
-    canvas.drawCircle(
-      center,
-      27,
-      Paint()..color = _avatarColors[friend.avatarIndex % _avatarColors.length],
+    const pinRect = Rect.fromLTWH(12, 12, 104, 104);
+    final pinPath = ui.Path()
+      ..addRRect(RRect.fromRectAndRadius(pinRect, const Radius.circular(28)))
+      ..moveTo(52, 112)
+      ..quadraticBezierTo(64, 128, 76, 112)
+      ..close();
+    canvas.drawShadow(pinPath, const Color(0x99000000), 12, true);
+    canvas.drawPath(
+      pinPath,
+      Paint()..color = Colors.white.withValues(alpha: 0.92),
     );
+    final inner = RRect.fromRectAndRadius(
+      const Rect.fromLTWH(18, 18, 92, 92),
+      const Radius.circular(22),
+    );
+    canvas.drawRRect(inner, Paint()..color = _charcoal);
     final bytes = friend.photoBytes;
     var drewPhoto = false;
     if (bytes != null) {
       try {
         final codec = await ui.instantiateImageCodec(
           bytes,
-          targetWidth: 64,
-          targetHeight: 64,
+          targetWidth: 92,
+          targetHeight: 92,
         );
         try {
           final frame = await codec.getNextFrame();
           try {
             canvas.save();
             canvas.clipPath(
-              ui.Path()..addOval(Rect.fromCircle(center: center, radius: 26)),
+              ui.Path()..addRRect(
+                RRect.fromRectAndRadius(
+                  const Rect.fromLTWH(18, 18, 92, 92),
+                  const Radius.circular(22),
+                ),
+              ),
             );
             canvas.drawImageRect(
               frame.image,
@@ -2285,7 +2524,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 frame.image.width.toDouble(),
                 frame.image.height.toDouble(),
               ),
-              const Rect.fromLTWH(6, 6, 52, 52),
+              const Rect.fromLTWH(18, 18, 92, 92),
               Paint(),
             );
             canvas.restore();
@@ -2316,11 +2555,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      text.paint(canvas, Offset(32 - text.width / 2, 32 - text.height / 2));
+      text.paint(canvas, Offset(64 - text.width / 2, 64 - text.height / 2));
     }
+    canvas.drawCircle(const Offset(104, 104), 8, Paint()..color = _ivory);
+    canvas.drawCircle(
+      const Offset(104, 104),
+      5,
+      Paint()..color = friend.isLive ? const Color(0xFF36A768) : _champagne,
+    );
     final picture = recorder.endRecording();
     try {
-      final image = await picture.toImage(64, 64);
+      final image = await picture.toImage(128, 128);
       try {
         final data = await image.toByteData(format: ui.ImageByteFormat.png);
         if (data == null) throw StateError('Could not encode map avatar.');
@@ -2385,11 +2630,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return _geoJsonFeatureCollection([...features]);
   }
 
-  void _handleMapLibreCreated(maplibre.MapLibreMapController controller) {
+  void _handleMapLibreCreated(mapbox.MapboxMap map) {
+    final controller = _MapboxStyleAdapter(map);
     _mapLibreController = controller;
     _mapLibreAvatarImages.clear();
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
+    _mapboxTerrainUpdating = false;
+    _mapLibreStyleReloadPending = false;
     _mapLibreSourceIds.clear();
     final pendingFriendFocus = _pendingFriendFocus;
     _pendingFriendFocus = null;
@@ -2400,66 +2648,106 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _pendingEntryCenter = null;
       _moveMapLibreCamera(target, _selectedZone.zoom);
     }
-    controller.onFeatureTapped.add((
-      point,
-      coordinates,
-      id,
-      layerId,
-      annotation,
-    ) {
-      if (layerId == 'resort-pins') {
-        final resort = _resortIndex?.byId(id.toString());
-        if (resort != null) {
-          _selectIndexedResort(resort);
-        } else {
-          _moveMapLibreCamera(
-            LatLng(coordinates.latitude, coordinates.longitude),
-            math.min((_mapViewZoom ?? 4) + 2, 13),
-          );
-        }
-        return;
-      }
-      if (layerId == 'friend-markers' || layerId == 'friend-labels') {
-        final featureId = id.toString();
-        if (featureId.startsWith('friend-')) {
-          final friend = _liveFriendWithUid(featureId.substring(7));
-          if (friend != null) _showFriendDetails(friend);
-        }
-        return;
-      }
-      if (layerId != 'ski-pistes' && layerId != 'ski-lifts') return;
-      final segmentId = id.toString();
-      final separator = segmentId.lastIndexOf('|');
-      final featureId = separator < 0
-          ? segmentId
-          : segmentId.substring(0, separator);
-      for (final feature in _mapFeatures) {
-        if (feature.id == featureId) {
-          _selectMapFeature(feature);
-          return;
-        }
-      }
-    });
+    unawaited(
+      map.setBounds(mapbox.CameraBoundsOptions(maxZoom: 23, maxPitch: 85)),
+    );
+    map.addInteraction(
+      mapbox.TapInteraction.onMap((context) {
+        unawaited(_handleMapboxTap(controller, context));
+      }),
+    );
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
       if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
     });
+    if (_mapLibreStyleLoaded) unawaited(_handleMapLibreStyleLoaded());
+  }
+
+  Future<void> _handleMapboxTap(
+    _MapboxStyleAdapter controller,
+    mapbox.MapContentGestureContext context,
+  ) async {
+    if (!_mapLibreStyleReady) return;
+    try {
+      final hits = await controller.map.queryRenderedFeatures(
+        mapbox.RenderedQueryGeometry.fromScreenCoordinate(
+          context.touchPosition,
+        ),
+        mapbox.RenderedQueryOptions(
+          layerIds: [
+            'friend-labels',
+            'friend-markers',
+            'resort-pins',
+            'ski-pistes',
+            'ski-lifts',
+          ],
+        ),
+      );
+      if (!mounted || !identical(controller, _mapLibreController)) return;
+      for (final hit in hits) {
+        if (hit == null) continue;
+        final feature = hit.queriedFeature.feature;
+        final properties = feature['properties'];
+        if (properties is! Map) continue;
+        if (hit.layers.contains('friend-labels') ||
+            hit.layers.contains('friend-markers')) {
+          final uid = properties['uid'];
+          final friend = uid is String ? _liveFriendWithUid(uid) : null;
+          if (friend != null) _showFriendDetails(friend);
+          return;
+        }
+        if (hit.layers.contains('resort-pins')) {
+          final resortId = properties['resortId'];
+          final resort = resortId == null
+              ? null
+              : _resortIndex?.byId(resortId.toString());
+          if (resort != null) {
+            _selectIndexedResort(resort);
+          } else {
+            _moveMapLibreCamera(
+              LatLng(
+                context.point.coordinates.lat.toDouble(),
+                context.point.coordinates.lng.toDouble(),
+              ),
+              math.min((_mapViewZoom ?? 4) + 2, 13),
+            );
+          }
+          return;
+        }
+        final id = properties['featureId'];
+        for (final candidate in _mapFeatures) {
+          if (candidate.id == id) {
+            _selectMapFeature(candidate);
+            return;
+          }
+        }
+      }
+    } on Object catch (error, stackTrace) {
+      debugPrint('Mapbox feature query failed: $error\n$stackTrace');
+    }
   }
 
   Future<void> _handleMapLibreStyleLoaded() async {
     final controller = _mapLibreController;
-    if (controller == null || _mapLibreLayersInstalling) return;
+    if (controller == null) return;
+    if (_mapLibreLayersInstalling) {
+      _mapLibreStyleReloadPending = true;
+      return;
+    }
     _mapLibreLayersInstalling = true;
     try {
       final existing = await controller.getSourceIds();
       if (!identical(controller, _mapLibreController)) return;
       if (existing.contains('track-source')) {
         // Layers already installed for this style; avoid duplicate adds.
+        await _applyCurrentMapRelief(controller);
+        if (!mounted || !identical(controller, _mapLibreController)) return;
         _mapLibreSourceIds
           ..clear()
           ..addAll(_dynamicMapLibreSources);
         _mapLibreStyleReady = true;
         _mapLibreLoadTimeout?.cancel();
+        _scheduleTerrainDiagnostic(controller);
         _startMapLibreLiveUpdates();
         unawaited(_refreshMapLibreSources());
         unawaited(_syncSkiCategoryEmphasis());
@@ -2467,46 +2755,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
       _mapLibreSourceIds.clear();
       _mapLibreAvatarImages.clear();
-      await controller.addSource(
-        'terrain-dem',
-        const maplibre.RasterDemSourceProperties(
-          tiles: [
-            'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
-          ],
-          tileSize: 256,
-          maxzoom: 15,
-          encoding: 'terrarium',
-          attribution: 'Elevation © AWS Terrain Tiles / Mapzen',
-        ),
-      );
-      await controller.addHillshadeLayer(
-        'terrain-dem',
-        'terrain-hillshade',
-        skiMapHillshade(_mapStyleMode),
-      );
-      if (_mapStyleMode == MapMode.light && existing.contains('openmaptiles')) {
-        await controller.addImage(
-          'ski-forest-pattern',
-          await renderForestPattern(),
-        );
-        await controller.addFillLayer(
-          'openmaptiles',
-          'ski-forest',
-          const maplibre.FillLayerProperties(
-            fillPattern: 'ski-forest-pattern',
-            fillOpacity: 0.8,
-          ),
-          sourceLayer: 'landcover',
-          minzoom: 11,
-          filter: const [
-            '==',
-            ['get', 'class'],
-            'wood',
-          ],
-          enableInteraction: false,
-        );
-      }
-      await controller.addImage('ski-user', await renderSkierMarker());
       await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
       await controller.addGeoJsonSource('ski-label-source', _skiLabelGeoJson());
       await controller.addGeoJsonSource(
@@ -2521,15 +2769,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'track-source',
         _trackGeoJson(_liveMapSnapshot.value),
       );
-      await controller.addSource(
+      await controller.addGeoJsonSource(
+        'navigation-source',
+        _navigationGeoJson(),
+      );
+      await controller.addGeoJsonSource(
         'resorts-source',
-        maplibre.GeojsonSourceProperties(
-          data: _resortsGeoJson(),
-          cluster: true,
-          clusterRadius: 55,
-          clusterMaxZoom: 10,
-          promoteId: 'resortId',
-        ),
+        _resortsGeoJson(),
+        options: {
+          'cluster': true,
+          'clusterRadius': 55,
+          'clusterMaxZoom': 10,
+          'promoteId': 'resortId',
+        },
       );
       await controller.addCircleLayer(
         'resorts-source',
@@ -2552,7 +2804,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'resort-cluster-labels',
         const maplibre.SymbolLayerProperties(
           textField: ['get', 'point_count_abbreviated'],
-          textFont: ['Noto Sans Regular'],
+          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
           textSize: 11,
           textColor: '#101629',
           textAllowOverlap: true,
@@ -2644,7 +2896,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'ski-labels',
         const maplibre.SymbolLayerProperties(
           textField: ['get', 'label'],
-          textFont: ['Noto Sans Regular'],
+          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
           textSize: 11,
           textColor: '#F6F8FB',
           textHaloColor: '#101520',
@@ -2664,6 +2916,35 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         enableInteraction: false,
       );
+      await controller.addLineLayer(
+        'navigation-source',
+        'navigation-route',
+        const maplibre.LineLayerProperties(
+          lineColor: ['get', 'color'],
+          lineWidth: ['get', 'width'],
+          lineOpacity: ['get', 'opacity'],
+        ),
+        filter: const [
+          '==',
+          ['geometry-type'],
+          'LineString',
+        ],
+      );
+      await controller.addCircleLayer(
+        'navigation-source',
+        'navigation-endpoints',
+        const maplibre.CircleLayerProperties(
+          circleColor: '#FF7A1A',
+          circleRadius: 6,
+          circleStrokeColor: '#FFFFFF',
+          circleStrokeWidth: 2,
+        ),
+        filter: const [
+          '==',
+          ['geometry-type'],
+          'Point',
+        ],
+      );
       await controller.addSymbolLayer(
         'track-source',
         'recorded-track-direction',
@@ -2671,7 +2952,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           symbolPlacement: 'line',
           symbolSpacing: 88,
           textField: '›',
-          textFont: ['Noto Sans Regular'],
+          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
           textSize: 17,
           textColor: '#FF7A1A',
           textHaloColor: '#10151C',
@@ -2716,7 +2997,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'recorded-track-endpoint-labels',
         const maplibre.SymbolLayerProperties(
           textField: ['get', 'label'],
-          textFont: ['Noto Sans Regular'],
+          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
           textSize: 9,
           textColor: '#F6F8FB',
           textHaloColor: '#10151C',
@@ -2756,35 +3037,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       await controller.addSymbolLayer(
         'live-source',
-        'live-markers',
-        const maplibre.SymbolLayerProperties(
-          iconImage: 'ski-user',
-          iconSize: 0.8,
-          iconAllowOverlap: true,
-        ),
-        filter: const [
-          'all',
-          [
-            '==',
-            ['geometry-type'],
-            'Point',
-          ],
-          [
-            '==',
-            ['get', 'kind'],
-            'user',
-          ],
-        ],
-        enableInteraction: false,
-      );
-      await controller.addSymbolLayer(
-        'live-source',
         'friend-markers',
         const maplibre.SymbolLayerProperties(
           iconImage: ['get', 'avatar'],
-          iconSize: 0.85,
+          iconSize: 1.0,
           iconAnchor: 'bottom',
           iconAllowOverlap: true,
+          iconPadding: 3,
         ),
         filter: const [
           'all',
@@ -2806,13 +3065,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'friend-labels',
         const maplibre.SymbolLayerProperties(
           textField: ['get', 'label'],
-          textFont: ['Noto Sans Regular'],
+          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
           textSize: 11,
           textColor: '#F6F8FB',
           textHaloColor: '#090B0F',
           textHaloWidth: 1.2,
-          textAnchor: 'top',
-          textOffset: [0, 0.2],
+          textAnchor: 'bottom',
+          textOffset: [0, -5.8],
+          textMaxWidth: 12,
           textAllowOverlap: true,
         ),
         filter: const [
@@ -2830,36 +3090,88 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
         enableInteraction: true,
       );
-      if (kIsWeb) {
-        bool terrainEnabled;
-        do {
-          terrainEnabled = _is3DEnabled;
-          await controller.setTerrain(
-            skiMapTerrain(_mapStyleMode, enabled: terrainEnabled),
-          );
-          if (!mounted || !identical(controller, _mapLibreController)) return;
-        } while (terrainEnabled != _is3DEnabled);
-      }
+      await controller.addCircleLayer(
+        'live-source',
+        'live-markers',
+        userLocationCircleStyle,
+        filter: const [
+          '==',
+          ['get', 'kind'],
+          'user',
+        ],
+        enableInteraction: false,
+      );
+      await controller.addSymbolLayer(
+        'live-source',
+        'live-user-label',
+        userLocationLabelStyle,
+        filter: const [
+          '==',
+          ['get', 'kind'],
+          'user',
+        ],
+        enableInteraction: false,
+      );
+      if (!mounted || !identical(controller, _mapLibreController)) return;
+      await _applyCurrentMapRelief(controller);
       if (!mounted || !identical(controller, _mapLibreController)) return;
       _mapLibreSourceIds.addAll(_dynamicMapLibreSources);
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
       _mapLibreFailed = false;
+      _scheduleTerrainDiagnostic(controller);
       if (mounted) setState(() {});
       _startMapLibreLiveUpdates();
       unawaited(_refreshMapLibreSources());
       unawaited(_syncSkiCategoryEmphasis());
       _scheduleResortViewportUpdate();
     } on Object catch (error, stackTrace) {
-      debugPrint('MapLibre layer setup failed: $error\n$stackTrace');
-      if (identical(controller, _mapLibreController)) {
-        _fallbackFromMapLibre('Map layers could not be loaded');
+      debugPrint('Mapbox layer setup failed: $error\n$stackTrace');
+      if (identical(controller, _mapLibreController) &&
+          !_mapLibreStyleReloadPending) {
+        _fallbackFromMapLibre('Mapbox layers could not be loaded: $error');
       }
     } finally {
       if (identical(controller, _mapLibreController)) {
         _mapLibreLayersInstalling = false;
+        if (_mapLibreStyleReloadPending) {
+          _mapLibreStyleReloadPending = false;
+          unawaited(_handleMapLibreStyleLoaded());
+        }
       }
     }
+  }
+
+  Future<void> _applyCurrentMapRelief(_MapboxStyleAdapter controller) async {
+    bool enabled;
+    do {
+      enabled = _is3DEnabled;
+      await _mapboxReliefQueue.apply(
+        controller.map,
+        styleUri: _mapLibreStyleString,
+        enabled: enabled,
+        isCurrent: () => mounted && identical(controller, _mapLibreController),
+      );
+    } while (mounted &&
+        identical(controller, _mapLibreController) &&
+        enabled != _is3DEnabled);
+  }
+
+  void _scheduleTerrainDiagnostic(_MapboxStyleAdapter controller) {
+    _mapboxTerrainDiagnosticTimer?.cancel();
+    final styleGeneration = _mapStyleGeneration;
+    final styleEpoch = _mapLibreStyleEpoch;
+    _mapboxTerrainDiagnosticTimer = scheduleMapboxTerrainDiagnostic(
+      controller.map,
+      styleUri: _mapLibreStyleString,
+      isCurrent: () =>
+          mounted &&
+          _mapLibreStyleReady &&
+          !_mapLibreFailed &&
+          _mapStyleGeneration == styleGeneration &&
+          _mapLibreStyleEpoch == styleEpoch &&
+          identical(controller, _mapLibreController),
+    );
   }
 
   void _startMapLibreLiveUpdates() {
@@ -2974,6 +3286,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         await update('ski-source', _skiMapGeoJson());
         await update('ski-label-source', _skiLabelGeoJson());
         await update('highlight-source', _highlightGeoJson());
+        await update('navigation-source', _navigationGeoJson());
       }
 
       for (final friend in List<_Friend>.of(_friends)) {
@@ -3017,6 +3330,39 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       },
   ]);
 
+  Map<String, dynamic> _navigationGeoJson() {
+    final plan = _navigationPlanNotifier.value;
+    if (plan == null) return _geoJsonFeatureCollection(const []);
+    return _geoJsonFeatureCollection([
+      for (final line in plan.polylines)
+        {
+          'type': 'Feature',
+          'properties': {
+            'color':
+                '#${line.color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}',
+            'opacity': line.color.a,
+            'width': line.strokeWidth,
+          },
+          'geometry': {
+            'type': 'LineString',
+            'coordinates': [
+              for (final point in line.points)
+                [point.longitude, point.latitude],
+            ],
+          },
+        },
+      for (final marker in plan.markers)
+        {
+          'type': 'Feature',
+          'properties': <String, dynamic>{},
+          'geometry': {
+            'type': 'Point',
+            'coordinates': [marker.point.longitude, marker.point.latitude],
+          },
+        },
+    ]);
+  }
+
   void _moveMapLibreCamera(
     LatLng target,
     double zoom, {
@@ -3025,30 +3371,32 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     Duration duration = const Duration(milliseconds: 450),
   }) {
     final controller = _mapLibreController;
-    if (controller == null) return;
     final nextBearing = bearing ?? _mapViewBearing;
     final nextTilt = tilt ?? _mapViewTilt;
     _mapViewCenter = target;
     _mapViewZoom = zoom;
     _mapViewBearing = nextBearing;
     _mapViewTilt = nextTilt;
+    if (controller == null) return;
     unawaited(
-      controller.animateCamera(
-        maplibre.CameraUpdate.newCameraPosition(
-          maplibre.CameraPosition(
-            target: maplibre.LatLng(target.latitude, target.longitude),
-            zoom: zoom,
-            bearing: nextBearing,
-            tilt: nextTilt,
+      controller.map.flyTo(
+        mapbox.CameraOptions(
+          center: mapbox.Point(
+            coordinates: mapbox.Position(target.longitude, target.latitude),
           ),
+          zoom: zoom,
+          bearing: nextBearing,
+          pitch: nextTilt,
         ),
-        duration: duration,
+        mapbox.MapAnimationOptions(duration: duration.inMilliseconds),
       ),
     );
   }
 
   void _fallbackFromMapLibre(String reason) {
     if (_mapLibreFailed || !mounted) return;
+    _mapboxTerrainDiagnosticTimer?.cancel();
+    _mapboxTerrainUpdating = false;
     _mapLibreFailed = true;
     _mapLibreStyleReady = false;
     _mapLibreLoadTimeout?.cancel();
@@ -3056,7 +3404,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _updateFallbackCategoryPolylines(_selectedSkiCategory.value);
     final pendingFriendFocus = _pendingFriendFocus;
     _pendingFriendFocus = null;
-    setState(() => _useMapLibre = false);
+    setState(() {
+      _useMapLibre = false;
+      _mapFailureReason = reason;
+    });
     if (pendingFriendFocus != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _mapController.move(pendingFriendFocus, 15);
@@ -3109,31 +3460,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             .where((segment) => segment.liftName != null)
             .length;
         final completedAt = DateTime.now();
-        _sessions.insert(
-          0,
-          _SkiSession(
-            completedAt: completedAt,
-            startedAt: _sessionStartedAt,
-            durationSeconds: _elapsedSeconds,
-            averageSpeedKmh: _averageSpeedKmh,
-            maxSpeedKmh: _maxSpeedKmh,
-            verticalDropM: verticalDropM,
-            liftsTaken: mappedLifts > 0 ? mappedLifts : _liftsTaken,
-            downhillDistanceKm: downhillDistanceKm,
-            trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
-            totalDistanceKm: _totalDistanceKm,
-            historyPoints: points,
-            runs: hasAnalyzedDownhill
-                ? downhillSegments.length
-                : estimates.runs,
-            downhillSeconds: estimates.downhillSeconds,
-            movingSeconds: estimates.movingSeconds,
-            weather: _recordingWeather,
-            activitySegments: activitySegments,
-            resortId: matchedResort?.id ?? '',
-            zoneName: matchedResort?.name ?? 'Unknown resort',
-          ),
+        final session = _SkiSession(
+          completedAt: completedAt,
+          startedAt: _sessionStartedAt,
+          durationSeconds: _elapsedSeconds,
+          averageSpeedKmh: _averageSpeedKmh,
+          maxSpeedKmh: _maxSpeedKmh,
+          verticalDropM: verticalDropM,
+          liftsTaken: mappedLifts > 0 ? mappedLifts : _liftsTaken,
+          downhillDistanceKm: downhillDistanceKm,
+          trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
+          totalDistanceKm: _totalDistanceKm,
+          historyPoints: points,
+          runs: hasAnalyzedDownhill ? downhillSegments.length : estimates.runs,
+          downhillSeconds: estimates.downhillSeconds,
+          movingSeconds: estimates.movingSeconds,
+          weather: _recordingWeather,
+          activitySegments: activitySegments,
+          resortId: matchedResort?.id ?? '',
+          zoneName: matchedResort?.name ?? 'Unknown resort',
         );
+        _sessions.insert(0, session);
+        unawaited(_enqueueStravaSession(session));
       }
       setState(() {
         _isRecording = false;
@@ -3154,6 +3502,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
 
     final startedAt = DateTime.now();
+    _stopWatchingFriend();
     final initialResort = _hasRecentGpsFix && _currentPosition != null
         ? _resortIndex?.nearest(_currentPosition!)
         : null;
@@ -3167,8 +3516,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _sessionStopwatch
         ..reset()
         ..start();
-      _lastPresencePublishedAt = null;
-      _lastPresencePublishedPosition = null;
       _currentSpeedKmh = 0;
       _maxSpeedKmh = 0;
       _elapsedSeconds = 0;
@@ -3213,6 +3560,45 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     });
   }
 
+  Future<void> _enqueueStravaSession(_SkiSession session) async {
+    try {
+      await _stravaInitialization;
+      if (!_strava.initialized) {
+        if (_strava.autoUpload) {
+          throw StateError(_strava.error ?? 'Strava is not available.');
+        }
+        return;
+      }
+      if (!_strava.autoUpload || _strava.tokens == null) return;
+      var gpx = '';
+      String? validationError;
+      try {
+        gpx = const GpxExporter().fromPoints(
+          name: session.zoneName,
+          points: session.historyPoints,
+        );
+      } on ArgumentError catch (error) {
+        validationError =
+            'Cannot upload without valid timestamped GPS points: $error';
+      } on FormatException catch (error) {
+        validationError = 'Could not export activity: $error';
+      }
+      await _strava.enqueue(
+        sessionId: session.completedAt
+            .toUtc()
+            .microsecondsSinceEpoch
+            .toString(),
+        name: session.zoneName,
+        gpx: gpx,
+        validationError: validationError,
+      );
+    } on StateError catch (error) {
+      _reportStravaActionError('Could not queue Strava upload', error);
+    } on Exception catch (error) {
+      _reportStravaActionError('Could not queue Strava upload', error);
+    }
+  }
+
   void _toggleSessionPause() {
     if (!_isRecording) return;
     setState(() {
@@ -3253,29 +3639,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _shareLiveLocationEnabled = enabled;
       if (enabled) {
         _liveLocationSyncError = false;
-        _lastPresencePublishedAt = null;
-        _lastPresencePublishedPosition = null;
+        _locationWatchPolicy.lastPublishedAt = null;
       }
     });
 
     if (enabled) {
       _startLiveLocationHeartbeat();
       unawaited(_ensureLocationTracking());
-      final position = _currentPosition;
-      if (_hasRecentGpsFix && position != null) {
-        unawaited(
-          _publishCloudLocation(
-            point: position,
-            speedKmh: _currentSpeedKmh,
-            altitudeM: _altitudeM,
-            headingDegrees: _currentHeadingDegrees,
-          ),
-        );
-      }
       return;
     }
 
     _liveLocationHeartbeatTimer?.cancel();
+    _incomingBumpTimer?.cancel();
     await _clearCloudLocation();
     if (!preferenceSaved && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -3319,31 +3694,146 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _startLiveLocationHeartbeat() {
     _liveLocationHeartbeatTimer?.cancel();
-    _liveLocationHeartbeatTimer = Timer.periodic(
-      _liveLocationHeartbeatInterval,
-      (_) {
-        if (!_shareLiveLocationEnabled || !_shouldTrackLocation) return;
-        if (!_hasRecentGpsFix) {
-          if (_hasRealGpsFix) {
-            _updateLocationState(() {
-              _hasRealGpsFix = false;
-              _locationStatus = 'GPS unavailable';
-            });
-          }
-          return;
-        }
-        final position = _currentPosition;
-        if (position == null) return;
-        unawaited(
-          _publishCloudLocation(
-            point: position,
-            speedKmh: _currentSpeedKmh,
-            altitudeM: _altitudeM,
-            headingDegrees: _currentHeadingDegrees,
-          ),
-        );
-      },
+    unawaited(_refreshSharedLocation());
+    _liveLocationHeartbeatTimer = Timer.periodic(const Duration(seconds: 5), (
+      _,
+    ) {
+      if (_shareLiveLocationEnabled &&
+          _locationWatchPolicy.isDueAt(DateTime.now())) {
+        unawaited(_refreshSharedLocation());
+      }
+    });
+  }
+
+  void _updateIncomingWatches(Map<String, DateTime> watches) {
+    final previous = _authorizedWatches;
+    _incomingWatches = Map.of(watches);
+    final authorized = {
+      for (final entry in watches.entries)
+        if (_friendIds.contains(entry.key)) entry.key: entry.value,
+    };
+    final now = DateTime.now();
+    final newRequest = authorized.entries.any(
+      (entry) =>
+          entry.value.isAfter(now) &&
+          (previous[entry.key] == null ||
+              entry.value.isAfter(previous[entry.key]!)),
     );
+    _authorizedWatches = authorized;
+    _locationWatchPolicy.updateWatches(authorized);
+    if (newRequest && _shareLiveLocationEnabled) {
+      final elapsed = _lastIncomingBumpAt == null
+          ? LocationWatchPolicy.requestCooldown
+          : now.difference(_lastIncomingBumpAt!);
+      _incomingBumpTimer?.cancel();
+      _incomingBumpTimer = Timer(
+        elapsed >= LocationWatchPolicy.requestCooldown
+            ? Duration.zero
+            : LocationWatchPolicy.requestCooldown - elapsed,
+        () {
+          if (!_shareLiveLocationEnabled ||
+              !_locationWatchPolicy.isWatchedAt(DateTime.now())) {
+            return;
+          }
+          _lastIncomingBumpAt = DateTime.now();
+          unawaited(_refreshSharedLocation(force: true));
+        },
+      );
+    }
+  }
+
+  Future<void> _refreshSharedLocation({bool force = false}) async {
+    if (!_shareLiveLocationEnabled) return;
+    if (_locationRefreshInProgress) {
+      _pendingLocationBump |= force;
+      return;
+    }
+    if (!force && !_locationWatchPolicy.isDueAt(DateTime.now())) return;
+    if (!force &&
+        _lastLocationAttemptAt != null &&
+        DateTime.now().difference(_lastLocationAttemptAt!) <
+            const Duration(seconds: 30)) {
+      return;
+    }
+    _locationRefreshInProgress = true;
+    _lastLocationAttemptAt = DateTime.now();
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (_isAppInForeground && permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever ||
+          permission == LocationPermission.unableToDetermine ||
+          (!_isAppInForeground && permission != LocationPermission.always)) {
+        debugPrint('Location sharing paused: location permission unavailable.');
+        if (mounted) {
+          setState(() {
+            _locationStatus = 'GPS permission required';
+            _liveLocationSyncError = true;
+          });
+        }
+        return;
+      }
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        throw StateError('Device location services are off.');
+      }
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+        timeLimit: const Duration(seconds: 20),
+      );
+      if (!mounted || !_shareLiveLocationEnabled) return;
+      _handlePosition(position);
+      if ((_lastAcceptedGpsTimestamp?.isBefore(position.timestamp) ?? true) ||
+          !_hasRecentGpsFix ||
+          _currentPosition == null) {
+        throw StateError('Could not obtain an accurate current GPS fix.');
+      }
+      await _publishCloudLocation(
+        point: _currentPosition!,
+        speedKmh: _currentSpeedKmh,
+        altitudeM: _altitudeM,
+        headingDegrees: _currentHeadingDegrees,
+        force: force,
+      );
+    } on TimeoutException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on PlatformException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on MissingPluginException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on LocationServiceDisabledException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on PermissionDeniedException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on PositionUpdateException catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on StateError catch (error) {
+      _reportLocationRefreshFailure(error);
+    } on UnsupportedError catch (error) {
+      _reportLocationRefreshFailure(error);
+    } finally {
+      _locationRefreshInProgress = false;
+      if (_pendingLocationBump &&
+          mounted &&
+          _shareLiveLocationEnabled &&
+          _locationWatchPolicy.isWatchedAt(DateTime.now())) {
+        _pendingLocationBump = false;
+        unawaited(_refreshSharedLocation(force: true));
+      } else {
+        _pendingLocationBump = false;
+      }
+    }
+  }
+
+  void _reportLocationRefreshFailure(Object error) {
+    debugPrint('Location sharing refresh failed: $error');
+    if (mounted) {
+      setState(() {
+        _locationStatus = 'GPS unavailable';
+        _liveLocationSyncError = true;
+      });
+    }
   }
 
   void _advanceSessionClock() {
@@ -3404,10 +3894,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
 
-    final highAccuracy =
-        _isRecording ||
-        _shareLiveLocationEnabled ||
-        _selectedZone.id == 'bucharest_test';
+    final highAccuracy = _isRecording || _selectedZone.id == 'bucharest_test';
     final shouldRequestBackgroundPermission =
         defaultTargetPlatform == TargetPlatform.android &&
         _shareLiveLocationEnabled &&
@@ -3522,20 +4009,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         : highAccuracy
         ? LocationAccuracy.high
         : LocationAccuracy.low;
-    final distanceFilter = _shareLiveLocationEnabled
-        ? 0
-        : highAccuracy
-        ? 4
-        : 25;
+    final distanceFilter = highAccuracy ? 4 : 25;
 
     if (defaultTargetPlatform == TargetPlatform.android) {
       return AndroidSettings(
         accuracy: accuracy,
         distanceFilter: distanceFilter,
-        intervalDuration: Duration(
-          seconds: _shareLiveLocationEnabled ? 5 : (highAccuracy ? 1 : 20),
-        ),
-        foregroundNotificationConfig: _shareLiveLocationEnabled || _isRecording
+        intervalDuration: Duration(seconds: highAccuracy ? 1 : 20),
+        foregroundNotificationConfig: _isRecording
             ? const ForegroundNotificationConfig(
                 notificationTitle: 'Ski location tracking active',
                 notificationText:
@@ -3648,16 +4129,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           speedKmh: 0,
         );
       }
-      if (_shareLiveLocationEnabled) {
-        unawaited(
-          _publishCloudLocation(
-            point: previousPosition,
-            speedKmh: 0,
-            altitudeM: altitudeM?.round() ?? _altitudeM,
-            headingDegrees: headingDegrees,
-          ),
-        );
-      }
       return;
     }
 
@@ -3678,16 +4149,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         position: position,
         altitudeM: altitudeM,
         speedKmh: assessment.speedKmh,
-      );
-    }
-    if (_shareLiveLocationEnabled) {
-      unawaited(
-        _publishCloudLocation(
-          point: point,
-          speedKmh: assessment.speedKmh,
-          altitudeM: altitudeM?.round() ?? _altitudeM,
-          headingDegrees: headingDegrees,
-        ),
       );
     }
   }
@@ -3777,21 +4238,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double speedKmh,
     required int altitudeM,
     required double headingDegrees,
+    bool force = false,
   }) async {
     if (!_shareLiveLocationEnabled || !_hasRecentGpsFix) return;
     final now = DateTime.now();
-    final lastPublishedAt = _lastPresencePublishedAt;
-    final lastPosition = _lastPresencePublishedPosition;
-    final movementMeters = lastPosition == null
-        ? double.infinity
-        : const Distance().as(LengthUnit.Meter, lastPosition, point);
-    if (lastPublishedAt != null &&
-        now.difference(lastPublishedAt) < const Duration(seconds: 8) &&
-        movementMeters <= 25) {
-      return;
-    }
-    _lastPresencePublishedAt = now;
-    _lastPresencePublishedPosition = point;
+    if (!force && !_locationWatchPolicy.isDueAt(now)) return;
 
     final today = _SessionDataService.calculateDailyStats(_sessions, now);
     final currentStats = <String, Object?>{
@@ -3816,6 +4267,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           headingDegrees: headingDegrees,
           todayStats: currentStats,
         );
+        _locationWatchPolicy.lastPublishedAt = DateTime.now();
+        _lastLocationAttemptAt = null;
         if (mounted && _liveLocationSyncError) {
           setState(() => _liveLocationSyncError = false);
         }
@@ -3828,8 +4281,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Future<void> _clearCloudLocation() async {
-    _lastPresencePublishedAt = null;
-    _lastPresencePublishedPosition = null;
+    _locationWatchPolicy.lastPublishedAt = null;
     final clearLocation = _presenceWriteQueue.then((_) async {
       if (_shareLiveLocationEnabled) return;
       try {
@@ -3854,6 +4306,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (_isRecording) _toggleRecording();
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
+      _stopWatchingFriend();
+      await _watchWriteQueue;
       await _persistCurrentAccount();
       await _clearCloudLocation();
       debugPrint(
@@ -3976,6 +4430,48 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ),
         ),
         const SizedBox(height: 12),
+        AnimatedBuilder(
+          animation: _strava,
+          builder: (context, _) => Card(
+            child: Column(
+              children: [
+                ListTile(
+                  title: const Text('Strava'),
+                  subtitle: Text(
+                    _strava.error ??
+                        (_strava.tokens == null
+                            ? 'Not connected'
+                            : '${_strava.tokens!.athleteName} · ${_strava.tokens!.athleteId}'),
+                  ),
+                  trailing: TextButton(
+                    onPressed: !_strava.initialized
+                        ? null
+                        : () => unawaited(
+                            _runStravaAction(
+                              _strava.tokens == null
+                                  ? _strava.connect
+                                  : _strava.disconnect,
+                            ),
+                          ),
+                    child: Text(
+                      _strava.tokens == null ? 'Connect' : 'Disconnect',
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Auto-upload after activity'),
+                  value: _strava.autoUpload,
+                  onChanged: _strava.tokens == null
+                      ? null
+                      : (value) => unawaited(
+                          _runStravaAction(() => _strava.setAutoUpload(value)),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
         Container(
           decoration: BoxDecoration(
             color: _slatePanel.withValues(alpha: 0.72),
@@ -4041,9 +4537,54 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
+  Future<void> _runStravaAction(Future<void> Function() action) async {
+    try {
+      await action();
+    } on StateError catch (error) {
+      _reportStravaActionError('Strava', error);
+    } on Exception catch (error) {
+      _reportStravaActionError('Strava', error);
+    }
+  }
+
+  void _reportStravaActionError(String action, Object error) {
+    debugPrint('$action failed: $error');
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('$action: $error')));
+    }
+  }
+
+  Future<void> _retryStravaUpload(String sessionId, StravaUpload item) async {
+    if (item.error == stravaUploadOutcomeUnknown) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Check Strava first'),
+          content: const Text(
+            'The previous upload may already have succeeded. Check Strava before retrying to avoid a duplicate.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Retry anyway'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    await _runStravaAction(() => _strava.retry(sessionId));
+  }
+
   Future<void> _deleteAccount() async {
     if (_accountDeletionBusy) return;
     final controller = TextEditingController();
+    var passwordVisible = false;
     final password = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
@@ -4053,29 +4594,52 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.4)),
         ),
         title: const Text('Delete Account?', style: TextStyle(color: _ivory)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Your accessible account data and login will be deleted. Friend references and sent invitations in other accounts may remain. This cannot be undone. Enter your password to continue.',
-              style: TextStyle(color: _mutedSlate),
-            ),
-            TextField(
-              controller: controller,
-              obscureText: true,
-              style: const TextStyle(color: _ivory),
-              decoration: const InputDecoration(
-                labelText: 'Password',
-                labelStyle: TextStyle(color: _mutedSlate),
-                enabledBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: _mutedSlate),
+        content: StatefulBuilder(
+          builder: (context, setDialogState) {
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Your accessible account data and login will be deleted. Friend references and sent invitations in other accounts may remain. This cannot be undone. Enter your password to continue.',
+                  style: TextStyle(color: _mutedSlate),
                 ),
-                focusedBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: _champagne),
+                TextField(
+                  controller: controller,
+                  obscureText: !passwordVisible,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  style: const TextStyle(color: _ivory),
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    labelStyle: const TextStyle(color: _mutedSlate),
+                    enabledBorder: const UnderlineInputBorder(
+                      borderSide: BorderSide(color: _mutedSlate),
+                    ),
+                    focusedBorder: const UnderlineInputBorder(
+                      borderSide: BorderSide(color: _champagne),
+                    ),
+                    suffixIcon: IconButton(
+                      tooltip: passwordVisible
+                          ? 'Hide password'
+                          : 'Show password',
+                      onPressed: () => setDialogState(
+                        () => passwordVisible = !passwordVisible,
+                      ),
+                      icon: Icon(
+                        passwordVisible
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        color: _mutedSlate,
+                        semanticLabel: passwordVisible
+                            ? 'Hide password'
+                            : 'Show password',
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-          ],
+              ],
+            );
+          },
         ),
         actions: [
           TextButton(
@@ -4117,7 +4681,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _isRecording = false;
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
+      _stopWatchingFriend();
       _stopLocationTracking();
+      await _stravaInitialization;
+      await _strava.clearAccountData();
+      await _watchWriteQueue;
       await _presenceWriteQueue;
       await _accountStorage.clearAccount(
         _activeAccountKey,
@@ -4180,6 +4748,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _strava.dispose();
+    _stopWatchingFriend();
+    unawaited(_locationWatchSubscription?.cancel());
     unawaited(_authStateSubscription?.cancel());
     _sessionTimer?.cancel();
     _sessionStopwatch.stop();
@@ -4187,11 +4758,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _batteryTimer?.cancel();
     unawaited(_batterySubscription?.cancel());
     _mapLibreLoadTimeout?.cancel();
+    _mapboxTerrainDiagnosticTimer?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
     _resortViewportTimer?.cancel();
     _resortData.dispose();
     _friendPresenceExpiryTimer?.cancel();
     _liveLocationHeartbeatTimer?.cancel();
+    _incomingBumpTimer?.cancel();
     _stopLocationTracking();
     unawaited(_leaderboardSubscription?.cancel());
     unawaited(_friendLinksSubscription?.cancel());
@@ -4256,7 +4829,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
-  void _deleteSession(_SkiSession session) {
+  Future<void> _deleteSession(_SkiSession session) async {
+    try {
+      await _stravaInitialization;
+      await _strava.discardSession(
+        session.completedAt.toUtc().microsecondsSinceEpoch.toString(),
+      );
+    } on StateError catch (error) {
+      _reportStravaActionError('Could not delete session', error);
+      return;
+    } on Exception catch (error) {
+      _reportStravaActionError('Could not delete session', error);
+      return;
+    }
+    if (!mounted) return;
     setState(() {
       _sessions.removeWhere(
         (savedSession) =>
@@ -4441,13 +5027,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     } on Object catch (error, stackTrace) {
       debugPrint('GitHub update check failed: $error\n$stackTrace');
       if (manual && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(
-          error is GitHubUpdateException
-              ? error.message
-              : 'Could not check for updates. Please try again.',
-        )));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              error is GitHubUpdateException
+                  ? error.message
+                  : 'Could not check for updates. Please try again.',
+            ),
+          ),
+        );
       }
     } finally {
       _isCheckingForUpdates = false;
@@ -4476,19 +5064,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               await _downloadAndInstallRelease(release, onProgress: onProgress);
               if (mounted && !_isUpdateDialogShowing) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text(
-                    'Android installer opened. Confirm installation to finish updating.',
-                  )),
+                  const SnackBar(
+                    content: Text(
+                      'Android installer opened. Confirm installation to finish updating.',
+                    ),
+                  ),
                 );
               }
             } on Object catch (error) {
               if (mounted && !_isUpdateDialogShowing) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text(
-                    error is GitHubUpdateException
-                        ? error.message
-                        : 'Update failed. Open My Account to try again.',
-                  )),
+                  SnackBar(
+                    content: Text(
+                      error is GitHubUpdateException
+                          ? error.message
+                          : 'Update failed. Open My Account to try again.',
+                    ),
+                  ),
                 );
               }
               rethrow;
@@ -4602,35 +5194,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     final friend = _liveFriendWithUid(uid);
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (context) => _FriendDetailsSheet(
-        entry: entry,
-        friend: friend,
-        onRemove: () {
-          Navigator.of(context).pop();
-          _removeFriend(uid);
-        },
-        onCenter: friend == null
-            ? null
-            : () {
-                Navigator.of(context).pop();
-                _useFriendLocation(uid, navigate: false);
-              },
-        onNavigate: friend == null
-            ? null
-            : () {
-                Navigator.of(context).pop();
-                _useFriendLocation(uid, navigate: true);
-              },
-      ),
-    );
-  }
-
-  void _useFriendLocation(String uid, {required bool navigate}) {
-    final friend = _friendIds.contains(uid) ? _liveFriendWithUid(uid) : null;
     if (friend == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -4639,11 +5202,64 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       return;
     }
-    if (navigate) {
-      _navigateToFriend(friend);
-    } else {
-      _centerOnFriend(friend);
+    setState(() => _selectedFriendUid = uid);
+    _centerOnFriend(friend);
+    _requestFriendWatch(uid);
+  }
+
+  void _requestFriendWatch(String uid) {
+    if (!_isAppInForeground || _selectedTab != 2 || !_friendIds.contains(uid)) {
+      return;
     }
+    if (_outgoingWatchUid != null && _outgoingWatchUid != uid) {
+      _stopWatchingFriend();
+    }
+    _watchRequestDebounce?.cancel();
+    _watchRequestDebounce = Timer(
+      _watchRequestThrottle.delayAt(DateTime.now()),
+      () {
+        if (!mounted ||
+            !_isAppInForeground ||
+            _selectedTab != 2 ||
+            _selectedFriendUid != uid ||
+            !_friendIds.contains(uid)) {
+          return;
+        }
+        _watchRequestThrottle.lastSentAt = DateTime.now();
+        _outgoingWatchUid = uid;
+        setState(() {
+          _outgoingWatchExpiresAt = DateTime.now().add(
+            LocationWatchPolicy.watchDuration,
+          );
+          _watchRequestFailed = false;
+        });
+        _watchWriteQueue = _watchWriteQueue.then((_) async {
+          try {
+            await _repository.requestLocationWatch(uid, widget.user.uid);
+          } on FirebaseException catch (error) {
+            debugPrint('Location watch request failed: $error');
+            if (mounted && _outgoingWatchUid == uid) {
+              setState(() => _watchRequestFailed = true);
+            }
+          }
+        });
+      },
+    );
+  }
+
+  void _stopWatchingFriend() {
+    _watchRequestDebounce?.cancel();
+    final uid = _outgoingWatchUid;
+    _outgoingWatchUid = null;
+    _outgoingWatchExpiresAt = null;
+    if (uid == null) return;
+    _watchWriteQueue = _watchWriteQueue.then((_) async {
+      try {
+        await _repository.cancelLocationWatch(uid, widget.user.uid);
+      } on FirebaseException catch (error) {
+        debugPrint('Could not revoke location watch: $error');
+      }
+    });
   }
 
   void _centerOnFriend(_Friend friend) {
@@ -4723,10 +5339,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final target = targetApproach?.point ?? requestedTarget;
     final intermediate = <_FeatureApproach>[];
     final directDistance = const Distance().as(LengthUnit.Meter, start, target);
+    var mappedRouteAvailable = true;
 
     if (targetFeature == null) {
       final lift = _nearestFeature(start, lifts: true);
       final piste = _nearestFeature(target, lifts: false);
+      mappedRouteAvailable =
+          (lift != null && lift.distanceMeters <= 1800) ||
+          (piste != null && piste.distanceMeters <= 1400);
       if (lift != null && lift.distanceMeters <= 1800) {
         intermediate.add(lift);
       }
@@ -4788,6 +5408,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       highlightedFeatures.add(targetFeature);
     } else {
+      if (!mappedRouteAvailable) {
+        steps.add(
+          const _NavigationStep(
+            title: 'No lift/piste route available in local data',
+            detail: 'The friend is outside mapped ski terrain',
+            icon: Icons.info_outline,
+          ),
+        );
+      }
       steps.add(
         _NavigationStep(
           title: 'Continue to $destinationName',
@@ -4852,7 +5481,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
       ],
     );
-    _mapController.move(center, zoom);
+    if (_useMapLibre && !_mapLibreFailed) {
+      _moveMapLibreCamera(center, zoom);
+      unawaited(_refreshMapLibreSources());
+    } else {
+      _mapController.move(center, zoom);
+    }
   }
 
   _FeatureApproach? _nearestPointOnFeature(LatLng from, _MapFeature feature) {
@@ -4912,6 +5546,134 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     unawaited(_refreshMapLibreSources());
   }
 
+  Widget _buildSelectedFriendCard() {
+    final uid = _selectedFriendUid;
+    final friend = uid == null ? null : _liveFriendWithUid(uid);
+    if (friend == null) return const SizedBox.shrink();
+    final entry = _buildDailyLeaderboard()
+        .where((item) => item.uid == uid)
+        .firstOrNull;
+    final distance = _currentPosition == null
+        ? null
+        : const Distance().as(
+            LengthUnit.Meter,
+            _currentPosition!,
+            friend.position,
+          );
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 390),
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: _charcoal.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.28),
+            blurRadius: 16,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          _AlpineAvatar(
+            username: friend.username,
+            avatarIndex: friend.avatarIndex,
+            photoBytes: friend.photoBytes,
+            size: 48,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  friend.username,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _ivory,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${distance == null ? '--' : _formatNavigationDistance(distance)} · ${_friendLocationStatus(friend)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: _mutedSlate, fontSize: 10),
+                ),
+                Text(
+                  _watchRequestFailed
+                      ? 'Live update unavailable'
+                      : _outgoingWatchUid == uid &&
+                            (_outgoingWatchExpiresAt?.isAfter(DateTime.now()) ??
+                                false)
+                      ? 'Updating live… · ${_relativeFriendUpdate(friend.lastSeenAt)}'
+                      : 'Last update ${_relativeFriendUpdate(friend.lastSeenAt)}',
+                  style: const TextStyle(color: _alpineBlue, fontSize: 10),
+                ),
+                if (entry != null)
+                  Text(
+                    '${entry.downhillDistanceKm.toStringAsFixed(1)} km today',
+                    style: const TextStyle(
+                      color: _champagne,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          _LuxuryScaleButton(
+            onTap: () => _navigateToFriend(friend),
+            child: Container(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [_champagne, _warmAmber],
+                ),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.navigation, size: 16, color: _obsidian),
+                  SizedBox(width: 5),
+                  Text(
+                    'Navigate',
+                    style: TextStyle(
+                      color: _obsidian,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Refresh friend location',
+            onPressed: () => _requestFriendWatch(uid!),
+            icon: const Icon(Icons.refresh, size: 18, color: _ivory),
+          ),
+          IconButton(
+            tooltip: 'Close friend card',
+            onPressed: () {
+              _stopWatchingFriend();
+              setState(() => _selectedFriendUid = null);
+            },
+            icon: const Icon(Icons.close, size: 18, color: _mutedSlate),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _clearSelectedMapFeature() {
     setState(() {
       _selectedMapFeature = null;
@@ -4924,6 +5686,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final featureColor = feature.isLift
         ? _champagne
         : _colorForDifficulty(feature.difficulty);
+    const distance = Distance();
+    var lengthMeters = 0.0;
+    for (final segment in feature.segments) {
+      for (var index = 1; index < segment.length; index++) {
+        lengthMeters += distance(segment[index - 1], segment[index]);
+      }
+    }
     return Container(
       padding: const EdgeInsets.fromLTRB(13, 10, 7, 10),
       decoration: BoxDecoration(
@@ -4975,6 +5744,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   feature.typeLabel,
                   style: const TextStyle(color: _mutedSlate, fontSize: 10),
                 ),
+                if (lengthMeters > 0)
+                  Text(
+                    lengthMeters >= 1000
+                        ? '${(lengthMeters / 1000).toStringAsFixed(2)} km'
+                        : '${lengthMeters.round()} m',
+                    style: const TextStyle(
+                      color: _mutedSlate,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -4991,6 +5771,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _clearNavigation() {
     _navigationPlanNotifier.value = null;
+    unawaited(_refreshMapLibreSources());
   }
 
   Future<void> _showAddFriendDialog() async {
@@ -5084,21 +5865,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  Future<void> _removeFriend(String friendUid) async {
-    try {
-      await _repository.removeFriend(widget.user.uid, friendUid);
-    } on FirebaseException catch (error) {
-      _reportCloudError('remove friend', error);
-    }
-  }
-
   Widget _buildDashboardTab() {
     return ValueListenableBuilder<_LiveMapSnapshot>(
       valueListenable: _liveMapSnapshot,
       builder: (context, live, child) => TelemetryDashboard(
         isRecording: _isRecording,
         isPaused: _isSessionPaused,
-        isSatellite: _mapStyleMode == MapMode.satellite,
         routeMap: TelemetryRouteMap(
           position: live.position,
           fallbackCenter: _telemetrySelection.active?.position,
@@ -5108,7 +5880,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           trackSegments: live.trackSegments,
           trackRevision: live.trackRevision,
           features: _telemetryFeatures,
-          mapMode: _mapStyleMode,
           is3DEnabled: _is3DEnabled,
         ),
         mapDataError: _telemetryMapError,
@@ -5414,7 +6185,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ),
                   IconButton(
                     tooltip: 'Remove saved weather',
-                    onPressed: _accountDeletionInProgress || _accountDeletionBusy
+                    onPressed:
+                        _accountDeletionInProgress || _accountDeletionBusy
                         ? null
                         : _removeSavedWeather,
                     icon: const Icon(Icons.close, color: _mutedSlate),
@@ -5776,7 +6548,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         : _hasRecentGpsFix
         ? defaultTargetPlatform == TargetPlatform.android &&
                   !_hasBackgroundLocationPermission
-              ? 'On · Background location service active'
+              ? 'On · Background location permission unavailable'
               : 'On · Sharing with mutual friends'
         : 'On · Waiting for an accurate GPS fix';
     return _LuxurySurface(
@@ -5849,7 +6621,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  'Saved for this account; resumes in background when Android permits location access.',
+                  'Updates every 10 minutes, or more often while watched. Background updates depend on Android and location permissions.',
                   style: TextStyle(
                     color: _mutedSlate,
                     fontSize: 9,
@@ -6019,6 +6791,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Widget _buildMapTab() {
     final styleGeneration = _mapStyleGeneration;
+    final styleUri = _mapLibreStyleString;
+    if (_mapboxViewportGeneration != styleGeneration) {
+      _mapboxViewportGeneration = styleGeneration;
+      _mapboxInitialViewport = mapbox.CameraViewportState(
+        center: mapbox.Point(
+          coordinates: mapbox.Position(
+            _mapViewCenter.longitude,
+            _mapViewCenter.latitude,
+          ),
+        ),
+        zoom: _mapViewZoom ?? _selectedZone.zoom,
+        bearing: _mapViewBearing,
+        pitch: _mapViewTilt,
+      );
+    }
     return Listener(
       onPointerDown: (_) => _cancelMapEntryCentering(),
       onPointerSignal: (_) => _cancelMapEntryCentering(),
@@ -6042,45 +6829,43 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             Positioned.fill(
               child: _useMapLibre && !_mapLibreFailed
                   ? RepaintBoundary(
-                      child: maplibre.MapLibreMap(
+                      child: mapbox.MapWidget(
                         key: ValueKey(styleGeneration),
-                        initialCameraPosition: maplibre.CameraPosition(
-                          target: maplibre.LatLng(
-                            _mapViewCenter.latitude,
-                            _mapViewCenter.longitude,
-                          ),
-                          zoom: _mapViewZoom ?? _selectedZone.zoom,
-                          bearing: _mapViewBearing,
-                          tilt: _mapViewTilt,
-                        ),
-                        styleString: _mapLibreStyleString,
-                        minMaxZoomPreference:
-                            const maplibre.MinMaxZoomPreference(4, 23),
-                        rotateGesturesEnabled: true,
-                        tiltGesturesEnabled: true,
+                        viewport: _mapboxInitialViewport,
+                        styleUri: styleUri,
                         onMapCreated: (controller) {
                           if (_mapStyleGeneration == styleGeneration) {
                             _handleMapLibreCreated(controller);
                           }
                         },
-                        onStyleLoadedCallback: () {
+                        onStyleLoadedListener: (_) {
                           if (_mapStyleGeneration == styleGeneration) {
+                            _mapboxTerrainDiagnosticTimer?.cancel();
+                            _mapLibreStyleEpoch++;
+                            _mapLibreStyleLoaded = true;
+                            _mapLibreStyleReady = false;
                             unawaited(_handleMapLibreStyleLoaded());
                           }
                         },
-                        onCameraMove: (position) {
+                        onCameraChangeListener: (event) {
                           if (_mapStyleGeneration == styleGeneration) {
-                            _handleMapLibreCameraMove(position);
+                            _handleMapLibreCameraMove(event.cameraState);
                           }
                         },
-                        onCameraIdle: () {
+                        onMapIdleListener: (_) {
                           if (_mapStyleGeneration == styleGeneration) {
                             _handleMapLibreCameraIdle();
                           }
                         },
-                        trackCameraPosition: true,
-                        logoEnabled: false,
-                        compassEnabled: false,
+                        onMapLoadErrorListener: (event) {
+                          debugPrint('Mapbox map load error: ${event.message}');
+                          if (_mapStyleGeneration == styleGeneration &&
+                              event.type == mapbox.MapLoadErrorType.STYLE) {
+                            _fallbackFromMapLibre(
+                              'Mapbox style failed: ${event.message}',
+                            );
+                          }
+                        },
                       ),
                     )
                   : const SizedBox.shrink(),
@@ -6107,11 +6892,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     ),
                     children: [
                       TileLayer(
-                        urlTemplate: switch (_mapStyleMode) {
-                          MapMode.satellite => 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                          MapMode.light =>
+                        urlTemplate:
                             'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                        },
                         userAgentPackageName:
                             'com.example.flutter_application_ski',
                       ),
@@ -6197,31 +6979,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                                     ),
                                   ],
                                 ),
-                              if (live.position != null)
-                                MarkerLayer(
-                                  markers: [
-                                    Marker(
-                                      point: live.position!,
-                                      width: 36,
-                                      height: 36,
-                                      child: Container(
-                                        decoration: BoxDecoration(
-                                          color: _champagne,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: _ivory,
-                                            width: 2,
-                                          ),
-                                        ),
-                                        child: const Icon(
-                                          Icons.downhill_skiing,
-                                          color: _ivory,
-                                          size: 22,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
                             ],
                           ),
                         ),
@@ -6249,6 +7006,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                               ],
                             );
                           },
+                        ),
+                      ),
+                      Positioned.fill(
+                        child: ValueListenableBuilder<_LiveMapSnapshot>(
+                          valueListenable: _liveMapSnapshot,
+                          builder: (context, live, child) => MarkerLayer(
+                            markers: [
+                              if (live.position case final position?)
+                                userLocationFallbackMarker(
+                                  position,
+                                  _profileUsername,
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
@@ -6295,15 +7066,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    MapModeSelector(
-                      mode: _mapStyleMode,
-                      onChanged: _selectMapStyle,
-                    ),
-                    const SizedBox(width: 6),
                     Tooltip(
-                      message: kIsWeb
-                          ? 'Toggle real DEM terrain and camera pitch'
-                          : 'Toggle pitch and DEM hillshade; native MapLibre terrain meshes are not available',
+                      message: 'Toggle map perspective',
                       child: _MapActionChip(
                         icon: Icons.view_in_ar,
                         label: _is3DEnabled ? '3D' : '2D',
@@ -6372,10 +7136,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
             if (_selectedMapFeature != null)
               Positioned(
-                top: 204,
+                bottom: 116,
                 left: 16,
                 right: 16,
                 child: _buildMapFeatureCallout(_selectedMapFeature!),
+              ),
+            if (_selectedFriendUid != null)
+              Positioned(
+                bottom: 116,
+                left: 16,
+                right: 16,
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: _buildSelectedFriendCard(),
+                ),
               ),
             Positioned(
               top: _selectedMapFeature == null ? 204 : 294,
@@ -6399,6 +7173,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     : _NavigationGuideCard(
                         plan: plan,
                         onClear: _clearNavigation,
+                        onStart: () => unawaited(_ensureLocationTracking()),
                       ),
               ),
             ),
@@ -6417,16 +7192,31 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     vertical: 5,
                   ),
                   child: Text(
-                    '© OpenStreetMap contributors · Elevation © AWS Terrain Tiles / Mapzen${_mapStyleMode == MapMode.satellite
-                        ? ' · Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community'
-                        : _useMapLibre && !_mapLibreFailed
-                        ? ' · © OpenFreeMap / OpenMapTiles'
-                        : ''}',
+                    '© OpenStreetMap contributors',
                     style: const TextStyle(color: _ivory, fontSize: 9),
                   ),
                 ),
               ),
             ),
+            if ((!_useMapLibre || _mapLibreFailed) && _mapFailureReason != null)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 116,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: _obsidian.withValues(alpha: 0.9),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      '${_mapFailureReason!} Showing the fallback map.',
+                      style: const TextStyle(color: _ivory, fontSize: 11),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -6440,13 +7230,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (index == 2) {
       _prepareMapEntry();
     } else if (_selectedTab == 2) {
+      _stopWatchingFriend();
       _resortViewportGeneration++;
       _resortViewportTimer?.cancel();
       _cancelMapEntryCentering();
       _pendingFriendFocus = null;
       _mapLibreStyleReady = false;
+      _mapboxTerrainUpdating = false;
+      _mapLibreStyleLoaded = false;
       _mapLibreController = null;
       _mapLibreLoadTimeout?.cancel();
+      _mapboxTerrainDiagnosticTimer?.cancel();
       _mapLibreLiveUpdateTimer?.cancel();
     }
     setState(() => _selectedTab = index);
@@ -6522,6 +7316,30 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _sessions.isEmpty
             ? _buildHistoryTab()
             : HistoryScreen(
+                extraCardBuilder: (session) => AnimatedBuilder(
+                  animation: _strava,
+                  builder: (context, _) {
+                    final id = _strava.externalId(session.id);
+                    final item = _strava.uploads
+                        .where((item) => item.externalId == id)
+                        .firstOrNull;
+                    if (item == null) return const SizedBox.shrink();
+                    return ListTile(
+                      title: Text('Strava: ${item.status.name}'),
+                      subtitle: item.error == null ? null : Text(item.error!),
+                      trailing:
+                          item.status == StravaUploadStatus.pending ||
+                              item.status == StravaUploadStatus.failed
+                          ? TextButton(
+                              onPressed: () => unawaited(
+                                _retryStravaUpload(session.id, item),
+                              ),
+                              child: const Text('Retry'),
+                            )
+                          : null,
+                    );
+                  },
+                ),
                 sessions: _sessions
                     .map(
                       (session) => HistorySession(
@@ -7070,69 +7888,139 @@ class _AlpineAvatar extends StatelessWidget {
   }
 }
 
-class _FriendMapMarker extends StatelessWidget {
+class _PremiumFriendMapMarker extends StatelessWidget {
   final _Friend friend;
   final VoidCallback onTap;
 
-  const _FriendMapMarker({required this.friend, required this.onTap});
+  const _PremiumFriendMapMarker({required this.friend, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
+    final statusColor = friend.isLive ? const Color(0xFF36A768) : _champagne;
     return _LuxuryScaleButton(
       onTap: onTap,
       child: SizedBox(
-        width: 128,
-        height: 96,
+        width: 138,
+        height: 118,
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              padding: const EdgeInsets.all(2),
+              width: 88,
+              constraints: const BoxConstraints(minHeight: 22, maxHeight: 28),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _charcoal,
-                border: Border.all(color: _champagne, width: 2),
-              ),
-              child: _AlpineAvatar(
-                username: friend.username,
-                avatarIndex: friend.avatarIndex,
-                photoBytes: friend.photoBytes,
-                size: 52,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Container(
-              constraints: const BoxConstraints(maxWidth: 124),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: _charcoal.withValues(alpha: 0.94),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: _champagne.withValues(alpha: 0.14)),
-                boxShadow: [
+                color: _charcoal.withValues(alpha: 0.96),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+                boxShadow: const [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.28),
+                    color: Color(0x66000000),
                     blurRadius: 8,
-                    offset: const Offset(0, 3),
+                    offset: Offset(0, 3),
                   ),
                 ],
               ),
+              alignment: Alignment.center,
               child: Text(
                 friend.username,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: _ivory,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.15,
+                  fontSize: 10,
+                  height: 1.0,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
+            ),
+            const SizedBox(height: 4),
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: 66,
+                  height: 66,
+                  decoration: BoxDecoration(
+                    color: _charcoal,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.82),
+                      width: 1.5,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.34),
+                        blurRadius: 14,
+                        offset: const Offset(0, 7),
+                      ),
+                      BoxShadow(
+                        color: statusColor.withValues(alpha: 0.22),
+                        blurRadius: 9,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: _AlpineAvatar(
+                      username: friend.username,
+                      avatarIndex: friend.avatarIndex,
+                      photoBytes: friend.photoBytes,
+                      size: 56,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: -1,
+                  bottom: 4,
+                  child: Container(
+                    width: 13,
+                    height: 13,
+                    decoration: BoxDecoration(
+                      color: statusColor,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: _ivory, width: 2),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 27,
+                  bottom: -9,
+                  child: CustomPaint(
+                    size: const Size(12, 12),
+                    painter: _SquirclePinPointPainter(),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
       ),
     );
   }
+}
+
+class _SquirclePinPointPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = ui.Path()
+      ..moveTo(size.width / 2, size.height)
+      ..quadraticBezierTo(0, size.height * 0.25, size.width / 2, 0)
+      ..quadraticBezierTo(
+        size.width,
+        size.height * 0.25,
+        size.width / 2,
+        size.height,
+      )
+      ..close();
+    canvas.drawShadow(path, Colors.black54, 4, true);
+    canvas.drawPath(path, Paint()..color = _charcoal);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _LeaderboardCard extends StatelessWidget {
@@ -7260,204 +8148,16 @@ class _LeaderboardCard extends StatelessWidget {
   }
 }
 
-class _FriendDetailsSheet extends StatelessWidget {
-  final FriendLeaderboardEntry entry;
-  final _Friend? friend;
-  final VoidCallback onRemove;
-  final VoidCallback? onCenter;
-  final VoidCallback? onNavigate;
-
-  const _FriendDetailsSheet({
-    required this.entry,
-    required this.friend,
-    required this.onRemove,
-    required this.onCenter,
-    required this.onNavigate,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: _FrostedGlass(
-          borderRadius: BorderRadius.circular(24),
-          padding: const EdgeInsets.all(20),
-          tint: _charcoal.withValues(alpha: 0.96),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  _AlpineAvatar(
-                    username: entry.username,
-                    avatarIndex: entry.avatarIndex,
-                    photoBytes: entry.photoBytes,
-                    size: 58,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          entry.username,
-                          style: const TextStyle(
-                            color: _ivory,
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _friendLocationStatus(friend),
-                          style: const TextStyle(
-                            color: _champagne,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              Row(
-                children: [
-                  Expanded(
-                    child: _FriendDetailMetric(
-                      label: 'TODAY',
-                      value:
-                          '${entry.downhillDistanceKm.toStringAsFixed(1)} km',
-                    ),
-                  ),
-                  Expanded(
-                    child: _FriendDetailMetric(
-                      label: 'VERTICAL',
-                      value: '${entry.verticalDropM} m',
-                    ),
-                  ),
-                  Expanded(
-                    child: _FriendDetailMetric(
-                      label: 'ALTITUDE',
-                      value: friend == null ? '--' : '${friend!.altitudeM} m',
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              _FriendDetailMetric(
-                label: 'MAX SPEED',
-                value: '${entry.maxSpeedKmh.toStringAsFixed(0)} km/h',
-              ),
-              const SizedBox(height: 16),
-              if (onCenter != null && onNavigate != null)
-                Row(
-                  children: [
-                    Expanded(
-                      child: _LuxuryScaleButton(
-                        onTap: onCenter!,
-                        child: Container(
-                          height: 48,
-                          decoration: BoxDecoration(
-                            color: _slatePanel.withValues(alpha: 0.72),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.22),
-                            ),
-                          ),
-                          child: const Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(Icons.my_location, size: 18),
-                              SizedBox(width: 7),
-                              Text(
-                                'Center on Friend',
-                                style: TextStyle(
-                                  color: _ivory,
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _LuxuryScaleButton(
-                        onTap: onNavigate!,
-                        child: Container(
-                          height: 48,
-                          decoration: BoxDecoration(
-                            gradient: const LinearGradient(
-                              colors: [_champagne, _warmAmber],
-                            ),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.28),
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: _champagne.withValues(alpha: 0.18),
-                                blurRadius: 12,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
-                          ),
-                          child: const Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.navigation,
-                                size: 18,
-                                color: _obsidian,
-                              ),
-                              SizedBox(width: 7),
-                              Text(
-                                'Navigate',
-                                style: TextStyle(
-                                  color: _obsidian,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                )
-              else
-                const Text(
-                  'Location is not currently available.',
-                  style: TextStyle(color: _mutedSlate, fontSize: 11),
-                ),
-              const SizedBox(height: 8),
-              TextButton.icon(
-                onPressed: onRemove,
-                icon: const Icon(Icons.person_remove_alt_1, size: 17),
-                label: const Text('Remove friend'),
-                style: TextButton.styleFrom(
-                  foregroundColor: _intermediateCoral,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _NavigationGuideCard extends StatelessWidget {
   final _NavigationPlan plan;
   final VoidCallback onClear;
+  final VoidCallback onStart;
 
-  const _NavigationGuideCard({required this.plan, required this.onClear});
+  const _NavigationGuideCard({
+    required this.plan,
+    required this.onClear,
+    required this.onStart,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -7563,6 +8263,24 @@ class _NavigationGuideCard extends StatelessWidget {
               ],
             ),
           ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton(
+                  onPressed: onStart,
+                  child: const Text('Start guidance'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextButton(
+                  onPressed: onClear,
+                  child: const Text('Close route'),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -7769,41 +8487,6 @@ class _PisteLiftStatusSheet extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-class _FriendDetailMetric extends StatelessWidget {
-  final String label;
-  final String value;
-
-  const _FriendDetailMetric({required this.label, required this.value});
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: const TextStyle(
-            color: _mutedSlate,
-            fontSize: 8,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.7,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          value,
-          style: const TextStyle(
-            color: _ivory,
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-            fontFeatures: [FontFeature.tabularFigures()],
-          ),
-        ),
-      ],
     );
   }
 }
@@ -8174,15 +8857,16 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                                     builder: (context, snapshot) => Text(
                                       update.isDownloading
                                           ? update.totalBytes > 0
-                                              ? update.receivedBytes >= update.totalBytes
-                                                  ? 'Preparing installer · tap for details'
-                                                  : 'Downloading ${(100 * update.receivedBytes / update.totalBytes).clamp(0, 100).round()}% · tap for details'
-                                              : 'Downloading update · tap for details'
+                                                ? update.receivedBytes >=
+                                                          update.totalBytes
+                                                      ? 'Preparing installer · tap for details'
+                                                      : 'Downloading ${(100 * update.receivedBytes / update.totalBytes).clamp(0, 100).round()}% · tap for details'
+                                                : 'Downloading update · tap for details'
                                           : update.errorMessage != null
-                                              ? 'Update failed · tap to check again'
-                                              : snapshot.hasData
-                                                  ? 'Krvr v${snapshot.data!.version}+${snapshot.data!.buildNumber} · check GitHub Releases'
-                                                  : 'Check GitHub Releases for a newer APK',
+                                          ? 'Update failed · tap to check again'
+                                          : snapshot.hasData
+                                          ? 'Krvr v${snapshot.data!.version}+${snapshot.data!.buildNumber} · check GitHub Releases'
+                                          : 'Check GitHub Releases for a newer APK',
                                       style: const TextStyle(
                                         color: _mutedSlate,
                                         fontSize: 10,
@@ -8397,17 +9081,19 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.controller,
     builder: (context, _) {
-    final update = widget.controller;
-    final notes = widget.release.body.isEmpty
-        ? 'No release notes were provided.'
-        : widget.release.body.length <= 3200
-        ? widget.release.body
-        : '${widget.release.body.substring(0, 3200)}\n\n[Release notes trimmed]';
-    final progress = update.totalBytes > 0
-        ? (update.receivedBytes / update.totalBytes).clamp(0.0, 1.0).toDouble()
-        : null;
+      final update = widget.controller;
+      final notes = widget.release.body.isEmpty
+          ? 'No release notes were provided.'
+          : widget.release.body.length <= 3200
+          ? widget.release.body
+          : '${widget.release.body.substring(0, 3200)}\n\n[Release notes trimmed]';
+      final progress = update.totalBytes > 0
+          ? (update.receivedBytes / update.totalBytes)
+                .clamp(0.0, 1.0)
+                .toDouble()
+          : null;
 
-    return AlertDialog(
+      return AlertDialog(
         backgroundColor: _slatePanel,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
@@ -8496,7 +9182,8 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    update.totalBytes > 0 && update.receivedBytes >= update.totalBytes
+                    update.totalBytes > 0 &&
+                            update.receivedBytes >= update.totalBytes
                         ? 'Preparing the Android installer…'
                         : 'Android will ask you to confirm installation.',
                     style: const TextStyle(color: _mutedSlate, fontSize: 10),
@@ -8528,18 +9215,26 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: Text(
-              update.isDownloading ? 'Hide' : update.installerOpened ? 'Close' : 'Later',
+              update.isDownloading
+                  ? 'Hide'
+                  : update.installerOpened
+                  ? 'Close'
+                  : 'Later',
               style: const TextStyle(color: _mutedSlate),
             ),
           ),
           FilledButton(
             onPressed:
-                !update.isDownloading && widget.canInstall && widget.release.hasApk
-                ? () => unawaited(update.start(
-                    widget.release,
-                    widget.currentVersion,
-                    widget.onInstall,
-                  ))
+                !update.isDownloading &&
+                    widget.canInstall &&
+                    widget.release.hasApk
+                ? () => unawaited(
+                    update.start(
+                      widget.release,
+                      widget.currentVersion,
+                      widget.onInstall,
+                    ),
+                  )
                 : null,
             style: FilledButton.styleFrom(
               backgroundColor: _champagne,
@@ -8557,7 +9252,7 @@ class _GitHubUpdateDialogState extends State<GitHubUpdateDialog> {
             ),
           ),
         ],
-    );
+      );
     },
   );
 }

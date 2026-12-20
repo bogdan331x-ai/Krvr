@@ -19,17 +19,21 @@ void main() {
         skiMapCategory(isLift: false, difficulty: 'intermediate'),
         SkiMapCategory.intermediate,
       );
-      for (final difficulty in ['advanced', 'expert', 'freeride']) {
+      for (final difficulty in ['advanced', 'freeride']) {
         expect(
           skiMapCategory(isLift: false, difficulty: difficulty),
           SkiMapCategory.hard,
         );
       }
       expect(
+        skiMapCategory(isLift: false, difficulty: 'expert'),
+        SkiMapCategory.hard,
+      );
+      expect(
         skiMapCategory(isLift: true, difficulty: 'easy'),
         SkiMapCategory.lifts,
       );
-      expect(skiMapCategory(isLift: false, difficulty: 'novice'), isNull);
+      expect(skiMapCategory(isLift: false, difficulty: 'novice'), SkiMapCategory.easy);
       expect(skiMapCategory(isLift: false), isNull);
     },
   );

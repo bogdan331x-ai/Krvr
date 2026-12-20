@@ -72,7 +72,12 @@ SkiMapDataset parseSkiMapGeoJson(String raw, {bool silvrettaOnly = false}) {
     final properties = item['properties'];
     if (properties is! Map<String, dynamic>) continue;
 
-    final hasPiste = properties['piste:type'] != null;
+    final hasPiste =
+        properties['piste:type'] != null ||
+        properties['route'] == 'ski' ||
+        properties['sport'] == 'skiing' ||
+        properties['site'] == 'piste' ||
+        properties['piste'] != null;
     final hasLift = properties['aerialway'] != null;
     if (!hasPiste && !hasLift) continue;
 
@@ -168,6 +173,27 @@ List<List<LatLng>> _extractLineSegments(
       if (line is! List) continue;
       final points = extractPoints(line);
       if (points.length >= 2) segments.add(points);
+    }
+    return segments;
+  }
+  if (type == 'Polygon') {
+    final segments = <List<LatLng>>[];
+    for (final ring in coordinates) {
+      if (ring is! List) continue;
+      final points = extractPoints(ring);
+      if (points.length >= 2) segments.add(points);
+    }
+    return segments;
+  }
+  if (type == 'MultiPolygon') {
+    final segments = <List<LatLng>>[];
+    for (final polygon in coordinates) {
+      if (polygon is! List) continue;
+      for (final ring in polygon) {
+        if (ring is! List) continue;
+        final points = extractPoints(ring);
+        if (points.length >= 2) segments.add(points);
+      }
     }
     return segments;
   }
@@ -644,6 +670,78 @@ int _compareNatural(String first, String second) {
     }
   }
   return firstTokens.length.compareTo(secondTokens.length);
+}
+
+String resolveAdjacentSegmentDifficulty(
+  List<SkiMapFeature> features,
+  String? difficulty,
+  LatLng first,
+  LatLng last,
+) {
+  final normalized = difficulty?.trim().toLowerCase();
+  if (normalized != null &&
+      normalized.isNotEmpty &&
+      normalized != 'unknown' &&
+      normalized != 'not reported') {
+    if (const {'black', 'expert', 'severe', 'noir', 'xs', 'double black',
+        'advanced', 'freeride', 'hard', 'difficult'}
+        .contains(normalized)) {
+      return 'black';
+    }
+    return difficulty!;
+  }
+  var easy = 0;
+  var red = 0;
+  var black = 0;
+  const distance = Distance();
+  for (final feature in features) {
+    if (feature.isLift) continue;
+    for (var segmentIndex = 0;
+        segmentIndex < feature.segments.length;
+        segmentIndex++) {
+      final segment = feature.segments[segmentIndex];
+      if (segment.isEmpty) continue;
+      final touches = [
+        segment.first,
+        segment.last,
+      ].any((point) =>
+          distance(first, point) <= 25 || distance(last, point) <= 25);
+      if (!touches) continue;
+      if (segment.first.latitude == first.latitude &&
+          segment.first.longitude == first.longitude &&
+          segment.last.latitude == last.latitude &&
+          segment.last.longitude == last.longitude) {
+        continue;
+      }
+      final adjacent = segmentIndex < feature.segmentDifficulties.length
+          ? feature.segmentDifficulties[segmentIndex] ?? feature.difficulty
+          : feature.difficulty;
+      switch (adjacent?.trim().toLowerCase()) {
+        case 'easy':
+        case 'novice':
+        case 'beginner':
+          easy++;
+        case 'black':
+        case 'expert':
+        case 'severe':
+        case 'noir':
+        case 'xs':
+        case 'double black':
+        case 'advanced':
+        case 'freeride':
+        case 'hard':
+        case 'difficult':
+          black++;
+        case 'intermediate':
+          red++;
+        default:
+          break;
+      }
+    }
+  }
+  if (black > 0 && black >= red && black >= easy) return 'black';
+  if (easy == red) return 'intermediate';
+  return easy > red ? 'easy' : 'intermediate';
 }
 
 List<SkiMapFeature> groupSkiMapFragments(

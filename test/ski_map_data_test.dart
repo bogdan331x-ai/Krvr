@@ -375,6 +375,60 @@ void main() {
     );
   });
 
+  test('accepts ski routes and polygon rings without optional metadata', () {
+    final dataset = parseSkiMapGeoJson(
+      jsonEncode({
+        'type': 'FeatureCollection',
+        'features': [
+          {
+            'id': 'sinaia-route',
+            'properties': {'route': 'ski'},
+            'geometry': {
+              'type': 'Polygon',
+              'coordinates': [
+                [
+                  [25.495, 45.359],
+                  [25.497, 45.361],
+                  [25.495, 45.359],
+                ],
+              ],
+            },
+          },
+          {
+            'id': 'furnica-variant',
+            'properties': {
+              'piste:type': 'freeride',
+              'name': 'Furnica Variantă',
+            },
+            'geometry': {
+              'type': 'MultiLineString',
+              'coordinates': [
+                [
+                  [25.494, 45.358],
+                  [25.496, 45.360],
+                ],
+              ],
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(dataset.pisteFragmentCount, 2);
+    expect(dataset.pisteCount, 2);
+    expect(
+      dataset.features.map((feature) => feature.name),
+      contains('Furnica Variantă'),
+    );
+    expect(
+      dataset.features
+          .singleWhere((feature) => feature.segments.single.length == 3)
+          .segments
+          .single,
+      hasLength(3),
+    );
+  });
+
   test(
     'loads mapped Sinaia pistes and lifts with correct coordinates',
     () async {

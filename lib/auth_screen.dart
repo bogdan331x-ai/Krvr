@@ -47,8 +47,7 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen>
-    with TickerProviderStateMixin {
+class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   static const _title = 'Welcome to Krvr';
 
   late final AnimationController _titleController = AnimationController(
@@ -480,6 +479,8 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
   final _confirmPasswordController = TextEditingController();
   _EmailStep _step = _EmailStep.email;
   bool _isSubmitting = false;
+  bool _passwordVisible = false;
+  bool _confirmPasswordVisible = false;
   String? _errorMessage;
   String? _infoMessage;
 
@@ -666,7 +667,7 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _passwordController,
-                      obscureText: true,
+                      obscureText: !_passwordVisible,
                       autofocus: true,
                       autofillHints: [
                         isCreate
@@ -678,7 +679,27 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
                       ),
-                      decoration: _decoration('Password', Icons.lock_outline),
+                      decoration: _decoration(
+                        'Password',
+                        Icons.lock_outline,
+                        suffix: IconButton(
+                          tooltip: _passwordVisible
+                              ? 'Hide password'
+                              : 'Show password',
+                          onPressed: () => setState(
+                            () => _passwordVisible = !_passwordVisible,
+                          ),
+                          icon: Icon(
+                            _passwordVisible
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            color: _authMuted,
+                            semanticLabel: _passwordVisible
+                                ? 'Hide password'
+                                : 'Show password',
+                          ),
+                        ),
+                      ),
                       validator: (value) => (value?.length ?? 0) >= 6
                           ? null
                           : 'Password must be at least 6 characters.',
@@ -688,7 +709,7 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _confirmPasswordController,
-                      obscureText: true,
+                      obscureText: !_confirmPasswordVisible,
                       style: const TextStyle(
                         color: _authIvory,
                         fontSize: 16,
@@ -697,6 +718,24 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
                       decoration: _decoration(
                         'Confirm password',
                         Icons.lock_reset_outlined,
+                        suffix: IconButton(
+                          tooltip: _confirmPasswordVisible
+                              ? 'Hide confirm password'
+                              : 'Show confirm password',
+                          onPressed: () => setState(
+                            () => _confirmPasswordVisible =
+                                !_confirmPasswordVisible,
+                          ),
+                          icon: Icon(
+                            _confirmPasswordVisible
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            color: _authMuted,
+                            semanticLabel: _confirmPasswordVisible
+                                ? 'Hide confirm password'
+                                : 'Show confirm password',
+                          ),
+                        ),
                       ),
                       validator: (value) => value == _passwordController.text
                           ? null
@@ -803,27 +842,31 @@ class _EmailFlowSheetState extends State<_EmailFlowSheet> {
     );
   }
 
-  InputDecoration _decoration(String label, IconData icon) => InputDecoration(
-    labelText: label,
-    labelStyle: const TextStyle(
-      color: _authMuted,
-      fontSize: 16,
-      fontWeight: FontWeight.w700,
-    ),
-    prefixIcon: Icon(icon, color: _authOrangeLight),
-    enabledBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(14),
-      borderSide: BorderSide(color: _authOrangeLight.withValues(alpha: 0.28)),
-    ),
-    disabledBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(14),
-      borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-    ),
-    focusedBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(14),
-      borderSide: const BorderSide(color: _authGold, width: 1.5),
-    ),
-  );
+  InputDecoration _decoration(String label, IconData icon, {Widget? suffix}) =>
+      InputDecoration(
+        labelText: label,
+        labelStyle: const TextStyle(
+          color: _authMuted,
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+        ),
+        prefixIcon: Icon(icon, color: _authOrangeLight),
+        suffixIcon: suffix,
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(
+            color: _authOrangeLight.withValues(alpha: 0.28),
+          ),
+        ),
+        disabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: _authGold, width: 1.5),
+        ),
+      );
 }
 
 class _AnimatedMountainSketch extends StatefulWidget {
@@ -957,11 +1000,31 @@ class _MountainSketchPainter extends CustomPainter {
       final offset = i * h * 0.045;
       final contours = Path()
         ..moveTo(-w * 0.05, h * 0.85 + offset)
-        ..quadraticBezierTo(w * 0.14, h * 0.73 + offset, w * 0.25, h * 0.77 + offset)
-        ..quadraticBezierTo(w * 0.34, h * 0.79 + offset, w * 0.43, h * 0.6 + offset)
+        ..quadraticBezierTo(
+          w * 0.14,
+          h * 0.73 + offset,
+          w * 0.25,
+          h * 0.77 + offset,
+        )
+        ..quadraticBezierTo(
+          w * 0.34,
+          h * 0.79 + offset,
+          w * 0.43,
+          h * 0.6 + offset,
+        )
         ..moveTo(w * 0.48, h * 0.49 + offset)
-        ..quadraticBezierTo(w * 0.57, h * 0.66 + offset, w * 0.7, h * 0.7 + offset)
-        ..quadraticBezierTo(w * 0.85, h * 0.74 + offset, w * 1.05, h * 0.88 + offset);
+        ..quadraticBezierTo(
+          w * 0.57,
+          h * 0.66 + offset,
+          w * 0.7,
+          h * 0.7 + offset,
+        )
+        ..quadraticBezierTo(
+          w * 0.85,
+          h * 0.74 + offset,
+          w * 1.05,
+          h * 0.88 + offset,
+        );
       canvas.drawPath(contours, contourPaint);
     }
     canvas.restore();

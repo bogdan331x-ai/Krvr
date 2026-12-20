@@ -33,6 +33,42 @@ void main() {
     _tileBytes = data!.buffer.asUint8List();
     image.dispose();
   });
+  testWidgets('History search filters names and dd.MM.yyyy dates', (
+    tester,
+  ) async {
+    HistorySession session(String id, String name, String date) =>
+        HistorySession(
+          id: id,
+          name: name,
+          dateLabel: date,
+          durationLabel: '00:30:00',
+          distanceKm: 5,
+          downhillDistanceKm: 2,
+          verticalDropM: 300,
+          averageSpeedKmh: 20,
+          maxSpeedKmh: 40,
+          route: const [],
+          samples: const [],
+          onDetails: () {},
+        );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: Scaffold(
+          body: HistoryScreen(
+            sessions: [
+              session('one', 'Valea Soarelui', '20.12.2026'),
+              session('two', 'Furnica', '18.12.2026'),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.enterText(find.byType(TextField), '20.12');
+    await tester.pump();
+    expect(find.text('Valea Soarelui'), findsOneWidget);
+    expect(find.text('Furnica'), findsNothing);
+  });
   test('GPX retains real timestamps, altitude and escaped session name', () {
     final points = [
       HistoryPoint(

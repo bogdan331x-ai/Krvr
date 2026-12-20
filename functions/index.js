@@ -1,0 +1,149 @@
+const { randomBytes } = require('node:crypto');
+const { initializeApp } = require('firebase-admin/app');
+const { getFirestore, Timestamp } = require('firebase-admin/firestore');
+const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
+const { defineSecret, defineString } = require('firebase-functions/params');
+
+initializeApp();
+const db = getFirestore();
+const clientId = defineString('STRAVA_CLIENT_ID');
+const callbackUrl = defineString('STRAVA_CALLBACK_URL');
+const clientSecret = defineSecret('STRAVA_CLIENT_SECRET');
+const states = db.collection('_stravaOAuthStates');
+const statePattern = /^[a-f0-9]{64}$/;
+
+function requireUser(request) {
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in first.');
+  return request.auth.uid;
+}
+
+async function exchange(parameters) {
+  const response = await fetch('https://www.strava.com/oauth/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId.value(),
+      client_secret: clientSecret.value(),
+      ...parameters,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    throw new HttpsError(
+      response.status === 429 || response.status >= 500 ? 'unavailable' : 'failed-precondition',
+      'Strava token exchange failed. Please try again or reconnect.',
+    );
+  }
+  const result = await response.json();
+  if (typeof result.access_token !== 'string' ||
+      typeof result.refresh_token !== 'string' ||
+      !Number.isInteger(result.expires_at)) {
+    throw new HttpsError('internal', 'Strava returned an invalid token response.');
+  }
+  return result;
+}
+
+exports.stravaStart = onCall(async (request) => {
+  const uid = requireUser(request);
+  const redirect = new URL(callbackUrl.value());
+  if (redirect.protocol !== 'https:') {
+    throw new HttpsError('failed-precondition', 'The Strava callback must use HTTPS.');
+  }
+  const state = randomBytes(32).toString('hex');
+  await states.doc(state).create({
+    uid,
+    status: 'pending',
+    expiresAt: Timestamp.fromMillis(Date.now() + 10 * 60 * 1000),
+  });
+  const url = new URL('https://www.strava.com/oauth/mobile/authorize');
+  url.search = new URLSearchParams({
+    client_id: clientId.value(),
+    redirect_uri: redirect.toString(),
+    response_type: 'code',
+    approval_prompt: 'auto',
+    scope: 'activity:write',
+    state,
+  }).toString();
+  return { state, url: url.toString() };
+});
+
+exports.stravaCallback = onRequest(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const state = req.query.state;
+  if (typeof state !== 'string' || !statePattern.test(state)) {
+    res.status(400).send('Invalid authorization state.');
+    return;
+  }
+  const ref = states.doc(state);
+  const scope = typeof req.query.scope === 'string' ? req.query.scope.split(/[,\s]+/) : [];
+  const code = req.query.code;
+  const granted = typeof code === 'string' && code.length > 0 && code.length < 1024 &&
+      scope.includes('activity:write') && !req.query.error;
+  const updated = await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    const data = snapshot.data();
+    if (!data || data.status !== 'pending' || data.expiresAt.toMillis() <= Date.now()) return false;
+    transaction.update(ref, granted ? { status: 'authorized', code } : { status: 'denied' });
+    return true;
+  });
+  if (!updated) {
+    res.status(400).send('Authorization expired. Return to Krvr and reconnect.');
+    return;
+  }
+  const link = `krvr://oauth/strava?state=${state}`;
+  res.type('html').send(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="0;url=${link}"><title>Return to Krvr</title><p>Return to Krvr to finish connecting Strava.</p><p><a href="${link}">Open Krvr</a></p>`);
+});
+
+exports.stravaFinish = onCall({ secrets: [clientSecret] }, async (request) => {
+  const uid = requireUser(request);
+  const state = request.data?.state;
+  if (typeof state !== 'string' || !statePattern.test(state)) {
+    throw new HttpsError('invalid-argument', 'Invalid authorization state.');
+  }
+  const ref = states.doc(state);
+  const result = await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    const data = snapshot.data();
+    if (!data || data.uid !== uid || data.expiresAt.toMillis() <= Date.now()) {
+      throw new HttpsError('permission-denied', 'Authorization expired or belongs to another account.');
+    }
+    if (data.status === 'complete') return { tokens: data.tokens };
+    if (data.status !== 'authorized') {
+      throw new HttpsError('failed-precondition', 'Strava authorization is incomplete or was denied.');
+    }
+    transaction.update(ref, { status: 'processing' });
+    return { code: data.code };
+  });
+  if (result.tokens) return result.tokens;
+  try {
+    const tokens = await exchange({ grant_type: 'authorization_code', code: result.code });
+    await ref.update({ status: 'complete', tokens, code: null });
+    return tokens;
+  } catch (error) {
+    await ref.update({ status: 'failed', code: null });
+    throw error;
+  }
+});
+
+exports.stravaAcknowledge = onCall(async (request) => {
+  const uid = requireUser(request);
+  const state = request.data?.state;
+  if (typeof state !== 'string' || !statePattern.test(state)) {
+    throw new HttpsError('invalid-argument', 'Invalid authorization state.');
+  }
+  const ref = states.doc(state);
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (snapshot.data()?.uid !== uid) throw new HttpsError('permission-denied', 'Invalid authorization state.');
+    transaction.delete(ref);
+  });
+});
+
+exports.stravaRefresh = onCall({ secrets: [clientSecret] }, async (request) => {
+  requireUser(request);
+  const token = request.data?.refreshToken;
+  if (typeof token !== 'string' || token.length === 0 || token.length > 1024) {
+    throw new HttpsError('invalid-argument', 'Invalid refresh token.');
+  }
+  return exchange({ grant_type: 'refresh_token', refresh_token: token });
+});

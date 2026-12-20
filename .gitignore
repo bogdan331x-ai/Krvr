@@ -46,6 +46,7 @@ app.*.map.json
 key.properties
 *.jks
 *.keystore
+/mapbox.local.json
 
 # Widget Preview related
 .widget_preview/

@@ -14,8 +14,8 @@ class ResortDataService {
   final http.Client _client;
   final Map<String, Future<SkiMapDataset>> _loading = {};
   Future<void> _cacheWrites = Future.value();
-  static const _cacheListKey = 'resort-detail-cache-v1';
-  static const _cachePrefix = 'resort-detail-v1-';
+  static const _cacheListKey = 'resort-detail-cache-v2';
+  static const _cachePrefix = 'resort-detail-v2-';
   static const _cacheLimit = 12;
 
   Future<SkiMapDataset> load(Resort resort) {
@@ -39,7 +39,13 @@ class ResortDataService {
     final cached = prefs?.getString(key);
     if (cached != null) {
       try {
-        return await _parseResortDetail(cached, resort.id);
+        final parsed = await _parseResortDetail(cached, resort.id);
+        debugPrint(
+          'Resort detail source=cache key=$key resort=${resort.id} '
+          'bytes=${cached.length}',
+        );
+        _logTargetSegments(parsed, resort.id, 'cache');
+        return parsed;
       } on FormatException catch (error) {
         debugPrint('Invalid cached resort ${resort.id}: $error');
         await prefs!.remove(key);
@@ -57,6 +63,11 @@ class ResortDataService {
     }
     final raw = utf8.decode(response.bodyBytes);
     final parsed = await _parseResortDetail(raw, resort.id);
+    debugPrint(
+      'Resort detail source=remote url=$uri resort=${resort.id} '
+      'bytes=${raw.length} status=${response.statusCode}',
+    );
+    _logTargetSegments(parsed, resort.id, 'remote');
     if (prefs != null) {
       final cachePrefs = prefs;
       _cacheWrites = _cacheWrites
@@ -88,6 +99,30 @@ class ResortDataService {
 Future<SkiMapDataset> _parseResortDetail(String raw, String resortId) =>
     Isolate.run(() => parseSkiMapGeoJson(resortDetailAsGeoJson(raw, resortId)));
 
+void _logTargetSegments(SkiMapDataset dataset, String resortId, String source) {
+  for (final feature in dataset.features) {
+    final name = '${feature.name ?? ''} ${feature.ref ?? ''}'.toLowerCase();
+    if (!name.contains('valea soarelui') &&
+        !name.contains('vale a soarelui') &&
+        !name.contains('variant')) {
+      continue;
+    }
+    final segments = feature.segments
+        .map((segment) {
+          if (segment.isEmpty) return 'empty';
+          return '${segment.length} points, start=${segment.first.latitude},'
+              '${segment.first.longitude}; end=${segment.last.latitude},'
+              '${segment.last.longitude}';
+        })
+        .join(' | ');
+    debugPrint(
+      'Sinaia target source=$source resort=$resortId featureId=${feature.id} '
+      'name=${feature.name ?? ""} ref=${feature.ref ?? feature.pisteRef ?? ""} '
+      'pisteType=${feature.pisteType ?? "unknown"} $segments',
+    );
+  }
+}
+
 String resortDetailAsGeoJson(String raw, String resortId) {
   final decoded = jsonDecode(raw);
   if (decoded is! Map ||
@@ -112,13 +147,26 @@ String resortDetailAsGeoJson(String raw, String resortId) {
           )
           .toList();
       if (coords.length < 2) continue;
+      final name = entry['name']?.toString() ?? '';
+      final nameLower = name.toLowerCase();
+      if (nameLower.contains('valea soarelui') ||
+          nameLower.contains('variant')) {
+        debugPrint(
+          'Resort JSON target $kind ID=$resortId-$kind-$i name=$name '
+          'difficulty=${entry['difficulty'] ?? ""} '
+          'start=${coords.first} end=${coords.last} points=${coords.length}',
+        );
+      }
       features.add({
         'type': 'Feature',
         'id': '$resortId-$kind-$i',
         'properties': {
           'name': entry['name'],
           if (kind == 'runs') ...{
-            'piste:type': 'downhill',
+            'piste:type': entry['pisteType'] ??
+                entry['piste_type'] ??
+                entry['type'] ??
+                'downhill',
             'piste:difficulty': entry['difficulty'],
             if (entry['ref'] != null) 'piste:ref': entry['ref'],
           } else ...{

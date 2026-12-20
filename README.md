@@ -23,7 +23,8 @@ return to Sign in or reset their password.
 
 ## Android releases
 
-Current app version: 0.2.9 (build 29).
+Current app version: 0.3.0 (build 30). See [CHANGELOG.md](CHANGELOG.md) for
+release notes and known limitations.
 
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
 
@@ -46,8 +47,8 @@ For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.2.9+29` with the signed APK to make this build visible
-to installations already on an earlier 0.2.9 build. Each release must increase Android's build number and use the
+app version. Publish `v0.3.0+30` with the signed APK to make this build visible
+to installations on an earlier build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
 The app checks the Krvr GitHub Releases page automatically and from My Account.
@@ -55,7 +56,7 @@ On Android, choose **Update Now** to download the APK and open the installer.
 The progress dialog can be hidden while the download continues; return to
 **My Account** to see its progress. Downloads do not continue if the app exits.
 Version tags follow semantic-version precedence; build metadata is normally
-ignored. An explicitly numeric build in a tag such as `v0.2.9+29` is also
+ignored. An explicitly numeric build in a tag such as `v0.3.0+30` is also
 compared with the installed build number, while a tag without one never triggers
 an update for the same version. The Android installer requires user confirmation and may require
 permission to install unknown apps.
@@ -213,3 +214,38 @@ A few resources to get you started if this is your first Flutter project:
 For help getting started with Flutter development, view the
 [online documentation](https://docs.flutter.dev/), which offers tutorials,
 samples, guidance on mobile development, and a full API reference.
+# Strava integration
+
+The Android app connects to Strava through Firebase Cloud Functions. The app
+requests `activity:write` and stores its access and refresh tokens in platform
+secure storage. Uploads and their retry state are kept locally per Krvr account.
+Activities require timestamped GPS points; a session without them is shown as
+failed rather than exported with invented times.
+
+## Deployment
+
+1. Enable Firebase Authentication, Firestore, and Cloud Functions in the same
+   Firebase project used by the app. Cloud Functions deployment requires the
+   appropriate Firebase billing plan.
+2. Register a Strava API application. Set its authorization callback domain to
+   the hostname of the HTTPS `stravaCallback` Cloud Function, for example
+   `us-central1-PROJECT_ID.cloudfunctions.net`.
+3. Configure the function parameters `STRAVA_CLIENT_ID` and
+   `STRAVA_CALLBACK_URL`; the latter must be the full HTTPS URL of
+   `stravaCallback`. Set the secret with
+   `firebase functions:secrets:set STRAVA_CLIENT_SECRET`. Never put the secret
+   in Flutter configuration or source control.
+4. Configure Firestore TTL on the `expiresAt` field of the
+   `_stravaOAuthStates` collection group. OAuth state documents are
+   inaccessible to clients and normally deleted after the app securely saves
+   the tokens; TTL removes abandoned documents.
+5. Deploy the functions and Firestore rules using the Firebase CLI. Rebuild the
+   Android app to register the OAuth callback link.
+
+Strava authorization opens the installed Strava app or the browser. The
+callback page contains an **Open Krvr** link if the browser blocks automatic
+return. Background retry depends on Android allowing the application process to
+run; reopening the app also resumes the queue. If an upload response is lost,
+check Strava before manually retrying: an external ID cannot guarantee that an
+ambiguous request was not already accepted. If disconnect cannot reach Strava,
+Krvr deletes its local tokens and asks you to revoke access in Strava settings.

@@ -149,6 +149,7 @@ class FirebaseSkiRepository {
       'incomingFriendInvites',
       'presence',
       'friendProfile',
+      'watchRequests',
     ]) {
       final documents = await user
           .collection(collection)
@@ -547,6 +548,37 @@ class FirebaseSkiRepository {
           'updatedAtMillis': updatedAtMillis,
         };
       });
+
+  Stream<Map<String, DateTime>> watchLocationRequests(String uid) => _users
+      .doc(uid)
+      .collection('watchRequests')
+      .snapshots()
+      .map(
+        (snapshot) => {
+          for (final doc in snapshot.docs)
+            if (doc.data()['expiresAt'] is Timestamp)
+              doc.id: (doc.data()['expiresAt'] as Timestamp).toDate(),
+        },
+      );
+
+  Future<void> requestLocationWatch(String targetUid, String viewerUid) async {
+    _ensureAuthenticatedAs(viewerUid);
+    await _users.doc(targetUid).collection('watchRequests').doc(viewerUid).set({
+      'requestedAt': FieldValue.serverTimestamp(),
+      'expiresAt': Timestamp.fromDate(
+        DateTime.now().add(const Duration(minutes: 5)),
+      ),
+    });
+  }
+
+  Future<void> cancelLocationWatch(String targetUid, String viewerUid) async {
+    _ensureAuthenticatedAs(viewerUid);
+    await _users
+        .doc(targetUid)
+        .collection('watchRequests')
+        .doc(viewerUid)
+        .delete();
+  }
 
   Future<void> publishLocation({
     required String uid,

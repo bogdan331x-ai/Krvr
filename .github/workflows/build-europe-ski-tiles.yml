@@ -34,7 +34,14 @@ jobs:
 
       - name: Filter ski features with osmium
         run: |
-          osmium tags-filter "work/${{ inputs.region }}.osm.pbf" w/piste:type r/piste:type w/aerialway -o "work/${{ inputs.region }}_ski.osm.pbf"
+          osmium tags-filter "work/${{ inputs.region }}.osm.pbf" \
+            w/piste:type r/piste:type \
+            w/route=ski r/route=ski \
+            w/aerialway r/aerialway \
+            w/site=piste r/site=piste \
+            w/sport=skiing r/sport=skiing \
+            w/piste r/piste \
+            -o "work/${{ inputs.region }}_ski.osm.pbf"
           osmium export "work/${{ inputs.region }}_ski.osm.pbf" -f geojsonseq -o "work/${{ inputs.region }}_raw.geojsonseq"
 
       - name: Clean and stitch pistes

@@ -13,8 +13,7 @@ const _glacierCyan = Color(0xFF659DFF);
 const _alpineBlue = SpacePalette.blue;
 const _intermediateCoral = Color(0xFFF87171);
 const _friendPresenceFreshDuration = Duration(seconds: 30);
-const _friendPresenceRetentionDuration = Duration(minutes: 2);
-const _liveLocationHeartbeatInterval = Duration(seconds: 10);
+const _friendPresenceRetentionDuration = Duration(minutes: 20);
 const _updateCheckCooldown = Duration(hours: 12);
 const _updateCheckRetryCooldown = Duration(minutes: 10);
 

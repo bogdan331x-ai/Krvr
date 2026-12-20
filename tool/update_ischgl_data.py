@@ -15,8 +15,14 @@ ASSET = Path(__file__).resolve().parent.parent / "assets" / "data" / "ischgl_slo
 LIFT_TYPES = {"cable_car", "gondola", "chair_lift", "drag_lift"}
 QUERY = f"""[out:json][timeout:120];
 (
-  way["piste:type"="downhill"]({BOUNDS});
-  relation["piste:type"="downhill"]({BOUNDS});
+  way["piste:type"]({BOUNDS});
+  relation["piste:type"]({BOUNDS});
+  way["route"="ski"]({BOUNDS});
+  relation["route"="ski"]({BOUNDS});
+  way["sport"="skiing"]({BOUNDS});
+  relation["sport"="skiing"]({BOUNDS});
+  way["site"="piste"]({BOUNDS});
+  relation["site"="piste"]({BOUNDS});
   way["aerialway"~"^(cable_car|gondola|chair_lift|drag_lift)$"]({BOUNDS});
   relation["aerialway"~"^(cable_car|gondola|chair_lift|drag_lift)$"]({BOUNDS});
 )->.selected;
@@ -91,7 +97,13 @@ def features_from_overpass(payload):
         tags = element.get("tags")
         if kind not in ("way", "relation") or not isinstance(tags, dict):
             continue
-        if tags.get("piste:type") != "downhill" and tags.get("aerialway") not in LIFT_TYPES:
+        if (
+            tags.get("piste:type") is None
+            and tags.get("route") != "ski"
+            and tags.get("sport") != "skiing"
+            and tags.get("site") != "piste"
+            and tags.get("aerialway") not in LIFT_TYPES
+        ):
             continue
         if kind == "way":
             points = _coordinates(element.get("geometry"))

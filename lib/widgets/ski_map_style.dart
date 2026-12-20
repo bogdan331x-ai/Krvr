@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../theme/space_theme.dart';
 import 'map_mode_selector.dart';
 
 const skiMapLightStyle = 'https://tiles.openfreemap.org/styles/positron';
@@ -16,6 +15,8 @@ const skiPisteLineOpacity = 0.94;
 const skiMapLiftColor = '#C77626';
 const skiMapLiftWidth = 3.0;
 const skiMapLiftDash = [2.0, 2.0];
+const skiMapEasyColor = Color(0xFF60A5FA);
+const skiMapRedColor = Color(0xFFF87171);
 
 String skiMapStyleString(MapMode mode) {
   if (mode == MapMode.light) return skiMapLightStyle;
@@ -44,18 +45,48 @@ String skiMapStyleString(MapMode mode) {
 }
 
 Color skiMapDifficultyColor(String? difficulty) {
-  switch (difficulty?.toLowerCase()) {
-    case 'novice':
-      return const Color(0xFF36A768);
-    case 'easy':
-      return const Color(0xFF60A5FA);
-    case 'intermediate':
-      return const Color(0xFFF87171);
-    case 'advanced':
-    case 'expert':
-    case 'freeride':
+  switch (difficultyWeight(difficulty)) {
+    case SkiDifficultyWeight.easy:
+      return skiMapEasyColor;
+    case SkiDifficultyWeight.red:
+      return skiMapRedColor;
+    case SkiDifficultyWeight.black:
       return skiMapHardColor;
-    default:
-      return SpacePalette.blue;
   }
+}
+
+enum SkiDifficultyWeight { easy, red, black }
+
+SkiDifficultyWeight difficultyWeight(String? difficulty) {
+  final normalized = difficulty?.trim().toLowerCase().replaceAll('_', ' ');
+  if (normalized == null || normalized.isEmpty ||
+      normalized == 'unknown' ||
+      normalized == 'not reported') {
+    return SkiDifficultyWeight.red;
+  }
+  if (const {'novice', 'beginner', 'easy', 'green', 'b', '1', '1a'}
+      .contains(normalized)) {
+    return SkiDifficultyWeight.easy;
+  }
+  if (const {'black', 'expert', 'severe', 'noir', 'xs', 'double black',
+      'advanced', 'hard', 'difficult', 'freeride'}
+      .contains(normalized)) {
+    return SkiDifficultyWeight.black;
+  }
+  if (const {'medium', 'intermediate', 'red', 'c', '2'}
+      .contains(normalized)) {
+    return SkiDifficultyWeight.red;
+  }
+  final numeric = double.tryParse(normalized);
+  if (numeric != null) {
+    if (numeric <= 1.5) return SkiDifficultyWeight.easy;
+    if (numeric <= 2.5) return SkiDifficultyWeight.red;
+    return SkiDifficultyWeight.black;
+  }
+  if (normalized.contains('easy') ||
+      normalized.contains('novice') ||
+      normalized.contains('beginner')) {
+    return SkiDifficultyWeight.easy;
+  }
+  return SkiDifficultyWeight.red;
 }

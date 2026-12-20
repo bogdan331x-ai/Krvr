@@ -7,7 +7,8 @@ class UpdateIschglDataTest(unittest.TestCase):
     def test_query_covers_ways_and_relations_in_full_area(self):
         self.assertEqual(BOUNDS, "46.92,10.22,47.03,10.39")
         for kind in ("way", "relation"):
-            self.assertIn(f'{kind}["piste:type"="downhill"]({BOUNDS})', QUERY)
+            self.assertIn(f'{kind}["piste:type"]({BOUNDS})', QUERY)
+            self.assertIn(f'{kind}["route"="ski"]({BOUNDS})', QUERY)
             self.assertIn(
                 f'{kind}["aerialway"~"^(cable_car|gondola|chair_lift|drag_lift)$"]({BOUNDS})',
                 QUERY,

@@ -1,125 +1,217 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter_map/flutter_map.dart' as fallback;
+
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
+import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' as mapbox;
+// The SDK exposes its platform interfaces separately for test implementations.
+// ignore: depend_on_referenced_packages
+import 'package:mapbox_maps_flutter_platform_interface/mapbox_maps_flutter_platform_interface_internal.dart'
+    as platform_interface;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/ski_map_data.dart';
-import 'package:flutter_application_ski/widgets/map_mode_selector.dart';
+import 'package:flutter_application_ski/config/map_config.dart';
 import 'package:flutter_application_ski/widgets/ski_map_style.dart';
 import 'package:flutter_application_ski/widgets/telemetry_route_map.dart';
 
-class _FakeMapLibre extends maplibre.MapLibrePlatform {
+base class _FakePlatform extends platform_interface.MapboxMapsFlutterPlatform {
+  @override
+  final _FakeMapboxOptions mapboxOptions = _FakeMapboxOptions();
+
+  @override
+  Widget buildView({
+    required String styleUri,
+    platform_interface.PlatformMapCreatedCallback? onMapCreated,
+    mapbox.ViewportState? viewport,
+    mapbox.ViewportTransition? viewportTransition,
+    void Function(bool)? viewportTransitionCompletion,
+    void Function(mapbox.MapEvent)? onMapEvent,
+    mapbox.MapOptions? mapOptions,
+    bool? textureView,
+    // ignore: experimental_member_use
+    required mapbox.AndroidPlatformViewHostingMode androidHostingMode,
+    Set<Factory<OneSequenceGestureRecognizer>>? gestureRecognizers,
+    bool? isOpaque = true,
+  }) => const SizedBox.expand();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeMapboxOptions
+    implements platform_interface.MapboxOptionsPlatformInterface {
+  String token = 'test-token';
+
+  @override
+  Future<String> getAccessToken() async => token;
+
+  @override
+  void setAccessToken(String token) => this.token = token;
+}
+
+class _FakeStyle implements platform_interface.StylePlatformInterface {
   final sources = <String, Map<String, dynamic>>{};
   final layers = <String>[];
   final lineProperties = <String, Map<String, dynamic>>{};
-  final hillshadeProperties = <String, Map<String, dynamic>>{};
+  final lineLayouts = <String, Map<String, dynamic>>{};
   int sourceAdds = 0;
-  int cameraMoves = 0;
-  final cameraUpdates = <dynamic>[];
+  int reliefInstalls = 0;
+  bool failRelief = false;
+  bool resetTerrainOnLayerAdd = false;
+  Completer<void>? nextTerrainDelay;
+  Map<String, dynamic>? terrain;
+  Map<String, dynamic>? atmosphere;
 
   @override
-  Widget buildView(
-    Map<String, dynamic> creationParams,
-    maplibre.OnPlatformViewCreatedCallback onPlatformViewCreated,
-    Set<Factory<OneSequenceGestureRecognizer>>? gestureRecognizers,
-  ) => const SizedBox.expand();
+  Future<bool> styleSourceExists(String sourceId) async =>
+      sources.containsKey(sourceId);
 
   @override
-  Future<void> addSource(
-    String sourceId,
-    maplibre.SourceProperties properties,
-  ) async {}
-
-  @override
-  Future<List> getSourceIds() async => [];
-
-  @override
-  Future<void> addHillshadeLayer(
-    String sourceId,
-    String layerId,
-    Map<String, dynamic> properties, {
-    String? belowLayerId,
-    String? sourceLayer,
-    double? minzoom,
-    double? maxzoom,
-  }) async {
-    layers.add(layerId);
-    hillshadeProperties[layerId] = properties;
+  Future<void> addStyleSource(String sourceId, String properties) async {
+    if (sources.containsKey(sourceId)) throw StateError('Duplicate source');
+    final source = jsonDecode(properties) as Map<String, dynamic>;
+    if (sourceId.startsWith('telemetry-')) {
+      final data = jsonDecode(source['data'] as String) as Map<String, dynamic>;
+      if (data['type'] != 'FeatureCollection' || data['features'] is! List) {
+        throw StateError('GeoJSON source requires a FeatureCollection');
+      }
+      sourceAdds++;
+    }
+    sources[sourceId] = source;
   }
 
   @override
-  Future<void> addGeoJsonSource(
+  Future<void> setStyleSourceProperty(
     String sourceId,
-    Map<String, dynamic> geojson, {
-    String? promoteId,
-  }) async {
-    sourceAdds++;
-    sources[sourceId] = geojson;
-  }
-
-  @override
-  Future<void> setGeoJsonSource(
-    String sourceId,
-    Map<String, dynamic> geojson,
+    String property,
+    Object value,
   ) async {
-    sources[sourceId] = geojson;
+    if (property == 'data') {
+      if (!sources.containsKey(sourceId)) throw StateError('Missing source');
+      sources[sourceId] = jsonDecode(value as String) as Map<String, dynamic>;
+    }
   }
 
   @override
-  Future<void> addLineLayer(
-    String sourceId,
+  Future<bool> styleLayerExists(String layerId) async =>
+      layers.contains(layerId);
+
+  @override
+  Future<void> setStyleLayerProperty(
     String layerId,
-    Map<String, dynamic> properties, {
-    String? belowLayerId,
-    String? sourceLayer,
-    double? minzoom,
-    double? maxzoom,
-    dynamic filter,
-    required bool enableInteraction,
-  }) async {
-    layers.add(layerId);
-    lineProperties[layerId] = properties;
+    String property,
+    Object value,
+  ) async {
+    final layout = lineLayouts[layerId]!;
+    if (layout.containsKey(property)) {
+      layout[property] = value;
+    } else {
+      lineProperties[layerId]![property] = value;
+    }
   }
 
   @override
-  Future<void> addSymbolLayer(
-    String sourceId,
-    String layerId,
-    Map<String, dynamic> properties, {
-    String? belowLayerId,
-    String? sourceLayer,
-    double? minzoom,
-    double? maxzoom,
-    dynamic filter,
-    required bool enableInteraction,
-  }) async => layers.add(layerId);
+  Future<void> addStyleLayer(
+    String properties,
+    mapbox.LayerPosition? position,
+  ) async {
+    final layer = jsonDecode(properties) as Map<String, dynamic>;
+    if (resetTerrainOnLayerAdd) terrain = null;
+    final id = layer['id'] as String;
+    layers.add(id);
+    lineProperties[id] = layer['paint'] as Map<String, dynamic>;
+    lineLayouts[id] = (layer['layout'] as Map<String, dynamic>? ?? {});
+  }
 
   @override
-  Future<void> addCircleLayer(
-    String sourceId,
-    String layerId,
-    Map<String, dynamic> properties, {
-    String? belowLayerId,
-    String? sourceLayer,
-    double? minzoom,
-    double? maxzoom,
-    dynamic filter,
-    required bool enableInteraction,
-  }) async => layers.add(layerId);
+  Future<void> setStyleTerrain(String properties) async {
+    if (failRelief) throw StateError('relief failure');
+    final delay = nextTerrainDelay;
+    nextTerrainDelay = null;
+    if (delay != null) await delay.future;
+    reliefInstalls++;
+    terrain = jsonDecode(properties) as Map<String, dynamic>;
+  }
 
   @override
-  Future<bool?> animateCamera(
-    maplibre.CameraUpdate cameraUpdate, {
-    Duration? duration,
-  }) async {
-    cameraMoves++;
-    cameraUpdates.add(cameraUpdate.toJson());
-    return true;
+  Future<mapbox.StylePropertyValue> getStyleTerrainProperty(
+    String property,
+  ) async {
+    final value = terrain?[property];
+    return mapbox.StylePropertyValue(
+      value: value,
+      kind: value == null
+          ? mapbox.StylePropertyValueKind.UNDEFINED
+          : mapbox.StylePropertyValueKind.CONSTANT,
+    );
+  }
+
+  @override
+  Future<void> setStyleAtmosphere(String? properties) async {
+    atmosphere = jsonDecode(properties!) as Map<String, dynamic>;
   }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeCompass
+    implements platform_interface.CompassSettingsPlatformInterface {
+  @override
+  Future<void> updateSettings(mapbox.CompassSettings settings) async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeMap implements platform_interface.MapboxMapPlatformInterface {
+  @override
+  final _FakeStyle style = _FakeStyle();
+  @override
+  final _FakeCompass compass = _FakeCompass();
+  final cameraUpdates = <mapbox.CameraOptions>[];
+  mapbox.CameraBoundsOptions? bounds;
+  int get cameraMoves => cameraUpdates.length;
+  @override
+  Future<void> setBounds(mapbox.CameraBoundsOptions options) async {
+    bounds = options;
+  }
+
+  @override
+  Future<void> easeTo(
+    mapbox.CameraOptions camera,
+    mapbox.MapAnimationOptions? options,
+  ) async {
+    cameraUpdates.add(camera);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+mapbox.MapboxMap _controller(_FakeMap platform) {
+  // The SDK exposes this constructor for its platform implementations.
+  // ignore: invalid_use_of_internal_member
+  return mapbox.MapboxMap(platform);
+}
+
+mapbox.StyleLoadedEventData _styleEvent() {
+  final now = DateTime.now();
+  return mapbox.StyleLoadedEventData(
+    timeInterval: mapbox.EventTimeInterval(begin: now, end: now),
+  );
+}
+
+void _useFakePlatform() {
+  platform_interface.MapboxMapsFlutterPlatform.instance = _FakePlatform();
+  debugDefaultTargetPlatformOverride = TargetPlatform.android;
+  addTearDown(() {
+    debugDefaultTargetPlatformOverride = null;
+  });
 }
 
 SkiMapFeature feature({
@@ -144,23 +236,31 @@ SkiMapFeature feature({
   segments: segments,
 );
 
+List<num?> _cameraValues(mapbox.CameraOptions camera) => [
+  camera.center?.coordinates.lat,
+  camera.center?.coordinates.lng,
+  camera.zoom,
+];
+
 void main() {
   test('Light basemap and piste sources preserve colors and numbers', () {
-    expect(skiMapLightStyle, 'https://tiles.openfreemap.org/styles/positron');
+    expect(MapConfig.monochromeStyleUrl, startsWith('mapbox://styles/'));
     final features = [
       feature(id: '37', difficulty: 'easy'),
       feature(id: '38', difficulty: 'intermediate'),
       feature(id: '39', difficulty: 'expert'),
+      feature(id: '40', difficulty: 'freeride'),
       feature(id: 'L1', difficulty: '', isLift: true),
     ];
     final pistes = telemetryPisteGeoJson(features)['features'] as List;
-    expect(pistes, hasLength(3));
+    expect(pistes, hasLength(4));
     expect(pistes.map((item) => item['properties']['color']), [
       '#60a5fa',
       '#f87171',
       '#070912',
+      '#070912',
     ]);
-    expect(pistes.last['properties']['outline'], '#F6F8FB');
+    expect(pistes[2]['properties']['outline'], '#F6F8FB');
     expect(pistes.first['geometry']['coordinates'], [
       [10.0, 46.0],
       [10.01, 46.01],
@@ -170,6 +270,7 @@ void main() {
       '37',
       '38',
       '39',
+      '40',
       'L1',
     ]);
   });
@@ -239,21 +340,18 @@ void main() {
     expect(segments.map((item) => item['properties']['color']), [
       '#070912',
       '#f87171',
-      '#60a5fa',
+      '#f87171',
     ]);
     expect(segments.first['properties']['outline'], '#F6F8FB');
     expect(segments.last['properties']['outline'], '#101520');
   });
 
-  testWidgets('MapLibre updates route and pistes without moving the camera', (
+  testWidgets('Mapbox updates route and pistes without moving the camera', (
     tester,
   ) async {
-    final previousFactory = maplibre.MapLibrePlatform.createInstance;
-    final platform = _FakeMapLibre();
-    maplibre.MapLibrePlatform.createInstance = () => platform;
-    addTearDown(
-      () => maplibre.MapLibrePlatform.createInstance = previousFactory,
-    );
+    _useFakePlatform();
+    final mapPlatform = _FakeMap()..style.resetTerrainOnLayerAdd = true;
+    final platform = mapPlatform.style;
     final track = <List<LatLng>>[
       [const LatLng(46, 10), const LatLng(46.01, 10.01)],
     ];
@@ -275,23 +373,24 @@ void main() {
               trackSegments: track,
               trackRevision: revision,
               features: features,
+              is3DEnabled: true,
             );
           },
         ),
       ),
     );
-    final map = tester.widget<maplibre.MapLibreMap>(
-      find.byType(maplibre.MapLibreMap),
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    expect(map.styleUri, MapConfig.monochromeStyleUrl);
+    expect(find.text('© OpenStreetMap contributors'), findsNothing);
+    expect(
+      (map.viewport as mapbox.CameraViewportState).center!.coordinates.lat,
+      46,
     );
-    expect(map.styleString, skiMapLightStyle);
-    expect(map.initialCameraPosition!.target.latitude, 46);
-    final controller = maplibre.MapLibreMapController(
-      maplibrePlatform: platform,
-      annotationOrder: const [],
-      annotationConsumeTapEvents: const [],
-    );
+    final controller = _controller(mapPlatform);
     map.onMapCreated!(controller);
-    map.onStyleLoadedCallback!();
+    map.onStyleLoadedListener!(_styleEvent());
     await tester.pumpAndSettle();
     expect(
       platform.sources.keys,
@@ -332,6 +431,14 @@ void main() {
       containsPair('line-color', skiMapLiftColor),
     );
     expect(
+      platform.lineProperties['telemetry-position-marker'],
+      containsPair('circle-pitch-alignment', 'viewport'),
+    );
+    expect(
+      platform.lineProperties['telemetry-position-marker'],
+      containsPair('circle-pitch-scale', 'viewport'),
+    );
+    expect(
       platform.lineProperties['telemetry-lift-lines'],
       containsPair('line-width', skiMapLiftWidth),
     );
@@ -363,10 +470,36 @@ void main() {
       'get',
       'color',
     ]);
+    for (final id in [
+      'telemetry-piste-glow',
+      'telemetry-piste-outline',
+      'telemetry-piste-lines',
+      'telemetry-lift-lines',
+      'telemetry-track-outline',
+      'telemetry-track-line',
+    ]) {
+      expect(platform.lineLayouts[id]?['line-cap'], 'round');
+      expect(platform.lineLayouts[id]?['line-join'], 'round');
+    }
     final adds = platform.sourceAdds;
-    map.onStyleLoadedCallback!();
-    await tester.pumpAndSettle();
-    expect(platform.sourceAdds, adds);
+    expect(platform.reliefInstalls, 1);
+    expect(
+      platform.sources['krvr-mapbox-terrain-dem'],
+      containsPair('url', 'mapbox://mapbox.mapbox-terrain-dem-v1'),
+    );
+    expect(
+      platform.sources['krvr-mapbox-terrain-dem'],
+      containsPair('tileSize', 512),
+    );
+    expect(
+      platform.sources['krvr-mapbox-terrain-dem'],
+      containsPair('maxzoom', 14),
+    );
+    expect(platform.terrain, {
+      'source': 'krvr-mapbox-terrain-dem',
+      'exaggeration': 1.8,
+    });
+    expect(platform.atmosphere, isNotNull);
     update(() {
       track.first.add(const LatLng(46.02, 10.02));
       revision++;
@@ -378,7 +511,7 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(platform.sourceAdds, adds);
-    expect(platform.cameraMoves, 0);
+    expect(mapPlatform.cameraMoves, 0);
     final trackFeatures =
         platform.sources['telemetry-track']!['features'] as List;
     expect(trackFeatures.single['geometry']['coordinates'], hasLength(3));
@@ -400,21 +533,17 @@ void main() {
     expect(platform.sources['telemetry-labels']!['features'], isEmpty);
     expect(platform.sources['telemetry-track']!['features'], trackFeatures);
     expect(platform.sources['telemetry-position']!['features'], markers);
-    expect(platform.cameraMoves, 0);
+    expect(mapPlatform.cameraMoves, 0);
     await tester.pumpWidget(const SizedBox());
-    controller.dispose();
   });
 
-  testWidgets('map follows the selected mode and recenters a changed fallback', (
+  testWidgets('3D changes terrain and pitch without recreating the map', (
     tester,
   ) async {
-    final previousFactory = maplibre.MapLibrePlatform.createInstance;
-    final platform = _FakeMapLibre();
-    maplibre.MapLibrePlatform.createInstance = () => platform;
-    addTearDown(
-      () => maplibre.MapLibrePlatform.createInstance = previousFactory,
-    );
-    var mode = MapMode.light;
+    _useFakePlatform();
+    final mapPlatform = _FakeMap()..style.resetTerrainOnLayerAdd = true;
+    final platform = mapPlatform.style;
+    var is3D = true;
     var fallback = const LatLng(46, 10);
     late StateSetter update;
     await tester.pumpWidget(
@@ -428,65 +557,65 @@ void main() {
               trackSegments: const [],
               trackRevision: 0,
               features: const [],
-              mapMode: mode,
-              is3DEnabled: true,
+              is3DEnabled: is3D,
             );
           },
         ),
       ),
     );
-    final controller = maplibre.MapLibreMapController(
-      maplibrePlatform: platform,
-      annotationOrder: const [],
-      annotationConsumeTapEvents: const [],
+    final controller = _controller(mapPlatform);
+    await tester.pump();
+    final firstMap = tester.widget<mapbox.MapWidget>(
+      find.byType(mapbox.MapWidget),
     );
-    final firstMap = tester.widget<maplibre.MapLibreMap>(
-      find.byType(maplibre.MapLibreMap),
-    );
-    expect(firstMap.initialCameraPosition!.tilt, 60);
+    expect((firstMap.viewport as mapbox.CameraViewportState).pitch, 60);
     firstMap.onMapCreated!(controller);
-    firstMap.onStyleLoadedCallback!();
+    firstMap.onStyleLoadedListener!(_styleEvent());
     await tester.pumpAndSettle();
     update(() => fallback = const LatLng(45.35, 25.55));
     await tester.pumpAndSettle();
-    expect(platform.cameraMoves, 1);
-    update(() => mode = MapMode.satellite);
-    await tester.pump();
-    final satellite = tester.widget<maplibre.MapLibreMap>(
-      find.byType(maplibre.MapLibreMap),
-    );
-    expect(satellite.styleString, skiMapStyleString(MapMode.satellite));
-    expect(satellite.initialCameraPosition!.target.latitude, 45.35);
-    expect(satellite.key, isNot(firstMap.key));
-    final satelliteController = maplibre.MapLibreMapController(
-      maplibrePlatform: platform,
-      annotationOrder: const [],
-      annotationConsumeTapEvents: const [],
-    );
-    satellite.onMapCreated!(satelliteController);
-    satellite.onStyleLoadedCallback!();
+    expect(mapPlatform.cameraMoves, 1);
+    final sourceAdds = platform.sourceAdds;
+    update(() => is3D = false);
+    await tester.pumpAndSettle();
+    final flat = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    expect(flat.key, firstMap.key);
+    expect(flat.styleUri, MapConfig.monochromeStyleUrl);
+    expect(platform.sourceAdds, sourceAdds);
+    expect(platform.terrain?['exaggeration'], 0);
+    expect(mapPlatform.cameraUpdates.last.pitch, 0);
+    update(() => is3D = true);
     await tester.pumpAndSettle();
     expect(
-      platform
-          .hillshadeProperties['telemetry-hillshade']?['hillshade-exaggeration'],
-      0.14,
+      tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget)).key,
+      firstMap.key,
     );
-    expect(platform.sources['telemetry-pistes']!['features'], isEmpty);
-    expect(platform.sources['telemetry-lifts']!['features'], isEmpty);
+    expect(platform.sourceAdds, sourceAdds);
+    expect(platform.terrain?['exaggeration'], 1.8);
+    expect(mapPlatform.cameraUpdates.last.pitch, 60);
+    final delayedTerrain = Completer<void>();
+    platform.nextTerrainDelay = delayedTerrain;
+    update(() => is3D = false);
+    await tester.pump();
+    update(() => is3D = true);
+    await tester.pump();
+    delayedTerrain.complete();
+    await tester.pumpAndSettle();
+    expect(platform.terrain?['exaggeration'], 1.8);
+    expect(mapPlatform.cameraUpdates.last.pitch, 60);
+    expect(
+      tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget)).key,
+      firstMap.key,
+    );
     await tester.pumpWidget(const SizedBox());
-    satelliteController.dispose();
-    controller.dispose();
   });
 
   testWidgets('camera follows resort changes but not repeated GPS fixes', (
     tester,
   ) async {
-    final previousFactory = maplibre.MapLibrePlatform.createInstance;
-    final platform = _FakeMapLibre();
-    maplibre.MapLibrePlatform.createInstance = () => platform;
-    addTearDown(
-      () => maplibre.MapLibrePlatform.createInstance = previousFactory,
-    );
+    _useFakePlatform();
+    final mapPlatform = _FakeMap();
+    final platform = mapPlatform.style;
     LatLng? position;
     LatLng? resortCenter;
     String? resortId;
@@ -511,24 +640,27 @@ void main() {
               features: features,
               trackSegments: track,
               trackRevision: 1,
+              is3DEnabled: true,
             );
           },
         ),
       ),
     );
-    final firstMap = tester.widget<maplibre.MapLibreMap>(
-      find.byType(maplibre.MapLibreMap),
+    await tester.pump();
+    final firstMap = tester.widget<mapbox.MapWidget>(
+      find.byType(mapbox.MapWidget),
     );
-    expect(firstMap.initialCameraPosition!.target, const maplibre.LatLng(0, 0));
-    expect(firstMap.initialCameraPosition!.zoom, 4);
-    final controller = maplibre.MapLibreMapController(
-      maplibrePlatform: platform,
-      annotationOrder: const [],
-      annotationConsumeTapEvents: const [],
+    expect(
+      (firstMap.viewport as mapbox.CameraViewportState).center!.coordinates
+          .toList(),
+      [0, 0],
     );
+    expect((firstMap.viewport as mapbox.CameraViewportState).zoom, 4);
+    final controller = _controller(mapPlatform);
     firstMap.onMapCreated!(controller);
-    firstMap.onStyleLoadedCallback!();
+    firstMap.onStyleLoadedListener!(_styleEvent());
     await tester.pumpAndSettle();
+    expect(mapPlatform.bounds?.maxPitch, greaterThanOrEqualTo(60));
 
     update(() {
       resortCenter = const LatLng(45, 25);
@@ -541,14 +673,11 @@ void main() {
       ];
     });
     await tester.pumpAndSettle();
-    expect(platform.cameraUpdates.last, [
-      'newLatLngZoom',
-      [45.0, 25.0],
-      14.0,
-    ]);
+    expect(_cameraValues(mapPlatform.cameraUpdates.last), [45.0, 25.0, 14.0]);
+    expect(mapPlatform.cameraUpdates.last.pitch, 60);
     update(() => position = const LatLng(46, 10));
     await tester.pumpAndSettle();
-    expect(platform.cameraMoves, 1);
+    expect(mapPlatform.cameraMoves, 1);
     expect(
       (platform.sources['telemetry-position']!['features'] as List)
           .single['geometry']['coordinates'],
@@ -567,9 +696,9 @@ void main() {
       ];
     });
     await tester.pumpAndSettle();
-    expect(platform.cameraUpdates.last, [
-      'newLatLngZoom',
-      [47.1, closeTo(11.1, 0.00001)],
+    expect(_cameraValues(mapPlatform.cameraUpdates.last), [
+      47.1,
+      closeTo(11.1, 0.00001),
       14.0,
     ]);
     expect(
@@ -582,14 +711,14 @@ void main() {
     );
     update(() => position = const LatLng(47.01, 11.01));
     await tester.pumpAndSettle();
-    expect(platform.cameraMoves, 2);
+    expect(mapPlatform.cameraMoves, 2);
     expect(platform.sources['telemetry-track']!['features'], hasLength(1));
     update(() {
       manual = true;
       focusRevision++;
     });
     await tester.pumpAndSettle();
-    expect(platform.cameraMoves, 3);
+    expect(mapPlatform.cameraMoves, 3);
     update(() {
       resortId = null;
       resortCenter = null;
@@ -598,26 +727,17 @@ void main() {
       features = [];
     });
     await tester.pumpAndSettle();
-    expect(platform.cameraUpdates.last, [
-      'newLatLngZoom',
-      [48.0, 12.0],
-      14.0,
-    ]);
+    expect(_cameraValues(mapPlatform.cameraUpdates.last), [48.0, 12.0, 14.0]);
     expect(platform.sources['telemetry-pistes']!['features'], isEmpty);
     expect(platform.sources['telemetry-lifts']!['features'], isEmpty);
     expect(platform.sources['telemetry-track']!['features'], hasLength(1));
     await tester.pumpWidget(const SizedBox());
-    controller.dispose();
   });
 
   testWidgets('selected resort is the initial center even with GPS', (
     tester,
   ) async {
-    final previousFactory = maplibre.MapLibrePlatform.createInstance;
-    maplibre.MapLibrePlatform.createInstance = () => _FakeMapLibre();
-    addTearDown(
-      () => maplibre.MapLibrePlatform.createInstance = previousFactory,
-    );
+    _useFakePlatform();
     await tester.pumpWidget(
       const MaterialApp(
         home: TelemetryRouteMap(
@@ -631,10 +751,314 @@ void main() {
         ),
       ),
     );
-    final map = tester.widget<maplibre.MapLibreMap>(
-      find.byType(maplibre.MapLibreMap),
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    expect(
+      (map.viewport as mapbox.CameraViewportState).center!.coordinates.toList(),
+      [25, 45],
     );
-    expect(map.initialCameraPosition!.target, const maplibre.LatLng(45, 25));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('style reload reinstalls relief and overlays', (tester) async {
+    _useFakePlatform();
+    final fake = _FakeMap();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: LatLng(46, 10),
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    map.onMapCreated!(_controller(fake));
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    expect(fake.style.reliefInstalls, 1);
+    fake.style.sources.clear();
+    fake.style.layers.clear();
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    expect(fake.style.reliefInstalls, 2);
+    expect(
+      fake.style.sources.keys,
+      containsAll(['krvr-mapbox-terrain-dem', 'telemetry-track']),
+    );
+    expect(fake.style.layers, contains('telemetry-track-line'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('repeated style event reuses existing sources and layers', (
+    tester,
+  ) async {
+    _useFakePlatform();
+    mapbox.MapboxOptions.setAccessToken('test-token');
+    final fake = _FakeMap();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: const LatLng(46, 10),
+          trackSegments: const [],
+          trackRevision: 0,
+          features: [feature(id: 'run', difficulty: 'easy')],
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    map.onMapCreated!(_controller(fake));
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    final sourceAdds = fake.style.sourceAdds;
+    final layerCount = fake.style.layers.length;
+    fake.style.sources['telemetry-pistes'] = {
+      'type': 'FeatureCollection',
+      'features': [],
+    };
+    fake.style.lineLayouts['telemetry-piste-glow']!['line-cap'] = 'butt';
+
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    expect(fake.style.sourceAdds, sourceAdds);
+    expect(fake.style.layers, hasLength(layerCount));
+    expect(fake.style.sources['telemetry-pistes']!['features'], isNotEmpty);
+    expect(fake.style.lineLayouts['telemetry-piste-glow']!['line-cap'], 'round');
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('missing token and desktop use attributed fallback', (
+    tester,
+  ) async {
+    _useFakePlatform();
+    mapbox.MapboxOptions.setAccessToken('');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TelemetryRouteMap(
+          position: const LatLng(46, 10),
+          fallbackCenter: const LatLng(45, 9),
+          trackSegments: const [
+            [LatLng(46, 10), LatLng(46.01, 10.01)],
+          ],
+          trackRevision: 1,
+          features: [feature(id: 'run', difficulty: 'easy')],
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(mapbox.MapWidget), findsNothing);
+    expect(find.byType(fallback.FlutterMap), findsOneWidget);
+    expect(find.text('Mapbox access token is missing.'), findsOneWidget);
+    expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
+    expect(
+      tester
+          .widget<fallback.PolylineLayer>(find.byType(fallback.PolylineLayer))
+          .polylines,
+      hasLength(3),
+    );
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: LatLng(46, 10),
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(fallback.FlutterMap), findsOneWidget);
+    expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
+    expect(
+      find.text('Mapbox is unavailable on this platform.'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('relief failure keeps the Mapbox map and overlays', (
+    tester,
+  ) async {
+    _useFakePlatform();
+    final fake = _FakeMap()..style.failRelief = true;
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: LatLng(46, 10),
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    map.onMapCreated!(_controller(fake));
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    expect(find.text('© OpenStreetMap contributors'), findsNothing);
+    expect(find.text('Map layers could not be loaded.'), findsNothing);
+    expect(fake.style.layers, contains('telemetry-track-line'));
+    expect(fake.style.atmosphere, isNotNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('terrain source load failure does not switch to fallback', (
+    tester,
+  ) async {
+    _useFakePlatform();
+    final fake = _FakeMap();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: LatLng(46, 10),
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    map.onMapCreated!(_controller(fake));
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    map.onMapLoadErrorListener!(
+      mapbox.MapLoadingErrorEventData(
+        type: mapbox.MapLoadErrorType.SOURCE,
+        sourceId: 'krvr-mapbox-terrain-dem',
+        message: 'terrain unavailable',
+        timestamp: 0,
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    expect(find.byType(fallback.FlutterMap), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final type in [
+    mapbox.MapLoadErrorType.STYLE,
+    mapbox.MapLoadErrorType.SOURCE,
+  ]) {
+    testWidgets('$type failure remains visible over fallback', (tester) async {
+      _useFakePlatform();
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: TelemetryRouteMap(
+            position: null,
+            fallbackCenter: null,
+            trackSegments: [],
+            trackRevision: 0,
+            features: [],
+          ),
+        ),
+      );
+      await tester.pump();
+      final map = tester.widget<mapbox.MapWidget>(
+        find.byType(mapbox.MapWidget),
+      );
+      map.onMapLoadErrorListener!(
+        mapbox.MapLoadingErrorEventData(
+          type: type,
+          message: 'loading failed',
+          timestamp: 0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Map could not be loaded.'), findsOneWidget);
+      expect(find.byType(fallback.FlutterMap), findsOneWidget);
+      expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('transient errors retain the map once the style loads', (
+    tester,
+  ) async {
+    _useFakePlatform();
+    final fake = _FakeMap();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: null,
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    for (final type in [
+      mapbox.MapLoadErrorType.TILE,
+      mapbox.MapLoadErrorType.GLYPHS,
+      mapbox.MapLoadErrorType.SPRITE,
+    ]) {
+      map.onMapLoadErrorListener!(
+        mapbox.MapLoadingErrorEventData(
+          type: type,
+          message: 'temporary failure',
+          timestamp: 0,
+        ),
+      );
+    }
+    await tester.pump();
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    expect(find.byType(fallback.FlutterMap), findsNothing);
+    expect(find.text('© OpenStreetMap contributors'), findsNothing);
+    map.onMapCreated!(_controller(fake));
+    map.onStyleLoadedListener!(_styleEvent());
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 19));
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    expect(find.text('Map could not be loaded.'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('transient error still permits a load timeout', (tester) async {
+    _useFakePlatform();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: TelemetryRouteMap(
+          position: null,
+          fallbackCenter: null,
+          trackSegments: [],
+          trackRevision: 0,
+          features: [],
+        ),
+      ),
+    );
+    await tester.pump();
+    final map = tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget));
+    map.onMapLoadErrorListener!(
+      mapbox.MapLoadingErrorEventData(
+        type: mapbox.MapLoadErrorType.TILE,
+        message: 'temporary failure',
+        timestamp: 0,
+      ),
+    );
+    await tester.pump(const Duration(seconds: 17));
+    expect(find.byType(mapbox.MapWidget), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Map could not be loaded.'), findsOneWidget);
+    expect(find.byType(fallback.FlutterMap), findsOneWidget);
+    expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 }
