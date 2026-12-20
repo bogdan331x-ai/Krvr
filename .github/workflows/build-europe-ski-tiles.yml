@@ -1,121 +1,54 @@
 name: Build Europe Ski PMTiles
 
 on:
-workflow_dispatch:
-inputs:
-  region:
-    description: 'Regiune de rulat (sau "all")'
-    required: true
-    default: 'romania'
-    type: choice
-    options:
-      - all
-      - austria
-      - switzerland
-      - italy
-      - france
-      - germany
-      - romania
-      - bulgaria
-      - slovakia
-      - poland
-      - norway
-      - sweden
-      - spain
-      - andorra
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Region slug on Geofabrik Europe
+        required: true
+        default: romania
+        type: string
 
 jobs:
-build-tiles:
-runs-on: ubuntu-latest
-strategy:
-  fail-fast: false
-  matrix:
-    region:
-      - austria
-      - switzerland
-      - italy
-      - france
-      - germany
-      - romania
-      - bulgaria
-      - slovakia
-      - poland
-      - norway
-      - sweden
-      - spain
-      - andorra
+  build-tiles:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
-steps:
-  - name: Check selected region
-    id: check_region
-    shell: bash
-    run: |
-      SELECTED="${{ inputs.region }}"
-      CURRENT="${{ matrix.region }}"
-      if [ "$SELECTED" != "all" ] && [ "$SELECTED" != "$CURRENT" ]; then
-        echo "run=false" >> "$GITHUB_OUTPUT"
-      else
-        echo "run=true" >> "$GITHUB_OUTPUT"
-      fi
+      - name: Install osmium and build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool python3 build-essential libsqlite3-dev zlib1g-dev git
 
-  - name: Checkout repo
-    if: steps.check_region.outputs.run == 'true'
-    uses: actions/checkout@v4
+      - name: Install tippecanoe
+        run: |
+          git clone --depth 1 https://github.com/felt/tippecanoe.git /tmp/tippecanoe
+          make -C /tmp/tippecanoe -j$(nproc)
+          sudo make -C /tmp/tippecanoe install
 
-  - name: Install osmium and build deps
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      sudo apt-get update
-      sudo apt-get install -y osmium-tool python3 build-essential libsqlite3-dev zlib1g-dev git
+      - name: Download OSM PBF from Geofabrik
+        run: |
+          mkdir -p work
+          curl -fL "https://download.geofabrik.de/europe/${{ inputs.region }}-latest.osm.pbf" -o "work/${{ inputs.region }}.osm.pbf"
 
-  - name: Install tippecanoe
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      git clone --depth 1 https://github.com/felt/tippecanoe.git /tmp/tippecanoe
-      make -C /tmp/tippecanoe -j$(nproc)
-      sudo make -C /tmp/tippecanoe install
+      - name: Filter ski features with osmium
+        run: |
+          osmium tags-filter "work/${{ inputs.region }}.osm.pbf" w/piste:type r/piste:type w/aerialway -o "work/${{ inputs.region }}_ski.osm.pbf"
+          osmium export "work/${{ inputs.region }}_ski.osm.pbf" -f geojsonseq -o "work/${{ inputs.region }}_raw.geojsonseq"
 
-  - name: Download OSM PBF from Geofabrik
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      mkdir -p work
-      curl -fL "https://download.geofabrik.de/europe/${{ matrix.region }}-latest.osm.pbf" -o "work/${{ matrix.region }}.osm.pbf"
+      - name: Clean and stitch pistes
+        run: |
+          python3 tools/clean_pistes_seq.py "work/${{ inputs.region }}_raw.geojsonseq" "work/${{ inputs.region }}_clean.geojsonseq"
 
-  - name: Filter ski features with osmium
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      osmium tags-filter "work/${{ matrix.region }}.osm.pbf" \
-        w/piste:type r/piste:type w/aerialway \
-        -o "work/${{ matrix.region }}_ski.osm.pbf"
-      osmium export "work/${{ matrix.region }}_ski.osm.pbf" \
-        -f geojsonseq \
-        -o "work/${{ matrix.region }}_raw.geojsonseq"
+      - name: Build PMTiles with tippecanoe
+        run: |
+          mkdir -p dist
+          tippecanoe -o "dist/${{ inputs.region }}_ski.pmtiles" -Z7 -z15 --read-parallel --drop-densest-as-needed --extend-zooms-if-still-dropping --coalesce-densest-as-needed --layer=ski "work/${{ inputs.region }}_clean.geojsonseq"
 
-  - name: Clean & stitch pistes
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      python3 tools/clean_pistes_seq.py \
-        "work/${{ matrix.region }}_raw.geojsonseq" \
-        "work/${{ matrix.region }}_clean.geojsonseq"
-
-  - name: Build PMTiles with tippecanoe
-    if: steps.check_region.outputs.run == 'true'
-    run: |
-      mkdir -p dist
-      tippecanoe \
-        -o "dist/${{ matrix.region }}_ski.pmtiles" \
-        -Z7 -z15 \
-        --read-parallel \
-        --drop-densest-as-needed \
-        --extend-zooms-if-still-dropping \
-        --coalesce-densest-as-needed \
-        --layer=ski \
-        "work/${{ matrix.region }}_clean.geojsonseq"
-
-  - name: Upload PMTiles artifact
-    if: steps.check_region.outputs.run == 'true'
-    uses: actions/upload-artifact@v4
-    with:
-      name: ski-tiles-${{ matrix.region }}
-      path: dist/${{ matrix.region }}_ski.pmtiles
-      retention-days: 30
+      - name: Upload PMTiles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ski-tiles-${{ inputs.region }}
+          path: dist/${{ inputs.region }}_ski.pmtiles
+          retention-days: 30
