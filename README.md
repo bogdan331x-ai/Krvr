@@ -63,6 +63,10 @@ For the GitHub release workflow, configure repository secrets
 `ANDROID_KEYSTORE_BASE64` (the existing keystore encoded as base64),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and
 the public `pk.*` token in `MAPBOX_ACCESS_TOKEN`.
+Also set the repository variable `MAPBOX_STYLE_MONOCHROME` to the same style
+URL used in `mapbox.local.json`. The workflow requires this variable so a
+missing override cannot silently change the release map's style. Both the token
+and style URL are compiled into the APK.
 The workflow builds the requested tag and refuses a tag that does not match the
 app version. Publish `v0.3.1` with the signed APK to make this build visible
 to installations on an earlier build. Each release must increase Android's build number and use the
