@@ -1,3 +1,7 @@
+# Krvr 0.3.3+35
+
+- Iconița Krvr actualizată pe platformele aplicației.
+
 # Krvr 0.3.3+34
 
 - Navigare înapoi cu edge-swipe și Predictive Back pe Android.

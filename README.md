@@ -23,8 +23,13 @@ return to Sign in or reset their password.
 
 ## Android releases
 
-Current app version: 0.3.3 (build 34). See [CHANGELOG.md](CHANGELOG.md) for
+Current app version: 0.3.3 (build 35). See [CHANGELOG.md](CHANGELOG.md) for
 release notes and known limitations.
+
+Regenerate launcher icons with `dart run flutter_launcher_icons`. Version 0.14.4
+of the generator also changes the iOS
+`ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS` settings to
+`AppIcon`; restore both settings to `YES` after running it.
 
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
 
@@ -68,7 +73,7 @@ URL used in `mapbox.local.json`. The workflow requires this variable so a
 missing override cannot silently change the release map's style. Both the token
 and style URL are compiled into the APK.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.3.3` with the signed APK to make this build visible
+app version. Publish `v0.3.3+35` with the signed APK to make this build visible
 to installations on an earlier build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
@@ -77,7 +82,7 @@ On Android, choose **Update Now** to download the APK and open the installer.
 The progress dialog can be hidden while the download continues; return to
 **My Account** to see its progress. Downloads do not continue if the app exits.
 Version tags follow semantic-version precedence; build metadata is normally
-ignored. An explicitly numeric build in a tag such as `v0.3.3+34` is also
+ignored. An explicitly numeric build in a tag such as `v0.3.3+35` is also
 compared with the installed build number, while a tag without one never triggers
 an update for the same version. The Android installer requires user confirmation and may require
 permission to install unknown apps.
