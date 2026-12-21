@@ -185,6 +185,7 @@ class HistorySession {
     this.elapsedSeconds,
     this.weather,
     this.onDelete,
+    this.simplifiedRouteSegments = const [],
   });
 
   final String id;
@@ -198,6 +199,7 @@ class HistorySession {
   final double maxSpeedKmh;
   final List<LatLng> route;
   final List<HistoryPoint> samples;
+  final List<List<LatLng>> simplifiedRouteSegments;
   final VoidCallback onDetails;
   final int? runs;
   final int? downhillSeconds;

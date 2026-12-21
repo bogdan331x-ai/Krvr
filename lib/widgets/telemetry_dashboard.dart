@@ -200,6 +200,7 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
               maxChildSize: 0.82,
               snap: true,
               builder: (context, scrollController) => DecoratedBox(
+                key: const ValueKey('telemetry-stats-sheet'),
                 decoration: const BoxDecoration(
                   borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
                   gradient: LinearGradient(
@@ -214,140 +215,123 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
                     stops: [0, 0.11, 0.86, 1],
                   ),
                 ),
-                child: ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) => const LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.transparent,
-                      Colors.white,
-                      Colors.white,
-                      Colors.transparent,
-                    ],
-                    stops: [0, 0.04, 0.95, 1],
-                  ).createShader(bounds),
-                  child: LayoutBuilder(
-                    builder: (context, sheetConstraints) => SingleChildScrollView(
-                      controller: scrollController,
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          minHeight: sheetConstraints.maxHeight,
+                child: LayoutBuilder(
+                  builder: (context, sheetConstraints) => SingleChildScrollView(
+                    controller: scrollController,
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minHeight: sheetConstraints.maxHeight,
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          16,
+                          8,
+                          16,
+                          _expanded ? 24 : 8,
                         ),
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            16,
-                            8,
-                            16,
-                            _expanded ? 24 : 8,
-                          ),
-                          child: Column(
-                            mainAxisAlignment: _expanded
-                                ? MainAxisAlignment.start
-                                : MainAxisAlignment.end,
-                            children: [
-                              InkWell(
-                                key: const ValueKey('telemetry-sheet-handle'),
-                                onTap: _toggleSheet,
-                                borderRadius: BorderRadius.circular(12),
-                                child: SizedBox(
-                                  height: 35,
-                                  width: double.infinity,
-                                  child: Column(
-                                    children: [
-                                      Container(
-                                        width: 42,
-                                        height: 4,
-                                        decoration: BoxDecoration(
-                                          color: Colors.white70,
-                                          borderRadius: BorderRadius.circular(
-                                            4,
-                                          ),
-                                        ),
-                                      ),
-                                      Icon(
-                                        _expanded
-                                            ? Icons.expand_more
-                                            : Icons.expand_less,
+                        child: Column(
+                          mainAxisAlignment: _expanded
+                              ? MainAxisAlignment.start
+                              : MainAxisAlignment.end,
+                          children: [
+                            InkWell(
+                              key: const ValueKey('telemetry-sheet-handle'),
+                              onTap: _toggleSheet,
+                              borderRadius: BorderRadius.circular(12),
+                              child: SizedBox(
+                                height: 35,
+                                width: double.infinity,
+                                child: Column(
+                                  children: [
+                                    Container(
+                                      width: 42,
+                                      height: 4,
+                                      decoration: BoxDecoration(
                                         color: Colors.white70,
-                                        size: 23,
-                                        semanticLabel: _expanded
-                                            ? 'Collapse stats'
-                                            : 'Expand stats',
+                                        borderRadius: BorderRadius.circular(4),
                                       ),
-                                    ],
-                                  ),
+                                    ),
+                                    Icon(
+                                      _expanded
+                                          ? Icons.expand_more
+                                          : Icons.expand_less,
+                                      color: Colors.white70,
+                                      size: 23,
+                                      semanticLabel: _expanded
+                                          ? 'Collapse stats'
+                                          : 'Expand stats',
+                                    ),
+                                  ],
                                 ),
                               ),
+                            ),
+                            Row(
+                              key: const ValueKey('telemetry-primary-stats'),
+                              children: [
+                                _Stat(
+                                  label: 'Max speed',
+                                  value:
+                                      '${widget.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                                  boxed: false,
+                                ),
+                                const _StatDivider(),
+                                _Stat(
+                                  label: 'Duration',
+                                  value: widget.duration,
+                                  boxed: false,
+                                ),
+                                const _StatDivider(),
+                                _Stat(
+                                  label: 'Distance',
+                                  value:
+                                      '${widget.distanceKm.toStringAsFixed(2)} km',
+                                  boxed: false,
+                                ),
+                              ],
+                            ),
+                            if (_expanded) ...[
+                              const SizedBox(height: 12),
+                              if (widget.pisteCount > 0 || widget.liftCount > 0)
+                                Text(
+                                  '${widget.pisteCount} pistes · ${widget.liftCount} lifts mapped',
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11,
+                                  ),
+                                ),
                               Row(
-                                key: const ValueKey('telemetry-primary-stats'),
                                 children: [
                                   _Stat(
-                                    label: 'Max speed',
+                                    label: 'Speed',
                                     value:
-                                        '${widget.maxSpeedKmh.toStringAsFixed(1)} km/h',
-                                    boxed: false,
+                                        '${widget.speedKmh.toStringAsFixed(1)} km/h',
                                   ),
-                                  const _StatDivider(),
                                   _Stat(
-                                    label: 'Duration',
-                                    value: widget.duration,
-                                    boxed: false,
+                                    label: 'Vertical drop',
+                                    value: '${widget.verticalM} m',
                                   ),
-                                  const _StatDivider(),
                                   _Stat(
-                                    label: 'Distance',
-                                    value:
-                                        '${widget.distanceKm.toStringAsFixed(2)} km',
-                                    boxed: false,
+                                    label: 'Lifts taken',
+                                    value: '${widget.lifts}',
                                   ),
                                 ],
                               ),
-                              if (_expanded) ...[
-                                const SizedBox(height: 12),
-                                if (widget.pisteCount > 0 ||
-                                    widget.liftCount > 0)
-                                  Text(
-                                    '${widget.pisteCount} pistes · ${widget.liftCount} lifts mapped',
-                                    style: const TextStyle(
-                                      color: Colors.white70,
-                                      fontSize: 11,
-                                    ),
+                              Row(
+                                children: [
+                                  _Stat(
+                                    label: 'Downhill dist.',
+                                    value:
+                                        '${widget.downhillKm.toStringAsFixed(2)} km',
                                   ),
-                                Row(
-                                  children: [
-                                    _Stat(
-                                      label: 'Speed',
-                                      value:
-                                          '${widget.speedKmh.toStringAsFixed(1)} km/h',
-                                    ),
-                                    _Stat(
-                                      label: 'Vertical drop',
-                                      value: '${widget.verticalM} m',
-                                    ),
-                                    _Stat(
-                                      label: 'Lifts taken',
-                                      value: '${widget.lifts}',
-                                    ),
-                                  ],
-                                ),
-                                Row(
-                                  children: [
-                                    _Stat(
-                                      label: 'Downhill dist.',
-                                      value:
-                                          '${widget.downhillKm.toStringAsFixed(2)} km',
-                                    ),
-                                    _Stat(
-                                      label: 'Altitude',
-                                      value: '${widget.altitudeM} m',
-                                    ),
-                                  ],
-                                ),
-                              ],
+                                  _Stat(
+                                    label: 'Altitude',
+                                    value: '${widget.altitudeM} m',
+                                  ),
+                                ],
+                              ),
                             ],
-                          ),
+                          ],
                         ),
                       ),
                     ),

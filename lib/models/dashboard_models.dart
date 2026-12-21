@@ -40,6 +40,7 @@ class _SkiSession {
   final List<LatLng> trackPoints;
   final double? totalDistanceKm;
   final List<HistoryPoint> historyPoints;
+  final List<List<LatLng>> simplifiedRouteSegments;
   final int? runs;
   final int? downhillSeconds;
   final int? movingSeconds;
@@ -60,6 +61,7 @@ class _SkiSession {
     this.startedAt,
     this.totalDistanceKm,
     this.historyPoints = const [],
+    this.simplifiedRouteSegments = const [],
     this.runs,
     this.downhillSeconds,
     this.movingSeconds,
@@ -81,6 +83,7 @@ class _SkiSession {
     trackPoints: trackPoints,
     totalDistanceKm: totalDistanceKm,
     historyPoints: historyPoints,
+    simplifiedRouteSegments: simplifiedRouteSegments,
     runs: runs,
     downhillSeconds: downhillSeconds,
     movingSeconds: movingSeconds,
@@ -88,7 +91,13 @@ class _SkiSession {
     activitySegments: activitySegments,
   );
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson() {
+    final segments = historyPoints.isNotEmpty
+        ? historyRouteSegments(historyPoints)
+        : trackPoints.isEmpty
+        ? <List<LatLng>>[]
+        : [trackPoints];
+    return {
     'completedAt': completedAt.toIso8601String(),
     if (startedAt != null) 'startedAt': startedAt!.toIso8601String(),
     'resortId': resortId,
@@ -110,10 +119,12 @@ class _SkiSession {
           .toList(growable: false),
     if (historyPoints.isNotEmpty)
       'historyPointsGzip': encodeHistoryPoints(historyPoints),
+    if (segments.isNotEmpty) ...encodeSkiRoutePolylines(segments),
     'trackPoints': trackPoints
         .map((point) => {'lat': point.latitude, 'lng': point.longitude})
         .toList(growable: false),
-  };
+    };
+  }
 
   static _SkiSession? fromJson(Object? value) {
     if (value is! Map<String, dynamic>) return null;
@@ -145,6 +156,9 @@ class _SkiSession {
       historyPoints: value['historyPointsGzip'] is String
           ? decodeHistoryPoints(value['historyPointsGzip'] as String)
           : const [],
+      simplifiedRouteSegments: decodeSkiRoutePolylines(
+        value['simplifiedTrackPolylines'],
+      ),
       runs: value['runs'] is num ? (value['runs'] as num).toInt() : null,
       downhillSeconds: value['downhillSeconds'] is num
           ? (value['downhillSeconds'] as num).toInt()

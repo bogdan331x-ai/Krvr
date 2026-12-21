@@ -47,6 +47,8 @@ key.properties
 *.jks
 *.keystore
 /mapbox.local.json
+/functions/.env.*
+/functions/node_modules/
 
 # Widget Preview related
 .widget_preview/

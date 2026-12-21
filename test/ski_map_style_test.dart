@@ -72,7 +72,7 @@ void main() {
     }
   });
 
-  test('Light relief is stronger and 2D disables terrain in both styles', () {
+  test('Hillshade stays style-specific and 2D disables terrain', () {
     final lightShade = skiMapHillshade(MapMode.light);
     final satelliteShade = skiMapHillshade(MapMode.satellite);
     expect(lightShade.hillshadeExaggeration as num, greaterThan(0.24));
@@ -81,9 +81,8 @@ void main() {
     final lightTerrain = skiMapTerrain(MapMode.light, enabled: true)!;
     final satelliteTerrain = skiMapTerrain(MapMode.satellite, enabled: true)!;
     expect(lightTerrain.source, 'terrain-dem');
-    expect(lightTerrain.exaggeration as num, greaterThan(1.15));
-    expect(lightTerrain.exaggeration as num, lessThanOrEqualTo(1.4));
-    expect(satelliteTerrain.exaggeration, 1.15);
+    expect(lightTerrain.exaggeration, 0.8);
+    expect(satelliteTerrain.exaggeration, 0.8);
     for (final mode in MapMode.values) {
       expect(skiMapTerrain(mode, enabled: false), isNull);
     }

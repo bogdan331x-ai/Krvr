@@ -5,7 +5,7 @@ import 'package:latlong2/latlong.dart';
 import '../models/history_models.dart';
 
 const gpsMaximumAccuracyMeters = 25.0;
-const gpsMaximumSpeedKmh = 150.0;
+const gpsMaximumSpeedKmh = 220.0;
 
 class GpsFixAssessment {
   const GpsFixAssessment({
@@ -59,6 +59,15 @@ GpsFixAssessment assessGpsFix({
       ? timestamp.difference(previousTimestamp)
       : timestamp.difference(previousFixTimestamp);
   if (elapsedSinceFix <= Duration.zero) return rejected;
+  final elapsedFromAnchor = timestamp.difference(previousTimestamp);
+  if (elapsedFromAnchor <= Duration.zero) return rejected;
+  final movementMeters = const Distance().as(
+    LengthUnit.Meter,
+    previousPoint,
+    point,
+  );
+  final speedKmh = movementMeters / elapsedFromAnchor.inMilliseconds * 3600;
+  if (!speedKmh.isFinite || speedKmh > gpsMaximumSpeedKmh) return rejected;
   if (elapsedSinceFix > historyTrackSegmentGap) {
     return const GpsFixAssessment(
       accepted: true,
@@ -69,13 +78,6 @@ GpsFixAssessment assessGpsFix({
     );
   }
 
-  final elapsedFromAnchor = timestamp.difference(previousTimestamp);
-  if (elapsedFromAnchor <= Duration.zero) return rejected;
-  final movementMeters = const Distance().as(
-    LengthUnit.Meter,
-    previousPoint,
-    point,
-  );
   final anchorAccuracy =
       previousAnchorAccuracyMeters != null &&
           previousAnchorAccuracyMeters.isFinite &&
@@ -97,8 +99,6 @@ GpsFixAssessment assessGpsFix({
     );
   }
 
-  final speedKmh = movementMeters / elapsedFromAnchor.inMilliseconds * 3600;
-  if (!speedKmh.isFinite || speedKmh > gpsMaximumSpeedKmh) return rejected;
   return GpsFixAssessment(
     accepted: true,
     isStationary: false,

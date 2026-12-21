@@ -168,7 +168,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                               child: IgnorePointer(
                                 child: _RouteMap(
                                   route: session.route,
-                                  segments: _routeSegments(session),
+                                  segments: session.simplifiedRouteSegments.isEmpty
+                                      ? _routeSegments(session)
+                                      : session.simplifiedRouteSegments,
                                   tileProvider: widget.tileProvider,
                                 ),
                               ),
@@ -430,7 +432,7 @@ class _HistoryDetailState extends State<_HistoryDetail> {
             ),
             DraggableScrollableSheet(
               initialChildSize: 0.59,
-              minChildSize: 0.30,
+              minChildSize: 0.59,
               maxChildSize: 0.94,
               builder: (context, controller) => DecoratedBox(
                 decoration: const BoxDecoration(

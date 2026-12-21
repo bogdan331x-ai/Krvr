@@ -30,7 +30,8 @@ async function exchange(parameters) {
   });
   if (!response.ok) {
     throw new HttpsError(
-      response.status === 429 || response.status >= 500 ? 'unavailable' : 'failed-precondition',
+      response.status === 429 ? 'resource-exhausted' :
+        response.status >= 500 ? 'unavailable' : 'failed-precondition',
       'Strava token exchange failed. Please try again or reconnect.',
     );
   }
@@ -45,9 +46,9 @@ async function exchange(parameters) {
 
 exports.stravaStart = onCall(async (request) => {
   const uid = requireUser(request);
-  const redirect = new URL(callbackUrl.value());
-  if (redirect.protocol !== 'https:') {
-    throw new HttpsError('failed-precondition', 'The Strava callback must use HTTPS.');
+  const redirect = callbackUrl.value();
+  if (redirect !== 'https://stravacallback-ed5cpn4jha-uc.a.run.app') {
+    throw new HttpsError('failed-precondition', 'STRAVA_CALLBACK_URL must match the configured Strava callback.');
   }
   const state = randomBytes(32).toString('hex');
   await states.doc(state).create({
@@ -58,10 +59,10 @@ exports.stravaStart = onCall(async (request) => {
   const url = new URL('https://www.strava.com/oauth/mobile/authorize');
   url.search = new URLSearchParams({
     client_id: clientId.value(),
-    redirect_uri: redirect.toString(),
+    redirect_uri: redirect,
     response_type: 'code',
     approval_prompt: 'auto',
-    scope: 'activity:write',
+    scope: 'activity:write,activity:read',
     state,
   }).toString();
   return { state, url: url.toString() };
@@ -78,7 +79,9 @@ exports.stravaCallback = onRequest(async (req, res) => {
   const scope = typeof req.query.scope === 'string' ? req.query.scope.split(/[,\s]+/) : [];
   const code = req.query.code;
   const granted = typeof code === 'string' && code.length > 0 && code.length < 1024 &&
-      scope.includes('activity:write') && !req.query.error;
+      scope.includes('activity:write') &&
+      (scope.includes('activity:read') || scope.includes('activity:read_all')) &&
+      !req.query.error;
   const updated = await db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(ref);
     const data = snapshot.data();
@@ -146,4 +149,75 @@ exports.stravaRefresh = onCall({ secrets: [clientSecret] }, async (request) => {
     throw new HttpsError('invalid-argument', 'Invalid refresh token.');
   }
   return exchange({ grant_type: 'refresh_token', refresh_token: token });
+});
+
+exports.stravaActivities = onCall({ region: 'us-central1', secrets: [clientSecret] }, async (request) => {
+  requireUser(request);
+  const { accessToken, refreshToken, page, perPage, after, before } = request.data || {};
+  if (typeof accessToken !== 'string' || accessToken.length === 0 || accessToken.length > 1024 ||
+      typeof refreshToken !== 'string' || refreshToken.length === 0 || refreshToken.length > 1024 ||
+      !Number.isSafeInteger(page) || page < 1 ||
+      !Number.isInteger(perPage) || perPage < 1 || perPage > 200 ||
+      (after != null && (!Number.isSafeInteger(after) || after < 0)) ||
+      (before != null && (!Number.isSafeInteger(before) || before < 0))) {
+    throw new HttpsError('invalid-argument', 'Invalid Strava activity request.');
+  }
+  const url = new URL('https://www.strava.com/api/v3/athlete/activities');
+  url.searchParams.set('page', String(page));
+  url.searchParams.set('per_page', String(perPage));
+  if (after != null) url.searchParams.set('after', String(after));
+  if (before != null) url.searchParams.set('before', String(before));
+
+  async function load(token) {
+    return fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+  }
+
+  let refreshed = null;
+  try {
+    let response = await load(accessToken);
+    if (response.status === 401) {
+      refreshed = await exchange({ grant_type: 'refresh_token', refresh_token: refreshToken });
+      response = await load(refreshed.access_token);
+    }
+    if (response.status === 429) {
+      const retryAfter = Number(response.headers.get('retry-after'));
+      return {
+        status: 'rate_limited',
+        retryAfter: Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : null,
+        tokens: refreshed,
+      };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { status: 'unauthorized', tokens: refreshed };
+    }
+    if (!response.ok) {
+      return { status: 'unavailable', tokens: refreshed };
+    }
+    const activities = await response.json();
+    if (!Array.isArray(activities)) {
+      return { status: 'invalid_response', tokens: refreshed };
+    }
+    return {
+      status: 'ok',
+      tokens: refreshed,
+      activities: activities.map((activity) => ({
+        id: activity.id,
+        name: activity.name,
+        sport_type: activity.sport_type || activity.type,
+        start_date: activity.start_date,
+        distance: activity.distance,
+        moving_time: activity.moving_time,
+        elapsed_time: activity.elapsed_time,
+        total_elevation_gain: activity.total_elevation_gain,
+        average_speed: activity.average_speed,
+        max_speed: activity.max_speed,
+      })),
+    };
+  } catch (error) {
+    if (error instanceof HttpsError) throw error;
+    return { status: 'unavailable', tokens: refreshed };
+  }
 });

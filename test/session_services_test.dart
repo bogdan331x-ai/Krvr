@@ -21,6 +21,32 @@ import 'package:flutter_application_ski/screens/history_screen.dart'
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('recording changes the stream profile even in a high accuracy zone', () {
+    final idle = locationStreamProfile(
+      recording: false,
+      highAccuracyWhenIdle: true,
+    );
+    final recording = locationStreamProfile(
+      recording: true,
+      highAccuracyWhenIdle: true,
+    );
+    expect(idle.highAccuracy, isTrue);
+    expect(recording.highAccuracy, isTrue);
+    expect(recording, isNot(idle));
+    expect(recording.recording, isTrue);
+    expect(
+      locationStreamProfile(recording: false, highAccuracyWhenIdle: true),
+      idle,
+    );
+  });
+
+  test('location stream retries back off and are capped at one minute', () {
+    expect(locationRetryDelay(0), const Duration(seconds: 5));
+    expect(locationRetryDelay(1), const Duration(seconds: 10));
+    expect(locationRetryDelay(3), const Duration(seconds: 40));
+    expect(locationRetryDelay(4), const Duration(minutes: 1));
+  });
+
   test('GPS fixes reject noise, implausible speed, and poor accuracy', () {
     final time = DateTime.utc(2026, 1, 1);
     const origin = LatLng(46, 10);
@@ -44,10 +70,14 @@ void main() {
       assess(offsetMeters: 10, seconds: 1, accuracy: 26).accepted,
       isFalse,
     );
-    final gap = assess(offsetMeters: 1000, seconds: 21);
+    final gap = assess(offsetMeters: 800, seconds: 21);
     expect(gap.accepted, isTrue);
     expect(gap.startsNewSegment, isTrue);
     expect(gap.movementMeters, 0);
+    expect(assess(offsetMeters: 3000, seconds: 21).accepted, isFalse);
+    expect(assess(offsetMeters: 33, seconds: 1).accepted, isTrue);
+    expect(assess(offsetMeters: 55, seconds: 1).accepted, isTrue);
+    expect(assess(offsetMeters: 10, seconds: 0).accepted, isFalse);
     final moving = assess(offsetMeters: 15, seconds: 2);
     expect(moving.accepted, isTrue);
     expect(moving.isStationary, isFalse);
@@ -106,6 +136,15 @@ void main() {
       position: position(start, 4),
       altitudeM: 1234,
       speedKmh: 14.4,
+    );
+    expect(
+      service.record(
+        isRecording: true,
+        position: position(start, 4),
+        altitudeM: 1234,
+        speedKmh: 14.4,
+      ),
+      isNull,
     );
     service.record(
       isRecording: true,
@@ -188,6 +227,39 @@ void main() {
       service.acceptsSample(start.add(const Duration(seconds: 20))),
       isFalse,
     );
+  });
+
+  test('restores buffered samples paused and starts a new segment on resume', () {
+    final service = SessionRecordingService();
+    final start = DateTime.utc(2026);
+    final point = HistoryPoint(
+      position: const LatLng(46, 10),
+      time: start,
+      speed: 20,
+    );
+    service.restorePaused(start, [point]);
+    expect(service.isPaused, isTrue);
+    expect(service.acceptsSample(start.add(const Duration(seconds: 1))), isFalse);
+    service.resume(start.add(const Duration(seconds: 2)));
+    final recorded = service.record(
+      isRecording: true,
+      position: Position(
+        latitude: 46.0001,
+        longitude: 10,
+        timestamp: start.add(const Duration(seconds: 3)),
+        accuracy: 3,
+        altitude: 1000,
+        altitudeAccuracy: 2,
+        heading: 0,
+        headingAccuracy: 0,
+        speed: 5,
+        speedAccuracy: 1,
+      ),
+      altitudeM: 1000,
+      speedKmh: 18,
+    );
+    expect(recorded?.startsNewSegment, isTrue);
+    expect(service.snapshot(), hasLength(2));
   });
 
   test('estimates runs only from usable downhill GPS intervals', () {

@@ -123,7 +123,7 @@ Future<bool> installMapboxRelief(
       await map.setStyleTerrain(
         jsonEncode({
           'source': mapboxTerrainSourceId,
-          'exaggeration': enabled ? 1.8 : 0.0,
+          'exaggeration': enabled ? 0.8 : 0.0,
         }),
       );
       terrainApplied = true;

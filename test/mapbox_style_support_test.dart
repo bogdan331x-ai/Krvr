@@ -103,7 +103,7 @@ void main() {
       expect(source, containsPair('maxzoom', 14));
       expect(style.terrain, {
         'source': 'krvr-mapbox-terrain-dem',
-        'exaggeration': 1.8,
+        'exaggeration': 0.8,
       });
       expect(style.atmosphere, containsPair('horizon-blend', 0.1));
 
@@ -243,7 +243,7 @@ void main() {
       await installMapboxRelief(map, styleUri: 'test-style', enabled: false);
       expect(style.terrain?['exaggeration'], 0);
       await installMapboxRelief(map, styleUri: 'test-style', enabled: true);
-      expect(style.terrain?['exaggeration'], 1.8);
+      expect(style.terrain?['exaggeration'], 0.8);
       expect(style.sourceAdds, hasLength(1));
     },
   );

@@ -7,6 +7,7 @@ import 'package:flutter_application_ski/screens/history_screen.dart';
 import 'package:flutter_application_ski/services/gpx_exporter.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
+import 'package:flutter_application_ski/widgets/scroll_edge_fade.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
@@ -189,6 +190,79 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('20.0 km/h'), findsWidgets);
+  });
+
+  testWidgets('history details cannot collapse below the map', (tester) async {
+    tester.view.physicalSize = const Size(390, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final points = [
+      HistoryPoint(
+        position: const LatLng(46, 10),
+        time: DateTime.utc(2026, 1, 1),
+        altitude: 1000,
+      ),
+      HistoryPoint(
+        position: const LatLng(46.001, 10.001),
+        time: DateTime.utc(2026, 1, 1, 0, 0, 10),
+        altitude: 1100,
+      ),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        scrollBehavior: const EdgeFadeScrollBehavior(),
+        home: Scaffold(
+          body: HistoryScreen(
+            tileProvider: _MemoryTileProvider(),
+            sessions: [
+              HistorySession(
+                id: 'fixed-sheet',
+                name: 'Ski day',
+                dateLabel: 'Today',
+                durationLabel: '00:01:00',
+                distanceKm: 2,
+                downhillDistanceKm: 1,
+                verticalDropM: 100,
+                averageSpeedKmh: 20,
+                maxSpeedKmh: 70,
+                route: points.map((point) => point.position).toList(),
+                samples: points,
+                onDetails: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Ski day'));
+    await tester.pumpAndSettle();
+
+    final list = find.byKey(const ValueKey('history-detail-list'));
+    expect(
+      find.descendant(of: list, matching: find.byType(ScrollEdgeFade)),
+      findsOneWidget,
+    );
+    final initialTop = tester.getTopLeft(list).dy;
+    final mapRect = tester.getRect(find.byType(FlutterMap));
+    await tester.drag(list, const Offset(0, 300));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(list).dy, closeTo(initialTop, 0.1));
+    expect(tester.getTopLeft(list).dy, lessThanOrEqualTo(mapRect.bottom));
+    expect(tester.getRect(find.byType(FlutterMap)), mapRect);
+
+    await tester.drag(list, const Offset(0, -1200));
+    await tester.pumpAndSettle();
+    await tester.drag(list, const Offset(0, -1200));
+    await tester.pumpAndSettle();
+    expect(find.text('Session splits and timeline'), findsOneWidget);
+    await tester.drag(list, const Offset(0, 2500));
+    await tester.pumpAndSettle();
+    await tester.drag(list, const Offset(0, 2500));
+    await tester.pumpAndSettle();
+    expect(find.text('Stats'), findsOneWidget);
+    expect(tester.getTopLeft(list).dy, lessThanOrEqualTo(initialTop + 0.1));
   });
 
   testWidgets('session summaries use readable three-column rows on phones', (

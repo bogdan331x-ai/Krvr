@@ -179,6 +179,15 @@ void main() {
       );
     });
 
+    test('offers 0.3.3 to earlier versions without prompting after update', () {
+      for (final tag in ['0.3.3', 'v0.3.3']) {
+        expect(status(tag, '0.3.1', '32'), GitHubUpdateStatus.available);
+        expect(status(tag, '0.3.2', '33'), GitHubUpdateStatus.available);
+        expect(status(tag, '0.3.3', '34'), GitHubUpdateStatus.upToDate);
+      }
+      expect(GitHubUpdateService.compareVersions('v0.3.3', '0.3.3'), 0);
+    });
+
     test('preserves prerelease precedence even with a newer build', () {
       expect(
         status('v0.2.8-rc.2+20', '0.2.8', '9'),
@@ -192,6 +201,27 @@ void main() {
   });
 
   group('GitHubRelease parsing', () {
+    test('selects the v0.3.3 release APK', () {
+      final release = GitHubRelease.fromJson({
+        'tag_name': 'v0.3.3',
+        'assets': [
+          {
+            'name': 'ski-app-v0.3.2.apk',
+            'browser_download_url':
+                'https://github.com/bogdan331x-ai/Krvr/releases/download/v0.3.2/ski-app-v0.3.2.apk',
+          },
+          {
+            'name': 'ski-app-v0.3.3.apk',
+            'browser_download_url':
+                'https://github.com/bogdan331x-ai/Krvr/releases/download/v0.3.3/ski-app-v0.3.3.apk',
+          },
+        ],
+      });
+
+      expect(release!.apkAssetName, 'ski-app-v0.3.3.apk');
+      expect(release.hasApk, isTrue);
+    });
+
     test('selects the workflow APK for each 0.3.1 tag format', () {
       for (final tag in ['v0.3.1', 'v0.3.1+32']) {
         final assetName = 'ski-app-$tag.apk';

@@ -4,6 +4,23 @@ import 'package:latlong2/latlong.dart';
 import '../models/history_models.dart';
 import 'gps_fix_filter.dart';
 
+typedef LocationStreamProfile = ({bool highAccuracy, bool recording});
+
+LocationStreamProfile locationStreamProfile({
+  required bool recording,
+  required bool highAccuracyWhenIdle,
+}) => (highAccuracy: recording || highAccuracyWhenIdle, recording: recording);
+
+Duration locationRetryDelay(int failures) => Duration(
+  seconds: switch (failures) {
+    0 => 5,
+    1 => 10,
+    2 => 20,
+    3 => 40,
+    _ => 60,
+  },
+);
+
 class SessionRecordingService {
   final List<HistoryPoint> _points = [];
   DateTime? _startedAt;
@@ -25,6 +42,12 @@ class SessionRecordingService {
     _resumeAnchorPending = false;
   }
 
+  void restorePaused(DateTime startedAt, List<HistoryPoint> points) {
+    start(startedAt);
+    _points.addAll(points);
+    _isPaused = true;
+  }
+
   void pause() {
     _isPaused = true;
   }
@@ -41,7 +64,7 @@ class SessionRecordingService {
     _resumeAnchorPending = false;
   }
 
-  void record({
+  HistoryPoint? record({
     required bool isRecording,
     required Position position,
     required double? altitudeM,
@@ -63,19 +86,21 @@ class SessionRecordingService {
         position.accuracy > gpsMaximumAccuracyMeters ||
         !speedKmh.isFinite ||
         speedKmh < 0 ||
-        speedKmh > gpsMaximumSpeedKmh) {
-      return;
+        speedKmh > gpsMaximumSpeedKmh ||
+        (_points.isNotEmpty &&
+            !position.timestamp.isAfter(_points.last.time))) {
+      return null;
     }
-    _points.add(
-      HistoryPoint(
-        position: LatLng(position.latitude, position.longitude),
-        time: position.timestamp,
-        altitude: altitudeM,
-        speed: speedKmh,
-        startsNewSegment: _resumeAnchorPending,
-      ),
+    final point = HistoryPoint(
+      position: LatLng(position.latitude, position.longitude),
+      time: position.timestamp,
+      altitude: altitudeM,
+      speed: speedKmh,
+      startsNewSegment: _resumeAnchorPending,
     );
+    _points.add(point);
     _resumeAnchorPending = false;
+    return point;
   }
 
   List<HistoryPoint> snapshot() => List<HistoryPoint>.unmodifiable(_points);

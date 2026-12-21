@@ -1,3 +1,6 @@
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoPageTransitionsBuilder;
+import 'package:flutter/services.dart' show PredictiveBackEvent;
 import 'package:material_ui/material_ui.dart';
 
 abstract final class SpacePalette {
@@ -42,6 +45,12 @@ ThemeData buildSpaceTheme() {
   );
   return base.copyWith(
     scaffoldBackgroundColor: SpacePalette.background,
+    pageTransitionsTheme: PageTransitionsTheme(
+      builders: {
+        ...base.pageTransitionsTheme.builders,
+        TargetPlatform.android: const _AndroidSwipePageTransitionsBuilder(),
+      },
+    ),
     textTheme: typography,
     primaryTextTheme: typography,
     iconTheme: const IconThemeData(size: 20, weight: 400),
@@ -64,6 +73,84 @@ ThemeData buildSpaceTheme() {
       error: SpacePalette.red,
     ),
   );
+}
+
+class _AndroidSwipePageTransitionsBuilder
+    extends CupertinoPageTransitionsBuilder {
+  const _AndroidSwipePageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) => _AndroidPredictiveBack(
+    route: route,
+    child: super.buildTransitions(
+      route,
+      context,
+      animation,
+      secondaryAnimation,
+      child,
+    ),
+  );
+}
+
+class _AndroidPredictiveBack extends StatefulWidget {
+  const _AndroidPredictiveBack({required this.route, required this.child});
+
+  final PageRoute<dynamic> route;
+  final Widget child;
+
+  @override
+  State<_AndroidPredictiveBack> createState() => _AndroidPredictiveBackState();
+}
+
+class _AndroidPredictiveBackState extends State<_AndroidPredictiveBack>
+    with WidgetsBindingObserver {
+  // The Cupertino builder handles touch drags but not Android system gestures.
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent backEvent) {
+    final route = widget.route;
+    if (backEvent.isButtonEvent ||
+        !route.isCurrent ||
+        !route.popGestureEnabled ||
+        route.popGestureInProgress) {
+      return false;
+    }
+    route.handleStartBackGesture(progress: 1 - backEvent.progress);
+    return true;
+  }
+
+  @override
+  void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
+    widget.route.handleUpdateBackGestureProgress(
+      progress: 1 - backEvent.progress,
+    );
+  }
+
+  @override
+  void handleCancelBackGesture() => widget.route.handleCancelBackGesture();
+
+  @override
+  void handleCommitBackGesture() => widget.route.handleCommitBackGesture();
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class SpaceBackground extends StatelessWidget {

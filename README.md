@@ -23,7 +23,7 @@ return to Sign in or reset their password.
 
 ## Android releases
 
-Current app version: 0.3.1 (build 32). See [CHANGELOG.md](CHANGELOG.md) for
+Current app version: 0.3.3 (build 34). See [CHANGELOG.md](CHANGELOG.md) for
 release notes and known limitations.
 
 Release 0.2.7: New colors & Glass UI, map fixes, weather fixes
@@ -68,7 +68,7 @@ URL used in `mapbox.local.json`. The workflow requires this variable so a
 missing override cannot silently change the release map's style. Both the token
 and style URL are compiled into the APK.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.3.1` with the signed APK to make this build visible
+app version. Publish `v0.3.3` with the signed APK to make this build visible
 to installations on an earlier build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
@@ -77,7 +77,7 @@ On Android, choose **Update Now** to download the APK and open the installer.
 The progress dialog can be hidden while the download continues; return to
 **My Account** to see its progress. Downloads do not continue if the app exits.
 Version tags follow semantic-version precedence; build metadata is normally
-ignored. An explicitly numeric build in a tag such as `v0.3.1+32` is also
+ignored. An explicitly numeric build in a tag such as `v0.3.3+34` is also
 compared with the installed build number, while a tag without one never triggers
 an update for the same version. The Android installer requires user confirmation and may require
 permission to install unknown apps.
@@ -177,6 +177,24 @@ Telemetry shows the recorded route above an expandable stats sheet. Start a
 session, then use Pause/Resume or Stop. Pausing excludes time and movement from
 the recording while live GPS and opted-in location sharing continue. Resuming
 starts a new route segment, including for short pauses.
+On Android and iOS, accepted samples are written to a per-account SQLite
+recording while the session is active, without requiring mobile data. If the
+app is interrupted, the saved recording reopens paused; resume or finish it.
+Samples still being written when the process is killed may be lost. A storage
+error pauses the recording and must be resolved before resuming. Raw local
+samples remain until the session or account is deleted. This buffer and
+interrupted-session recovery are not available on web or desktop.
+
+Android background recording uses an ongoing location notification. Enable
+precise location, allow background location and consider setting battery use to
+Unrestricted; Android force-stop and device-specific restrictions can still
+interrupt tracking. Reopening the app does not automatically resume recording.
+On Android 13 and later, Krvr requests notification permission before starting
+a recording. Recording can continue if it is denied, but the notification may
+not appear in the notification drawer.
+Firestore sessions retain their legacy route field for older app versions and
+also store encoded full and five-metre-simplified route segments. Ski tracks
+are not snapped to roads.
 Telemetry uses the same map data and styling as Map for one resort at a time.
 It follows the nearby GPS resort, or a resort explicitly selected on Map.
 A manual selection remains active until GPS enters a different resort or a
@@ -237,23 +255,31 @@ For help getting started with Flutter development, view the
 samples, guidance on mobile development, and a full API reference.
 # Strava integration
 
-The Android app connects to Strava through Firebase Cloud Functions. The app
-requests `activity:write` and stores its access and refresh tokens in platform
-secure storage. Uploads and their retry state are kept locally per Krvr account.
-Activities require timestamped GPS points; a session without them is shown as
-failed rather than exported with invented times.
+The mobile app connects to Strava through Firebase Callable Functions v2 in
+`us-central1`. The app requests `activity:write` and `activity:read` and stores
+its access and refresh tokens in platform secure storage. Existing Strava
+connections must disconnect and reconnect to grant the new read scope.
+Private activities are not requested. Imports are stored in a separate,
+device-local list and do not change Krvr history, statistics, or ranks. Sync
+loads pages incrementally; **Import all** checks older activities again. The
+default view shows snow sports, with an option to show other sports.
+The callable receives the device's tokens only for the import request; it does
+not store them in Firestore. If a connection is lost while a refresh response
+is being returned, reconnecting may be necessary. Uploads and their retry state
+are kept locally per Krvr account. Activities require timestamped GPS points;
+a session without them is shown as failed rather than exported with invented times.
 
 ## Deployment
 
 1. Enable Firebase Authentication, Firestore, and Cloud Functions in the same
    Firebase project used by the app. Cloud Functions deployment requires the
    appropriate Firebase billing plan.
-2. Register a Strava API application. Set its authorization callback domain to
-   the hostname of the HTTPS `stravaCallback` Cloud Function, for example
-   `us-central1-PROJECT_ID.cloudfunctions.net`.
-3. Configure the function parameters `STRAVA_CLIENT_ID` and
-   `STRAVA_CALLBACK_URL`; the latter must be the full HTTPS URL of
-   `stravaCallback`. Set the secret with
+2. Set the Strava application's authorization callback domain to
+   `stravacallback-ed5cpn4jha-uc.a.run.app`.
+3. Configure the function parameters `STRAVA_CLIENT_ID` as `310436` and
+   `STRAVA_CALLBACK_URL` as
+   `https://stravacallback-ed5cpn4jha-uc.a.run.app`. These are server
+   parameters, not Flutter build defines. Set the secret with
    `firebase functions:secrets:set STRAVA_CLIENT_SECRET`. Never put the secret
    in Flutter configuration or source control.
 4. Configure Firestore TTL on the `expiresAt` field of the
@@ -261,12 +287,13 @@ failed rather than exported with invented times.
    inaccessible to clients and normally deleted after the app securely saves
    the tokens; TTL removes abandoned documents.
 5. Deploy the functions and Firestore rules using the Firebase CLI. Rebuild the
-   Android app to register the OAuth callback link.
+   app to register the OAuth callback link.
 
 Strava authorization opens the installed Strava app or the browser. The
 callback page contains an **Open Krvr** link if the browser blocks automatic
-return. Background retry depends on Android allowing the application process to
-run; reopening the app also resumes the queue. If an upload response is lost,
+return. If authorization is abandoned, use **Cancel authorization** in Account
+before trying again. Background retry depends on Android allowing the application
+process to run; reopening the app also resumes the queue. If an upload response is lost,
 check Strava before manually retrying: an external ID cannot guarantee that an
 ambiguous request was not already accepted. If disconnect cannot reach Strava,
 Krvr deletes its local tokens and asks you to revoke access in Strava settings.

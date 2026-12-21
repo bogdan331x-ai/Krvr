@@ -1,3 +1,11 @@
+# Krvr 0.3.3+34
+
+- Navigare înapoi cu edge-swipe și Predictive Back pe Android.
+- Sheet-ul Stats din History nu mai coboară sub poziția inițială; conținutul
+  scrollabil are un fade discret la margini.
+- Conectarea și administrarea Strava sunt disponibile în Account, fără card
+  duplicat în Me.
+
 # Krvr 0.3.1
 
 - Tokenul public Mapbox este inclus în buildul de release, cu verificare explicită.

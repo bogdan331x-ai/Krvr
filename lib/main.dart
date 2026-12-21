@@ -37,10 +37,13 @@ import 'services/gps_fix_filter.dart';
 import 'services/location_watch_policy.dart';
 import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
+import 'services/recording_notification_permission.dart';
 import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
 import 'services/ski_account_storage.dart';
 import 'services/ski_activity_analyzer.dart';
+import 'services/ski_polyline.dart';
+import 'services/ski_recording_store.dart';
 import 'services/telemetry_resort_selection.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
@@ -59,9 +62,11 @@ import 'widgets/map_edge_zoom.dart';
 import 'widgets/mapbox_style_support.dart';
 import 'widgets/password_reset_action.dart';
 import 'widgets/resort_search.dart';
+import 'widgets/scroll_edge_fade.dart';
 import 'widgets/ski_map_category.dart';
 import 'widgets/ski_map_category_selector.dart';
 import 'widgets/ski_map_style.dart';
+import 'widgets/strava_account_card.dart';
 import 'widgets/rank_dialogs.dart';
 import 'widgets/telemetry_dashboard.dart';
 import 'widgets/telemetry_route_map.dart';
@@ -283,6 +288,7 @@ class SkiTrackerApp extends StatelessWidget {
       title: 'Krvr',
       debugShowCheckedModeBanner: false,
       theme: buildSpaceTheme(),
+      scrollBehavior: const EdgeFadeScrollBehavior(),
       home: firebaseInitializationFailed
           ? const _FirebaseStartupErrorScreen()
           : StreamBuilder<User?>(
@@ -635,6 +641,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Timer? _resortViewportTimer;
   Timer? _sessionTimer;
   Timer? _gpsFallbackTimer;
+  Timer? _locationRetryTimer;
   Timer? _mapLibreLoadTimeout;
   Timer? _mapLibreLiveUpdateTimer;
   StreamSubscription<User?>? _authStateSubscription;
@@ -646,12 +653,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int _activeCloudAccountSaves = 0;
   DateTime? _lastCloudAccountSaveAt;
   bool _locationRequestStarted = false;
-  bool? _locationRequestHighAccuracy;
+  LocationStreamProfile? _locationRequestProfile;
   int _locationRequestGeneration = 0;
+  int _locationRetryAttempt = 0;
   bool _hasRealGpsFix = false;
   bool _isAppInForeground = true;
   bool _hasBackgroundLocationPermission = false;
   bool _backgroundLocationPermissionPrompted = false;
+  bool _recordingBackgroundNoticeShown = false;
   final GitHubUpdateService _githubUpdateService = GitHubUpdateService();
   final GitHubUpdateController _updateController = GitHubUpdateController();
   DateTime? _lastUpdateCheckAt;
@@ -696,6 +705,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final List<List<LatLng>> _currentTrackSegments = [];
   int _trackRevision = 0;
   final SessionRecordingService _sessionRecording = SessionRecordingService();
+  late final Future<void> _recordingBufferReady;
+  SkiRecordingStore? _recordingStore;
+  Object? _recordingBufferError;
+  String? _recordingBufferId;
+  Future<void> _recordingWrites = Future<void>.value();
+  bool _recordingTransition = false;
+  Completer<void>? _recordingTransitionCompletion;
+  bool _recordingStorageFailed = false;
+  int _recordingRestoredSeconds = 0;
   DateTime? _lastAcceptedGpsTimestamp;
   double? _lastAcceptedGpsAccuracyM;
   DateTime? _lastTrackAnchorTimestamp;
@@ -764,12 +782,150 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _stravaInitialization = _strava.initialize();
+    _recordingBufferReady = _restoreRecordingBuffer();
     _accountLoadFuture = _restoreActiveAccount();
     final resortIndexFuture = _loadResortIndex();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _startDeferredServices();
       unawaited(_finishStartup(resortIndexFuture));
+    });
+  }
+
+  bool get _supportsRecordingBuffer =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  Future<void> _restoreRecordingBuffer() async {
+    if (!_supportsRecordingBuffer) return;
+    SkiRecordingStore? store;
+    try {
+      store = await SkiRecordingStore.open();
+      final recordings = await store.load(_activeAccountKey);
+      if (!mounted) {
+        await store.close();
+        return;
+      }
+      _recordingStore = store;
+      final active = recordings.where(
+        (recording) => recording.completedData == null,
+      );
+      if (active.isEmpty) return;
+      final recording = active.single;
+      final segments = splitHistoryTrack(recording.points);
+      var distanceKm = 0.0;
+      var downhillKm = 0.0;
+      var verticalM = 0;
+      var maxSpeed = 0.0;
+      for (final segment in segments) {
+        for (var i = 0; i < segment.length; i++) {
+          final point = segment[i];
+          maxSpeed = math.max(maxSpeed, point.speed ?? 0);
+          if (i == 0) continue;
+          final previous = segment[i - 1];
+          final distance =
+              const Distance().as(
+                LengthUnit.Meter,
+                previous.position,
+                point.position,
+              ) /
+              1000;
+          distanceKm += distance;
+          final altitude = point.altitude;
+          final previousAltitude = previous.altitude;
+          if (altitude != null && previousAltitude != null) {
+            final change = altitude - previousAltitude;
+            if (change <= -3) {
+              verticalM += (-change).round();
+              downhillKm += distance;
+            } else if (change < 3 && (point.speed ?? 0) > 2) {
+              downhillKm += distance;
+            }
+          } else if ((point.speed ?? 0) > 2) {
+            downhillKm += distance;
+          }
+        }
+      }
+      setState(() {
+        _recordingBufferId = recording.id;
+        _sessionStartedAt = recording.startedAt;
+        _recordingRestoredSeconds = recording.elapsedSeconds;
+        _elapsedSeconds = recording.elapsedSeconds;
+        _totalDistanceKm = distanceKm;
+        _downhillDistanceKm = downhillKm;
+        _verticalDropM = verticalM;
+        _maxSpeedKmh = maxSpeed;
+        _currentTrackSegments
+          ..clear()
+          ..addAll(
+            segments.map(
+              (segment) => segment.map((point) => point.position).toList(),
+            ),
+          );
+        _currentTrackPoints
+          ..clear()
+          ..addAll(recording.points.map((point) => point.position));
+        _trackRevision++;
+        _sessionRecording.restorePaused(recording.startedAt, recording.points);
+        _isRecording = true;
+        _selectedTab = 1;
+      });
+      _publishLiveMapSnapshot();
+      unawaited(_ensureLocationTracking());
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Interrupted recording restored paused. Resume or finish it.',
+          ),
+        ),
+      );
+    } on Object catch (error, stack) {
+      _recordingBufferError = error;
+      debugPrint('Could not open recording storage: $error\n$stack');
+      if (store != null) await store.close();
+      _recordingStore = null;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Recording storage unavailable. Recording cannot start.',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  void _reportRecordingStorageError(Object error, StackTrace stack) {
+    debugPrint('Could not save recording locally: $error\n$stack');
+    _recordingStorageFailed = true;
+    if (!mounted) return;
+    if (_isRecording && !_isSessionPaused) {
+      setState(() {
+        _sessionRecording.pause();
+        _sessionStopwatch.stop();
+        _advanceSessionClock();
+      });
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Local recording storage failed. Recording is paused; retry before closing the app.',
+        ),
+      ),
+    );
+  }
+
+  void _queueRecordingWrite(Future<void> Function(SkiRecordingStore) write) {
+    final store = _recordingStore;
+    final id = _recordingBufferId;
+    if (store == null || id == null) return;
+    _recordingWrites = _recordingWrites.then((_) => write(store)).catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      if (_recordingBufferId == id) _reportRecordingStorageError(error, stack);
     });
   }
 
@@ -928,8 +1084,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       onCloudError: (error) => _reportCloudError('load account', error),
     );
 
+    await _recordingBufferReady;
+    final bufferedRecordings =
+        await _recordingStore?.load(_activeAccountKey) ??
+        const <BufferedSkiRecording>[];
     if (!mounted) return;
     setState(() {
+      final currentSessions = List<_SkiSession>.of(_sessions);
       if (accountData != null) {
         _applySavedAccount(accountData);
       } else {
@@ -937,6 +1098,30 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _personalRecords = _PersonalRecords.empty;
         _refreshAccountAggregates();
       }
+      for (final current in currentSessions) {
+        if (!_sessions.any(
+          (existing) =>
+              existing.completedAt.isAtSameMomentAs(current.completedAt),
+        )) {
+          _sessions.add(current);
+        }
+      }
+      for (final buffered in bufferedRecordings.where(
+        (recording) => recording.completedData != null,
+      )) {
+        final session = _SkiSession.fromJson(buffered.completedData);
+        if (session == null) {
+          throw const FormatException('Invalid locally buffered ski session');
+        }
+        if (!_sessions.any(
+          (existing) =>
+              existing.completedAt.isAtSameMomentAs(session.completedAt),
+        )) {
+          _sessions.add(session);
+        }
+      }
+      _sessions.sort((a, b) => b.completedAt.compareTo(a.completedAt));
+      _refreshAccountAggregates();
       _accountLoaded = true;
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
@@ -1120,7 +1305,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() => _selectedTab = 1);
       return;
     }
-    _toggleRecording();
+    unawaited(_toggleRecording());
   }
 
   Map<String, Object?> _accountDataToJson() => {
@@ -1402,6 +1587,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _persistCurrentAccount() async {
     if (_accountDeletionInProgress) return;
+    if (!_accountLoaded) {
+      await _accountLoadFuture;
+      if (!mounted || _accountDeletionInProgress) return;
+    }
     await _accountStorage.saveAccount(
       accountKey: _activeAccountKey,
       accountData: _accountDataToJson,
@@ -3421,140 +3610,230 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     debugPrint('$reason; switched to offline Flutter map.');
   }
 
-  void _toggleRecording() {
-    if (_isRecording) {
-      _sessionTimer?.cancel();
-      _sessionStopwatch.stop();
-      _advanceSessionClock();
-      _recordingWeatherGeneration++;
-      if (_elapsedSeconds > 0) {
-        final points = _sessionRecording.snapshot();
-        final matchedResort =
-            _resortIndex?.matchTrack(
-              points.isNotEmpty
-                  ? points.map((point) => point.position).toList()
-                  : _currentTrackPoints,
-            ) ??
-            _recordingResort;
-        final estimates = SessionEstimates.fromPoints(points);
-        final activitySegments = const SkiActivityAnalyzer().analyze(
-          points,
-          matchedResort == null
-              ? const []
-              : _resortDatasets[matchedResort.id]?.features ?? const [],
+  Future<void> _toggleRecording() async {
+    if (_recordingTransition) return;
+    final wasRecording = _isRecording;
+    _recordingTransition = true;
+    final transition = Completer<void>();
+    _recordingTransitionCompletion = transition;
+    try {
+      await _recordingBufferReady;
+      if (!mounted || wasRecording != _isRecording) return;
+      if (_supportsRecordingBuffer && _recordingStore == null) {
+        throw StateError(
+          'Recording storage unavailable: $_recordingBufferError',
         );
-        final downhillSegments = activitySegments.where(
-          (segment) => segment.type == SkiActivityType.downhill,
-        );
-        final ascentSegments = activitySegments.where(
-          (segment) => segment.type == SkiActivityType.ascent,
-        );
-        final hasAnalyzedDownhill = downhillSegments.isNotEmpty;
-        final downhillDistanceKm = hasAnalyzedDownhill
-            ? downhillSegments
-                  .map((segment) => segment.distanceKm)
-                  .fold<double>(0, (total, distance) => total + distance)
-            : _downhillDistanceKm;
-        final verticalDropM = hasAnalyzedDownhill
-            ? downhillSegments.fold<int>(
-                0,
-                (total, segment) => total + segment.verticalMeters,
-              )
-            : _verticalDropM;
-        final mappedLifts = ascentSegments
-            .where((segment) => segment.liftName != null)
-            .length;
-        final completedAt = DateTime.now();
-        final session = _SkiSession(
-          completedAt: completedAt,
-          startedAt: _sessionStartedAt,
-          durationSeconds: _elapsedSeconds,
-          averageSpeedKmh: _averageSpeedKmh,
-          maxSpeedKmh: _maxSpeedKmh,
-          verticalDropM: verticalDropM,
-          liftsTaken: mappedLifts > 0 ? mappedLifts : _liftsTaken,
-          downhillDistanceKm: downhillDistanceKm,
-          trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
-          totalDistanceKm: _totalDistanceKm,
-          historyPoints: points,
-          runs: hasAnalyzedDownhill ? downhillSegments.length : estimates.runs,
-          downhillSeconds: estimates.downhillSeconds,
-          movingSeconds: estimates.movingSeconds,
-          weather: _recordingWeather,
-          activitySegments: activitySegments,
-          resortId: matchedResort?.id ?? '',
-          zoneName: matchedResort?.name ?? 'Unknown resort',
-        );
-        _sessions.insert(0, session);
-        unawaited(_enqueueStravaSession(session));
       }
+      if (_isRecording) {
+        _sessionTimer?.cancel();
+        _sessionStopwatch.stop();
+        _advanceSessionClock();
+        setState(_sessionRecording.pause);
+        _recordingWeatherGeneration++;
+        await _recordingWrites;
+        if (!mounted) return;
+        if (_elapsedSeconds > 0 || _sessionRecording.snapshot().isNotEmpty) {
+          final points = _sessionRecording.snapshot();
+          final matchedResort =
+              _resortIndex?.matchTrack(
+                points.isNotEmpty
+                    ? points.map((point) => point.position).toList()
+                    : _currentTrackPoints,
+              ) ??
+              _recordingResort;
+          final estimates = SessionEstimates.fromPoints(points);
+          final activitySegments = const SkiActivityAnalyzer().analyze(
+            points,
+            matchedResort == null
+                ? const []
+                : _resortDatasets[matchedResort.id]?.features ?? const [],
+          );
+          final downhillSegments = activitySegments.where(
+            (segment) => segment.type == SkiActivityType.downhill,
+          );
+          final ascentSegments = activitySegments.where(
+            (segment) => segment.type == SkiActivityType.ascent,
+          );
+          final hasAnalyzedDownhill = downhillSegments.isNotEmpty;
+          final downhillDistanceKm = hasAnalyzedDownhill
+              ? downhillSegments
+                    .map((segment) => segment.distanceKm)
+                    .fold<double>(0, (total, distance) => total + distance)
+              : _downhillDistanceKm;
+          final verticalDropM = hasAnalyzedDownhill
+              ? downhillSegments.fold<int>(
+                  0,
+                  (total, segment) => total + segment.verticalMeters,
+                )
+              : _verticalDropM;
+          final mappedLifts = ascentSegments
+              .where((segment) => segment.liftName != null)
+              .length;
+          final completedAt = DateTime.now();
+          final session = _SkiSession(
+            completedAt: completedAt,
+            startedAt: _sessionStartedAt,
+            durationSeconds: _elapsedSeconds,
+            averageSpeedKmh: _averageSpeedKmh,
+            maxSpeedKmh: _maxSpeedKmh,
+            verticalDropM: verticalDropM,
+            liftsTaken: mappedLifts > 0 ? mappedLifts : _liftsTaken,
+            downhillDistanceKm: downhillDistanceKm,
+            trackPoints: List<LatLng>.unmodifiable(_currentTrackPoints),
+            totalDistanceKm: _totalDistanceKm,
+            historyPoints: points,
+            simplifiedRouteSegments: historyRouteSegments(points)
+                .map((segment) => simplifySkiPolyline(segment))
+                .toList(),
+            runs: hasAnalyzedDownhill
+                ? downhillSegments.length
+                : estimates.runs,
+            downhillSeconds: estimates.downhillSeconds,
+            movingSeconds: estimates.movingSeconds,
+            weather: _recordingWeather,
+            activitySegments: activitySegments,
+            resortId: matchedResort?.id ?? '',
+            zoneName: matchedResort?.name ?? 'Unknown resort',
+          );
+          final store = _recordingStore;
+          final id = _recordingBufferId;
+          if (store != null && id != null) {
+            await store.complete(id, points, _elapsedSeconds, session.toJson());
+          }
+          if (!mounted) return;
+          _sessions.insert(0, session);
+          unawaited(_enqueueStravaSession(session));
+        } else {
+          final store = _recordingStore;
+          final id = _recordingBufferId;
+          if (store != null && id != null) {
+            await store.delete(id, _activeAccountKey);
+          }
+          if (!mounted) return;
+        }
+        setState(() {
+          _isRecording = false;
+          _sessionRecording.stop();
+          _recordingBufferId = null;
+          _recordingStorageFailed = false;
+          _recordingRestoredSeconds = 0;
+          _recordingZone = null;
+          _recordingResort = null;
+          _sessionStartedAt = null;
+          _currentSpeedKmh = 0;
+          _isUphill = false;
+          _uphillSegmentMeters = 0;
+        });
+        _refreshAccountAggregates();
+        _publishLiveMapSnapshot();
+        unawaited(_persistCurrentAccount());
+        if (!_shareLiveLocationEnabled) unawaited(_clearCloudLocation());
+        unawaited(_ensureLocationTracking());
+        return;
+      }
+
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          final enabled = await const RecordingNotificationPermission()
+              .request();
+          if (!mounted) return;
+          if (!enabled) _warnRecordingNotificationsDisabled();
+        } on PlatformException catch (error) {
+          debugPrint('Notification permission request failed: $error');
+          if (!mounted) return;
+          _warnRecordingNotificationsDisabled();
+        } on MissingPluginException catch (error) {
+          debugPrint('Notification permission is unavailable: $error');
+          if (!mounted) return;
+          _warnRecordingNotificationsDisabled();
+        } on StateError catch (error) {
+          debugPrint('Notification permission status unavailable: $error');
+          if (!mounted) return;
+          _warnRecordingNotificationsDisabled();
+        }
+      }
+      final startedAt = DateTime.now();
+      final store = _recordingStore;
+      if (store != null) {
+        await store.start(_activeAccountKey, startedAt);
+        if (!mounted) return;
+        _recordingBufferId = startedAt
+            .toUtc()
+            .microsecondsSinceEpoch
+            .toString();
+      }
+      _recordingBackgroundNoticeShown = false;
+      _stopWatchingFriend();
+      final initialResort = _hasRecentGpsFix && _currentPosition != null
+          ? _resortIndex?.nearest(_currentPosition!)
+          : null;
+      final initialPosition = _hasRecentGpsFix ? _currentPosition : null;
       setState(() {
-        _isRecording = false;
-        _sessionRecording.stop();
-        _recordingZone = null;
         _recordingResort = null;
-        _sessionStartedAt = null;
+        _recordingZone = null;
+        _sessionStartedAt = startedAt;
+        _recordingRestoredSeconds = 0;
+        _recordingStorageFailed = false;
+        _selectedTab = 1;
+        _isRecording = true;
+        _sessionStopwatch
+          ..reset()
+          ..start();
         _currentSpeedKmh = 0;
-        _isUphill = false;
+        _maxSpeedKmh = 0;
+        _elapsedSeconds = 0;
+        _totalDistanceKm = 0;
+        _verticalDropM = 0;
+        _downhillDistanceKm = 0;
+        _liftsTaken = 0;
         _uphillSegmentMeters = 0;
+        _isUphill = false;
+        _currentTrackPoints
+          ..clear()
+          ..addAll(initialPosition == null ? [] : [initialPosition]);
+        _currentTrackSegments
+          ..clear()
+          ..addAll(
+            initialPosition == null
+                ? []
+                : [
+                    [initialPosition],
+                  ],
+          );
+        _trackRevision++;
+        _sessionRecording.start(startedAt);
       });
-      _refreshAccountAggregates();
+      _recordingWeatherGeneration++;
+      _recordingWeather = null;
+      if (initialResort != null) {
+        _considerRecordingResort(initialResort);
+        _telemetrySelection.followGps(initialResort);
+        _syncTelemetryResort(retryNow: true);
+      }
       _publishLiveMapSnapshot();
-      unawaited(_persistCurrentAccount());
-      if (!_shareLiveLocationEnabled) unawaited(_clearCloudLocation());
+
       unawaited(_ensureLocationTracking());
-      return;
+      _startSessionTimer();
+    } on Object catch (error, stack) {
+      if (_isRecording) {
+        _reportRecordingStorageError(error, stack);
+      } else {
+        debugPrint('Could not start recording: $error\n$stack');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not start local recording.')),
+          );
+        }
+      }
+    } finally {
+      _recordingTransition = false;
+      _recordingTransitionCompletion = null;
+      transition.complete();
     }
+  }
 
-    final startedAt = DateTime.now();
-    _stopWatchingFriend();
-    final initialResort = _hasRecentGpsFix && _currentPosition != null
-        ? _resortIndex?.nearest(_currentPosition!)
-        : null;
-    final initialPosition = _hasRecentGpsFix ? _currentPosition : null;
-    setState(() {
-      _recordingResort = null;
-      _recordingZone = null;
-      _sessionStartedAt = startedAt;
-      _selectedTab = 1;
-      _isRecording = true;
-      _sessionStopwatch
-        ..reset()
-        ..start();
-      _currentSpeedKmh = 0;
-      _maxSpeedKmh = 0;
-      _elapsedSeconds = 0;
-      _totalDistanceKm = 0;
-      _verticalDropM = 0;
-      _downhillDistanceKm = 0;
-      _liftsTaken = 0;
-      _uphillSegmentMeters = 0;
-      _isUphill = false;
-      _currentTrackPoints
-        ..clear()
-        ..addAll(initialPosition == null ? [] : [initialPosition]);
-      _currentTrackSegments
-        ..clear()
-        ..addAll(
-          initialPosition == null
-              ? []
-              : [
-                  [initialPosition],
-                ],
-        );
-      _trackRevision++;
-      _sessionRecording.start(startedAt);
-    });
-    _recordingWeatherGeneration++;
-    _recordingWeather = null;
-    if (initialResort != null) {
-      _considerRecordingResort(initialResort);
-      _telemetrySelection.followGps(initialResort);
-      _syncTelemetryResort(retryNow: true);
-    }
-    _publishLiveMapSnapshot();
-
-    unawaited(_ensureLocationTracking());
+  void _startSessionTimer() {
+    _sessionTimer?.cancel();
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isSessionPaused) return;
       if (_selectedTab == 1) {
@@ -3562,7 +3841,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       } else {
         _advanceSessionClock();
       }
+      if (_elapsedSeconds > 0 && _elapsedSeconds % 10 == 0) {
+        final id = _recordingBufferId;
+        final elapsed = _elapsedSeconds;
+        if (id != null) {
+          _queueRecordingWrite((store) => store.checkpoint(id, elapsed));
+        }
+      }
     });
+  }
+
+  void _warnRecordingNotificationsDisabled() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text(
+          'Notifications are disabled. The recording notification may not appear.',
+        ),
+        duration: const Duration(seconds: 10),
+        action: SnackBarAction(
+          label: 'Settings',
+          onPressed: () => unawaited(_openBackgroundLocationSettings()),
+        ),
+      ),
+    );
   }
 
   Future<void> _enqueueStravaSession(_SkiSession session) async {
@@ -3604,20 +3905,54 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  void _toggleSessionPause() {
-    if (!_isRecording) return;
-    setState(() {
-      if (_isSessionPaused) {
-        _sessionRecording.resume(DateTime.now());
-        _sessionStopwatch.start();
-      } else {
-        _sessionRecording.pause();
-        _sessionStopwatch.stop();
-        _advanceSessionClock();
-        _isUphill = false;
-        _uphillSegmentMeters = 0;
+  Future<void> _toggleSessionPause() async {
+    if (!_isRecording || _recordingTransition) return;
+    _recordingTransition = true;
+    final transition = Completer<void>();
+    _recordingTransitionCompletion = transition;
+    try {
+      if (_isSessionPaused && _recordingStorageFailed) {
+        await _recordingWrites;
+        final store = _recordingStore;
+        final id = _recordingBufferId;
+        if (store == null || id == null) {
+          throw StateError('Recording storage is unavailable.');
+        }
+        await store.savePoints(
+          id,
+          _sessionRecording.snapshot(),
+          _elapsedSeconds,
+        );
+        _recordingStorageFailed = false;
       }
-    });
+      if (!mounted) return;
+      setState(() {
+        if (_isSessionPaused) {
+          _sessionRecording.resume(DateTime.now());
+          _sessionStopwatch.start();
+          _startSessionTimer();
+        } else {
+          _sessionRecording.pause();
+          _sessionStopwatch.stop();
+          _advanceSessionClock();
+          _isUphill = false;
+          _uphillSegmentMeters = 0;
+        }
+      });
+      if (_isSessionPaused) {
+        final id = _recordingBufferId;
+        final elapsed = _elapsedSeconds;
+        if (id != null) {
+          _queueRecordingWrite((store) => store.checkpoint(id, elapsed));
+        }
+      }
+    } on Object catch (error, stack) {
+      _reportRecordingStorageError(error, stack);
+    } finally {
+      _recordingTransition = false;
+      _recordingTransitionCompletion = null;
+      transition.complete();
+    }
   }
 
   Future<void> _setLiveLocationSharingEnabled(bool enabled) async {
@@ -3842,7 +4177,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _advanceSessionClock() {
-    _elapsedSeconds = _sessionStopwatch.elapsed.inSeconds;
+    _elapsedSeconds =
+        _recordingRestoredSeconds + _sessionStopwatch.elapsed.inSeconds;
   }
 
   Future<void> _fetchRecordingWeather(_SkiZone zone, int generation) async {
@@ -3899,21 +4235,25 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
 
-    final highAccuracy = _isRecording || _selectedZone.id == 'bucharest_test';
+    final profile = locationStreamProfile(
+      recording: _isRecording,
+      highAccuracyWhenIdle: _selectedZone.id == 'bucharest_test',
+    );
     final shouldRequestBackgroundPermission =
         defaultTargetPlatform == TargetPlatform.android &&
         _shareLiveLocationEnabled &&
         !_hasBackgroundLocationPermission &&
         !_backgroundLocationPermissionPrompted;
     if (_locationRequestStarted &&
-        _locationRequestHighAccuracy == highAccuracy &&
+        _locationRequestProfile == profile &&
         !shouldRequestBackgroundPermission) {
       return;
     }
 
+    _locationRetryTimer?.cancel();
     final generation = ++_locationRequestGeneration;
     _locationRequestStarted = true;
-    _locationRequestHighAccuracy = highAccuracy;
+    _locationRequestProfile = profile;
 
     final previousSubscription = _positionSubscription;
     _positionSubscription = null;
@@ -3927,9 +4267,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (!mounted || generation != _locationRequestGeneration) return;
       if (!serviceEnabled) {
         _locationRequestStarted = false;
-        _locationRequestHighAccuracy = null;
+        _locationRequestProfile = null;
         _updateLocationState(() => _locationStatus = 'GPS unavailable');
         debugPrint('Location setup stopped: device location services are off.');
+        _scheduleLocationRetry();
         return;
       }
 
@@ -3963,11 +4304,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
 
       if (permission == LocationPermission.denied ||
-          permission == LocationPermission.deniedForever) {
+          permission == LocationPermission.deniedForever ||
+          permission == LocationPermission.unableToDetermine) {
         _locationRequestStarted = false;
-        _locationRequestHighAccuracy = null;
+        _locationRequestProfile = null;
         _updateLocationState(
-          () => _locationStatus = permission == LocationPermission.deniedForever
+          () => _locationStatus =
+              permission == LocationPermission.deniedForever ||
+                  permission == LocationPermission.unableToDetermine
               ? 'GPS permission required'
               : 'GPS permission denied',
         );
@@ -3975,22 +4319,52 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         return;
       }
 
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          _isRecording &&
+          permission == LocationPermission.whileInUse &&
+          !_recordingBackgroundNoticeShown) {
+        _recordingBackgroundNoticeShown = true;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              'For background location access, choose "Allow all the time" in Android settings.',
+            ),
+            duration: const Duration(seconds: 12),
+            action: SnackBarAction(
+              label: 'Settings',
+              onPressed: () => unawaited(_openBackgroundLocationSettings()),
+            ),
+          ),
+        );
+      }
+
       _updateLocationState(() {
         _locationStatus = 'GPS WAIT';
       });
       _positionSubscription =
           Geolocator.getPositionStream(
-            locationSettings: _locationSettings(highAccuracy: highAccuracy),
+            locationSettings: _locationSettings(
+              highAccuracy: profile.highAccuracy,
+            ),
           ).listen(
             (position) {
               if (generation == _locationRequestGeneration &&
                   _shouldTrackLocation) {
+                _locationRetryAttempt = 0;
                 _handlePosition(position);
               }
             },
             onError: (Object error) {
               if (generation == _locationRequestGeneration) {
                 _handleLocationStreamError(error);
+              }
+            },
+            onDone: () {
+              if (generation == _locationRequestGeneration &&
+                  _shouldTrackLocation) {
+                _handleLocationStreamError(
+                  StateError('Location stream ended unexpectedly.'),
+                );
               }
             },
           );
@@ -4002,9 +4376,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     } catch (error) {
       if (!mounted || generation != _locationRequestGeneration) return;
       _locationRequestStarted = false;
-      _locationRequestHighAccuracy = null;
+      _locationRequestProfile = null;
       debugPrint('Location setup failed: $error');
       _updateLocationState(() => _locationStatus = 'GPS unavailable');
+      _scheduleLocationRetry();
     }
   }
 
@@ -4071,7 +4446,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void _stopLocationTracking() {
     _locationRequestGeneration++;
     _locationRequestStarted = false;
-    _locationRequestHighAccuracy = null;
+    _locationRequestProfile = null;
+    _locationRetryTimer?.cancel();
+    _locationRetryAttempt = 0;
     _gpsFallbackTimer?.cancel();
     final subscription = _positionSubscription;
     _positionSubscription = null;
@@ -4127,7 +4504,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         recordSample: recordSample,
       );
       if (resumeAnchor) {
-        _sessionRecording.record(
+        _recordPosition(
           isRecording: true,
           position: position,
           altitudeM: altitudeM,
@@ -4149,7 +4526,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         assessment.startsNewSegment ||
         assessment.movementMeters > 0 ||
         resumeAnchor) {
-      _sessionRecording.record(
+      _recordPosition(
         isRecording: recordSample,
         position: position,
         altitudeM: altitudeM,
@@ -4158,18 +4535,50 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
+  void _recordPosition({
+    required bool isRecording,
+    required Position position,
+    required double? altitudeM,
+    required double speedKmh,
+  }) {
+    final point = _sessionRecording.record(
+      isRecording: isRecording,
+      position: position,
+      altitudeM: altitudeM,
+      speedKmh: speedKmh,
+    );
+    final id = _recordingBufferId;
+    if (point != null && id != null) {
+      final elapsed =
+          _recordingRestoredSeconds + _sessionStopwatch.elapsed.inSeconds;
+      _queueRecordingWrite((store) => store.append(id, point, elapsed));
+    }
+  }
+
   void _handleLocationStreamError(Object error) {
     final subscription = _positionSubscription;
     _positionSubscription = null;
     if (subscription != null) unawaited(subscription.cancel());
     _locationRequestStarted = false;
-    _locationRequestHighAccuracy = null;
+    _locationRequestProfile = null;
     _gpsFallbackTimer?.cancel();
     debugPrint('Location stream failed: $error');
     _updateLocationState(() {
       _hasRealGpsFix = false;
       _locationStatus = 'GPS unavailable';
     });
+    _scheduleLocationRetry();
+  }
+
+  void _scheduleLocationRetry() {
+    if (_isRecording && mounted) {
+      final delay = locationRetryDelay(_locationRetryAttempt);
+      _locationRetryAttempt = math.min(_locationRetryAttempt + 1, 4);
+      _locationRetryTimer?.cancel();
+      _locationRetryTimer = Timer(delay, () {
+        if (mounted && _isRecording) unawaited(_ensureLocationTracking());
+      });
+    }
   }
 
   void _retryLiveGps() {
@@ -4308,7 +4717,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _explicitSignOutInProgress = true;
       debugPrint('Explicit sign-out requested from the account UI.');
       await _accountLoadFuture;
-      if (_isRecording) _toggleRecording();
+      if (_isRecording) {
+        await _toggleRecording();
+        if (_isRecording) {
+          throw StateError('The recording could not be saved locally.');
+        }
+      }
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
       _stopWatchingFriend();
@@ -4320,6 +4734,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         'signedIn=${FirebaseAuth.instance.currentUser != null}.',
       );
       await GoogleAuthService.signOut();
+    } on StateError catch (error) {
+      debugPrint('Sign out failed: $error');
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.message)));
+      }
     } on FirebaseAuthException catch (error) {
       debugPrint('Sign out failed (${error.code}): ${error.message}');
       if (mounted) {
@@ -4431,48 +4851,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               onTap: _accountDeletionInProgress || _accountDeletionBusy
                   ? null
                   : _showMyAccount,
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        AnimatedBuilder(
-          animation: _strava,
-          builder: (context, _) => Card(
-            child: Column(
-              children: [
-                ListTile(
-                  title: const Text('Strava'),
-                  subtitle: Text(
-                    _strava.error ??
-                        (_strava.tokens == null
-                            ? 'Not connected'
-                            : '${_strava.tokens!.athleteName} · ${_strava.tokens!.athleteId}'),
-                  ),
-                  trailing: TextButton(
-                    onPressed: !_strava.initialized
-                        ? null
-                        : () => unawaited(
-                            _runStravaAction(
-                              _strava.tokens == null
-                                  ? _strava.connect
-                                  : _strava.disconnect,
-                            ),
-                          ),
-                    child: Text(
-                      _strava.tokens == null ? 'Connect' : 'Disconnect',
-                    ),
-                  ),
-                ),
-                SwitchListTile(
-                  title: const Text('Auto-upload after activity'),
-                  value: _strava.autoUpload,
-                  onChanged: _strava.tokens == null
-                      ? null
-                      : (value) => unawaited(
-                          _runStravaAction(() => _strava.setAutoUpload(value)),
-                        ),
-                ),
-              ],
             ),
           ),
         ),
@@ -4688,6 +5066,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _liveLocationHeartbeatTimer?.cancel();
       _stopWatchingFriend();
       _stopLocationTracking();
+      await _recordingBufferReady;
+      if (_supportsRecordingBuffer && _recordingStore == null) {
+        throw StateError('Local recording storage is unavailable.');
+      }
+      await _recordingWrites;
+      await _recordingStore?.clearAccount(_activeAccountKey);
       await _stravaInitialization;
       await _strava.clearAccountData();
       await _watchWriteQueue;
@@ -4759,6 +5143,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     unawaited(_authStateSubscription?.cancel());
     _sessionTimer?.cancel();
     _sessionStopwatch.stop();
+    final recordingStore = _recordingStore;
+    if (recordingStore != null) {
+      final transition =
+          _recordingTransitionCompletion?.future ?? Future<void>.value();
+      unawaited(
+        transition
+            .then((_) => _recordingWrites)
+            .then((_) => recordingStore.close())
+            .catchError((Object error, StackTrace stack) {
+              debugPrint('Could not close recording storage: $error\n$stack');
+            }),
+      );
+    }
     _homeWeatherTimer?.cancel();
     _batteryTimer?.cancel();
     unawaited(_batterySubscription?.cancel());
@@ -4825,6 +5222,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      enableDrag: false,
       backgroundColor: Colors.transparent,
       builder: (context) => _SessionDetailSheet(
         session: session,
@@ -4836,10 +5234,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _deleteSession(_SkiSession session) async {
     try {
+      await _recordingBufferReady;
+      if (_supportsRecordingBuffer && _recordingStore == null) {
+        throw StateError('Local recording storage is unavailable.');
+      }
       await _stravaInitialization;
       await _strava.discardSession(
         session.completedAt.toUtc().microsecondsSinceEpoch.toString(),
       );
+      final startedAt = session.startedAt;
+      if (startedAt != null) {
+        await _recordingStore?.delete(
+          startedAt.toUtc().microsecondsSinceEpoch.toString(),
+          _activeAccountKey,
+        );
+      }
     } on StateError catch (error) {
       _reportStravaActionError('Could not delete session', error);
       return;
@@ -5122,43 +5531,48 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _showMyAccount() {
-    Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: const Duration(milliseconds: 200),
-        reverseTransitionDuration: const Duration(milliseconds: 200),
-        pageBuilder: (context, _, _) => _MyAccountScreen(
-          user: widget.user,
-          profile: _AccountProfile(
-            username: _profileUsername,
-            avatarIndex: _profileAvatarIndex,
-            photoBytes: _profilePhotoBytes,
-            birthDate: _profileBirthDate,
-          ),
-          cloudSyncStatus: _cloudSyncStatusNotifier,
-          onEditProfile: _editAccountProfile,
-          onCheckForUpdates: () => _checkForUpdates(manual: true),
-          updateController: _updateController,
-          onSignOut: _signOut,
-          qualifyingActivities: _qualifyingActivityCount,
-        ),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-            FadeTransition(
-              opacity: animation,
-              child: SlideTransition(
-                position:
-                    Tween<Offset>(
-                      begin: const Offset(0.035, 0),
-                      end: Offset.zero,
-                    ).animate(
-                      CurvedAnimation(
-                        parent: animation,
-                        curve: Curves.easeOutCubic,
-                      ),
-                    ),
-                child: child,
-              ),
-            ),
+    Widget buildAccount(BuildContext context) => _MyAccountScreen(
+      user: widget.user,
+      profile: _AccountProfile(
+        username: _profileUsername,
+        avatarIndex: _profileAvatarIndex,
+        photoBytes: _profilePhotoBytes,
+        birthDate: _profileBirthDate,
       ),
+      cloudSyncStatus: _cloudSyncStatusNotifier,
+      strava: _strava,
+      onEditProfile: _editAccountProfile,
+      onCheckForUpdates: () => _checkForUpdates(manual: true),
+      updateController: _updateController,
+      onSignOut: _signOut,
+      qualifyingActivities: _qualifyingActivityCount,
+    );
+    Navigator.of(context).push(
+      Theme.of(context).platform == TargetPlatform.android
+          ? MaterialPageRoute<void>(builder: buildAccount)
+          : PageRouteBuilder<void>(
+              transitionDuration: const Duration(milliseconds: 200),
+              reverseTransitionDuration: const Duration(milliseconds: 200),
+              pageBuilder: (context, _, _) => buildAccount(context),
+              transitionsBuilder:
+                  (context, animation, secondaryAnimation, child) =>
+                      FadeTransition(
+                        opacity: animation,
+                        child: SlideTransition(
+                          position:
+                              Tween<Offset>(
+                                begin: const Offset(0.035, 0),
+                                end: Offset.zero,
+                              ).animate(
+                                CurvedAnimation(
+                                  parent: animation,
+                                  curve: Curves.easeOutCubic,
+                                ),
+                              ),
+                          child: child,
+                        ),
+                      ),
+              ),
     );
   }
 
@@ -7356,6 +7770,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         dateLabel: _formatSessionDate(session.completedAt),
                         durationLabel: _formatDuration(session.durationSeconds),
                         distanceKm: session.totalDistanceKm,
+                        simplifiedRouteSegments:
+                            session.simplifiedRouteSegments,
                         downhillDistanceKm: session.downhillDistanceKm,
                         verticalDropM: session.verticalDropM,
                         averageSpeedKmh: session.averageSpeedKmh,
@@ -8500,6 +8916,7 @@ class _MyAccountScreen extends StatefulWidget {
   final User user;
   final _AccountProfile profile;
   final ValueListenable<_CloudSyncStatus> cloudSyncStatus;
+  final StravaService strava;
   final Future<_AccountProfile> Function() onEditProfile;
   final Future<void> Function() onCheckForUpdates;
   final GitHubUpdateController updateController;
@@ -8510,6 +8927,7 @@ class _MyAccountScreen extends StatefulWidget {
     required this.user,
     required this.profile,
     required this.cloudSyncStatus,
+    required this.strava,
     required this.onEditProfile,
     required this.onCheckForUpdates,
     required this.updateController,
@@ -8770,6 +9188,8 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
                     ],
                   ),
                 ),
+                const SizedBox(height: 14),
+                StravaAccountCard(service: widget.strava),
                 const SizedBox(height: 14),
                 RepaintBoundary(
                   child: ValueListenableBuilder<_CloudSyncStatus>(

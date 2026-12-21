@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/widgets/telemetry_dashboard.dart';
+import 'package:flutter_application_ski/widgets/scroll_edge_fade.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
 
 import 'helpers/space_test_fonts.dart';
@@ -26,6 +27,7 @@ void main() {
           await tester.pumpWidget(
             MaterialApp(
               theme: buildSpaceTheme(),
+              scrollBehavior: const EdgeFadeScrollBehavior(),
               home: Scaffold(
                 extendBody: true,
                 bottomNavigationBar: const SafeArea(
@@ -112,7 +114,9 @@ void main() {
           }
 
           void expectSheetStartsAtHandle() {
-            final sheetTop = tester.getTopLeft(find.byType(ShaderMask)).dy;
+            final sheetTop = tester.getTopLeft(
+              find.byKey(const ValueKey('telemetry-stats-sheet')),
+            ).dy;
             final handleTop = tester
                 .getTopLeft(
                   find.byKey(const ValueKey('telemetry-sheet-handle')),
@@ -123,10 +127,30 @@ void main() {
           }
 
           expectAboveNavigation('Start Session');
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('telemetry-stats-sheet')),
+              matching: find.byType(ScrollEdgeFade),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.ancestor(
+              of: find.widgetWithText(FilledButton, 'Start Session'),
+              matching: find.byType(ScrollEdgeFade),
+            ),
+            findsNothing,
+          );
           expectCompact('Start Session');
           expectSheetStartsAtHandle();
           await tester.tapAt(
-            Offset(5, tester.getTopLeft(find.byType(ShaderMask)).dy - 5),
+            Offset(
+              5,
+              tester.getTopLeft(
+                    find.byKey(const ValueKey('telemetry-stats-sheet')),
+                  ).dy -
+                  5,
+            ),
           );
           await tester.pumpAndSettle();
           expect(mapTaps, 1);
@@ -196,7 +220,9 @@ void main() {
           ),
         ),
       );
-      final sheet = tester.getRect(find.byType(ShaderMask));
+      final sheet = tester.getRect(
+        find.byKey(const ValueKey('telemetry-stats-sheet')),
+      );
       final handle = tester.getRect(
         find.byKey(const ValueKey('telemetry-sheet-handle')),
       );

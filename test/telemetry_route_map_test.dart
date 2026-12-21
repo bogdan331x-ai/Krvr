@@ -497,7 +497,7 @@ void main() {
     );
     expect(platform.terrain, {
       'source': 'krvr-mapbox-terrain-dem',
-      'exaggeration': 1.8,
+      'exaggeration': 0.8,
     });
     expect(platform.atmosphere, isNotNull);
     update(() {
@@ -591,7 +591,7 @@ void main() {
       firstMap.key,
     );
     expect(platform.sourceAdds, sourceAdds);
-    expect(platform.terrain?['exaggeration'], 1.8);
+    expect(platform.terrain?['exaggeration'], 0.8);
     expect(mapPlatform.cameraUpdates.last.pitch, 60);
     final delayedTerrain = Completer<void>();
     platform.nextTerrainDelay = delayedTerrain;
@@ -601,7 +601,7 @@ void main() {
     await tester.pump();
     delayedTerrain.complete();
     await tester.pumpAndSettle();
-    expect(platform.terrain?['exaggeration'], 1.8);
+    expect(platform.terrain?['exaggeration'], 0.8);
     expect(mapPlatform.cameraUpdates.last.pitch, 60);
     expect(
       tester.widget<mapbox.MapWidget>(find.byType(mapbox.MapWidget)).key,

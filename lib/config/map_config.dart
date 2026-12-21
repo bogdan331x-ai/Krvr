@@ -4,7 +4,7 @@ import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 
 abstract final class MapConfig {
   static const _defaultMonochromeStyleUrl =
-      'mapbox://styles/bogdan331x/cgczzivevrpdbztgldg8vghxb';
+      'mapbox://styles/mapbox/outdoors-v12';
   static const _configuredMonochromeStyleUrl = String.fromEnvironment(
     'MAPBOX_STYLE_MONOCHROME',
   );

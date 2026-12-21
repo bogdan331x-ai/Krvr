@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
 import 'package:flutter_application_ski/widgets/accent_reflection.dart';
@@ -12,40 +13,213 @@ import 'helpers/space_test_fonts.dart';
 void main() {
   setUpAll(loadSpaceTestFonts);
 
-  testWidgets('application theme provides the bundled font to text and buttons', (
+  testWidgets('Android edge swipe follows the drag and can be canceled', (
     tester,
   ) async {
+    var mapDrags = 0;
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildSpaceTheme(),
+        theme: buildSpaceTheme().copyWith(platform: TargetPlatform.android),
         home: Scaffold(
-          body: Column(
-            children: [
-              const Text('Mountain conditions'),
-              FilledButton(onPressed: () {}, child: const Text('Start')),
-            ],
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragUpdate: (_) => mapDrags++,
+            child: Builder(
+              builder: (context) => Center(
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const Scaffold(
+                        key: ValueKey('details'),
+                        body: Center(child: Text('Details')),
+                      ),
+                    ),
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
           ),
         ),
       ),
     );
-    final style = tester
-        .widget<DefaultTextStyle>(
-          find.ancestor(
-            of: find.text('Mountain conditions'),
-            matching: find.byType(DefaultTextStyle),
-          ).first,
-        )
-        .style;
-    expect(style.fontFamily, spaceFontFamily);
-    expect(style.fontWeight, FontWeight.w600);
-    final button = tester.widget<FilledButton>(find.byType(FilledButton));
-    final context = tester.element(find.byType(FilledButton));
+    await tester.dragFrom(const Offset(1, 300), const Offset(150, 0));
+    expect(mapDrags, greaterThan(0));
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    final gesture = await tester.startGesture(const Offset(1, 300));
+    await gesture.moveTo(const Offset(50, 300));
+    await gesture.moveTo(const Offset(250, 300));
+    await tester.pump();
     expect(
-      button.style?.backgroundColor?.resolve({}) ??
-          Theme.of(context).colorScheme.primary,
-      SpacePalette.orange,
+      tester.getTopLeft(find.byKey(const ValueKey('details'))).dx,
+      greaterThan(100),
     );
+    await gesture.moveTo(const Offset(1, 300));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsOneWidget);
+
+    await tester.dragFrom(const Offset(1, 300), const Offset(600, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsNothing);
+    expect(find.text('Open'), findsOneWidget);
   });
+
+  testWidgets('Android predictive back tracks progress, cancellation and pop', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme().copyWith(platform: TargetPlatform.android),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(
+                  key: ValueKey('predictive-details'),
+                  body: Center(child: Text('Details')),
+                ),
+              ),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    Future<void> sendGesture(String method, [double? progress]) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'flutter/backgesture',
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall(
+            method,
+            progress == null
+                ? null
+                : {
+                    'touchOffset': <double>[100, 300],
+                    'progress': progress,
+                    'swipeEdge': 0,
+                  },
+          ),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await sendGesture('startBackGesture', 0);
+    await sendGesture('updateBackGestureProgress', 0.4);
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey('predictive-details'))).dx,
+      closeTo(320, 1),
+    );
+    await sendGesture('cancelBackGesture');
+    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsOneWidget);
+
+    await sendGesture('startBackGesture', 0);
+    await sendGesture('updateBackGestureProgress', 0.6);
+    await sendGesture('commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsNothing);
+    expect(find.text('Open'), findsOneWidget);
+  });
+
+  testWidgets('Android back gestures respect PopScope', (tester) async {
+    var pageDrags = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme().copyWith(platform: TargetPlatform.android),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => PopScope(
+                  canPop: false,
+                  child: Scaffold(
+                    body: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onHorizontalDragUpdate: (_) => pageDrags++,
+                      child: const Center(child: Text('Protected')),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    await tester.dragFrom(const Offset(1, 300), const Offset(400, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Protected'), findsOneWidget);
+    expect(pageDrags, greaterThan(0));
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'flutter/backgesture',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('startBackGesture', {
+          'touchOffset': <double>[5, 300],
+          'progress': 0.0,
+          'swipeEdge': 0,
+        }),
+      ),
+      (_) {},
+    );
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'flutter/backgesture',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('commitBackGesture'),
+      ),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Protected'), findsOneWidget);
+  });
+
+  testWidgets(
+    'application theme provides the bundled font to text and buttons',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildSpaceTheme(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                const Text('Mountain conditions'),
+                FilledButton(onPressed: () {}, child: const Text('Start')),
+              ],
+            ),
+          ),
+        ),
+      );
+      final style = tester
+          .widget<DefaultTextStyle>(
+            find
+                .ancestor(
+                  of: find.text('Mountain conditions'),
+                  matching: find.byType(DefaultTextStyle),
+                )
+                .first,
+          )
+          .style;
+      expect(style.fontFamily, spaceFontFamily);
+      expect(style.fontWeight, FontWeight.w600);
+      final button = tester.widget<FilledButton>(find.byType(FilledButton));
+      final context = tester.element(find.byType(FilledButton));
+      expect(
+        button.style?.backgroundColor?.resolve({}) ??
+            Theme.of(context).colorScheme.primary,
+        SpacePalette.orange,
+      );
+    },
+  );
 
   testWidgets('home submenu stays compact and selects each section', (
     tester,

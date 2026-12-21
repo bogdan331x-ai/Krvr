@@ -11,7 +11,7 @@ void main() {
     expect(
       MapConfig.monochromeStyleUrl,
       override.isEmpty
-          ? 'mapbox://styles/bogdan331x/cgczzivevrpdbztgldg8vghxb'
+          ? 'mapbox://styles/mapbox/outdoors-v12'
           : override,
     );
   });

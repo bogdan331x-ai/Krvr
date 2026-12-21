@@ -24,6 +24,6 @@ maplibre.TerrainProperties? skiMapTerrain(
   if (!enabled) return null;
   return maplibre.TerrainProperties(
     source: source,
-    exaggeration: mode == MapMode.light ? 1.3 : 1.15,
+    exaggeration: 0.8,
   );
 }
