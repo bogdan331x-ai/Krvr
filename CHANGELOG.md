@@ -1,3 +1,12 @@
+# Krvr 0.3.4+36
+
+- Live Share pornește și se oprește automat cu sesiunea; pinurile compacte
+  permit urmărirea unui prieten cu camera hărții.
+- Traseele GPS sunt afișate separat pentru fiecare coborâre.
+- Recordurile personale de viteză peste 50 km/h au un ecran festiv.
+- Tipografie actualizată pentru logo și titluri; titlul de bun venit este centrat.
+- Îmbunătățiri pentru clasamentul prietenilor și configurarea Mapbox.
+
 # Krvr 0.3.3+35
 
 - Iconița Krvr actualizată pe platformele aplicației.
