@@ -21,6 +21,30 @@ Duration locationRetryDelay(int failures) => Duration(
   },
 );
 
+bool isNewTopSpeedRecord({
+  required double sessionMaxSpeedKmh,
+  required double previousPersonalRecordSpeedKmh,
+}) =>
+    sessionMaxSpeedKmh.isFinite &&
+    previousPersonalRecordSpeedKmh.isFinite &&
+    sessionMaxSpeedKmh > 50.0 &&
+    sessionMaxSpeedKmh > previousPersonalRecordSpeedKmh;
+
+double previousMaxSpeedForSession({
+  required double loadedRecordSpeedKmh,
+  required DateTime completedAt,
+  required Iterable<({DateTime completedAt, double maxSpeedKmh})> sessions,
+}) {
+  var previousSpeedKmh = loadedRecordSpeedKmh;
+  for (final session in sessions) {
+    if (session.completedAt.isBefore(completedAt) &&
+        session.maxSpeedKmh > previousSpeedKmh) {
+      previousSpeedKmh = session.maxSpeedKmh;
+    }
+  }
+  return previousSpeedKmh;
+}
+
 class SessionRecordingService {
   final List<HistoryPoint> _points = [];
   DateTime? _startedAt;
@@ -69,6 +93,7 @@ class SessionRecordingService {
     required Position position,
     required double? altitudeM,
     required double speedKmh,
+    bool startsNewSegment = false,
   }) {
     final startedAt = _startedAt;
     if (!isRecording ||
@@ -96,7 +121,7 @@ class SessionRecordingService {
       time: position.timestamp,
       altitude: altitudeM,
       speed: speedKmh,
-      startsNewSegment: _resumeAnchorPending,
+      startsNewSegment: _resumeAnchorPending || startsNewSegment,
     );
     _points.add(point);
     _resumeAnchorPending = false;

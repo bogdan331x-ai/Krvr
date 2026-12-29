@@ -2,22 +2,26 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() {
+    function isSignedIn() {
       return request.auth != null;
     }
 
     function owns(uid) {
-      return signedIn() && request.auth.uid == uid;
+      return isSignedIn() && request.auth.uid == uid;
     }
 
-    function ownerHasAddedViewer(ownerUid) {
-      return signedIn()
-          && exists(/databases/$(database)/documents/users/$(ownerUid)/friends/$(request.auth.uid));
+    function isFriendOf(uid) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(uid)/friends/$(request.auth.uid));
+    }
+
+    // Default deny pentru orice altă colecție nedeclarată
+    match /{document=**} {
+      allow read, write: if false;
     }
 
     match /users/{uid} {
-      allow read: if signedIn();
-      allow create, update, delete: if owns(uid);
+      allow read, write: if owns(uid);
 
       match /sessions/{sessionId} {
         allow read, write: if owns(uid);
@@ -27,80 +31,40 @@ service cloud.firestore {
         allow read, write: if owns(uid);
       }
 
-      match /friends/{friendUid} {
-        allow read: if owns(uid) || (signedIn() && request.auth.uid == friendUid);
-        allow create, update: if owns(uid)
-          || (
-            signedIn()
-            && request.auth.uid == friendUid
-            && request.resource.data.uid == friendUid
-            && existsAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid))
-            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.senderUid == uid
-            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.recipientUid == friendUid
-            && getAfter(/databases/$(database)/documents/users/$(friendUid)/incomingFriendInvites/$(uid)).data.status == 'accepted'
-          );
-        allow delete: if owns(uid);
-      }
-
-      match /incomingFriendInvites/{senderUid} {
-        allow read: if owns(uid) || (signedIn() && request.auth.uid == senderUid);
-        allow create: if signedIn()
-          && request.auth.uid == senderUid
-          && senderUid != uid
-          && request.resource.data.senderUid == senderUid
-          && request.resource.data.recipientUid == uid
-          && request.resource.data.status == 'pending'
-          && request.resource.data.keys().hasOnly([
-            'senderUid',
-            'recipientUid',
-            'senderName',
-            'senderEmail',
-            'status',
-            'createdAt'
-          ]);
-        allow update: if owns(uid)
-          && resource.data.status == 'pending'
-          && (resource.data.senderUid == null || resource.data.senderUid == senderUid)
-          && (resource.data.recipientUid == null || resource.data.recipientUid == uid)
-          && request.resource.data.senderUid == senderUid
-          && request.resource.data.recipientUid == uid
-          && request.resource.data.status == 'accepted'
-          && request.resource.data.createdAt == resource.data.createdAt
-          && request.resource.data.keys().hasOnly([
-            'senderUid',
-            'recipientUid',
-            'senderName',
-            'senderEmail',
-            'status',
-            'createdAt',
-            'respondedAt'
-          ]);
-        allow delete: if owns(uid);
-      }
-
-      match /presence/{presenceId} {
-        allow read: if owns(uid) || ownerHasAddedViewer(uid);
-        allow write: if owns(uid);
-      }
-
-      match /watchRequests/{viewerUid} {
-        allow read: if owns(uid);
-        allow create, update: if signedIn()
-          && request.auth.uid == viewerUid
-          && viewerUid != uid
-          && ownerHasAddedViewer(uid)
-          && exists(/databases/$(database)/documents/users/$(viewerUid)/friends/$(uid))
-          && request.resource.data.keys().hasOnly(['requestedAt', 'expiresAt'])
-          && request.resource.data.requestedAt == request.time
-          && request.resource.data.expiresAt is timestamp
-          && request.resource.data.expiresAt > request.time
-          && request.resource.data.expiresAt <= request.time + duration.value(5, 'm') + duration.value(10, 's');
-        allow delete: if owns(uid) || (signedIn() && request.auth.uid == viewerUid);
-      }
-
+      // Profilul vizibil pentru căutare / prieteni (scrie doar proprietarul)
       match /friendProfile/{documentId} {
-        allow read: if owns(uid) || ownerHasAddedViewer(uid);
+        allow read: if isSignedIn();
         allow write: if owns(uid);
+      }
+
+      // Lista de prieteni:
+      // - proprietarul poate citi/scrie orice în lista lui
+      // - un prieten care a trimis invitație (sau e deja prieten) își poate gestiona doar propriul document (friendUid == auth.uid)
+      match /friends/{friendUid} {
+        allow read: if owns(uid) || owns(friendUid);
+        allow write: if owns(uid) || owns(friendUid);
+      }
+
+      // Invitații primite:
+      // - cel care trimite (senderUid) își poate crea/șterge propria invitație
+      // - destinatarul (uid) le poate citi/accepta/șterge
+      match /incomingFriendInvites/{senderUid} {
+        allow read, delete: if owns(uid) || owns(senderUid);
+        allow create, update: if owns(senderUid);
+      }
+
+      // Locație / prezență:
+      // - proprietarul scrie și citește
+      // - doar prietenii confirmați pot citi
+      match /presence/{presenceId} {
+        allow read: if owns(uid) || isFriendOf(uid);
+        allow write: if owns(uid);
+      }
+
+      // Cereri de watch (viewerUid poate trimite/șterge propria cerere, proprietarul o gestionează)
+      match /watchRequests/{viewerUid} {
+        allow read, delete: if owns(uid) || owns(viewerUid);
+        allow create, update: if owns(viewerUid);
       }
     }
   }

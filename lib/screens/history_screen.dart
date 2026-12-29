@@ -375,7 +375,12 @@ class _HistoryDetailState extends State<_HistoryDetail> {
     return Scaffold(
       backgroundColor: const Color(0xFF090D16),
       appBar: AppBar(
-        title: Text(session.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: Text(
+          session.name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontFamily: krvrDisplayFontFamily),
+        ),
         actions: [
           PopupMenuButton<String>(
             tooltip: 'Activity options',
@@ -827,6 +832,7 @@ class _ShareActivityDialogState extends State<_ShareActivityDialog> {
                         fontSize: 22,
                         fontWeight: FontWeight.w900,
                         letterSpacing: 2,
+                        fontFamily: krvrDisplayFontFamily,
                       ),
                     ),
                     const SizedBox(height: 12),

@@ -110,21 +110,26 @@ Map<String, dynamic> telemetryPisteLabelGeoJson(
         },
 ]);
 
-Map<String, dynamic> telemetryTrackGeoJson(List<List<LatLng>> segments) =>
-    _collection([
-      for (final segment in segments)
-        if (segment.length >= 2)
-          {
-            'type': 'Feature',
-            'properties': <String, dynamic>{},
-            'geometry': {
-              'type': 'LineString',
-              'coordinates': [
-                for (final point in segment) [point.longitude, point.latitude],
-              ],
-            },
-          },
-    ]);
+double _trackOpacity(int index, int count) =>
+    count == 1 ? 0.95 : 0.55 + 0.4 * index / (count - 1);
+
+Map<String, dynamic> telemetryTrackGeoJson(List<List<LatLng>> segments) {
+  final drawable = segments.where((segment) => segment.length >= 2).toList();
+  return _collection([
+    for (var index = 0; index < drawable.length; index++)
+      {
+        'type': 'Feature',
+        'properties': {'opacity': _trackOpacity(index, drawable.length)},
+        'geometry': {
+          'type': 'LineString',
+          'coordinates': [
+            for (final point in drawable[index])
+              [point.longitude, point.latitude],
+          ],
+        },
+      },
+  ]);
+}
 
 Map<String, dynamic> telemetryPositionGeoJson(LatLng? position) => _collection([
   if (position != null)
@@ -359,9 +364,13 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       }
     }
 
-    Future<void> addSource(String id, Map<String, dynamic> data) async {
+    Future<void> addSource(
+      String id,
+      Map<String, dynamic> data, {
+      Map<String, Object> options = const {},
+    }) async {
       checkStyle();
-      await upsertMapboxGeoJsonSource(controller, id, data);
+      await upsertMapboxGeoJsonSource(controller, id, data, options: options);
       checkStyle();
     }
 
@@ -437,6 +446,7 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
       await addSource(
         'telemetry-track',
         telemetryTrackGeoJson(widget.trackSegments),
+        options: const {'tolerance': 0, 'maxzoom': 22},
       );
       await addSource(
         'telemetry-position',
@@ -505,17 +515,14 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
         minzoom: 12.5,
       );
       await addLayer(
-        'telemetry-track-outline',
-        'line',
-        'telemetry-track',
-        {'line-color': '#101629', 'line-width': 9, 'line-opacity': 0.67},
-        layout: const {'line-cap': 'round', 'line-join': 'round'},
-      );
-      await addLayer(
         'telemetry-track-line',
         'line',
         'telemetry-track',
-        {'line-color': '#FF7A1A', 'line-width': 5},
+        {
+          'line-color': '#FF7A1A',
+          'line-width': 1.6,
+          'line-opacity': ['get', 'opacity'],
+        },
         layout: const {'line-cap': 'round', 'line-join': 'round'},
       );
       await addLayer(
@@ -826,6 +833,9 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
 
   Widget _buildFallback() {
     final initial = _initialViewport.center!.coordinates;
+    final trackSegments = widget.trackSegments
+        .where((segment) => segment.length >= 2)
+        .toList();
     return Stack(
       children: [
         fallback.FlutterMap(
@@ -875,20 +885,21 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
                                 ),
                               ),
                       ),
-                for (final segment in widget.trackSegments)
-                  if (segment.length >= 2)
-                    fallback.Polyline(
-                      points: segment,
-                      strokeWidth: 9,
-                      color: const Color(0xAB101629),
+              ],
+            ),
+            fallback.PolylineLayer(
+              simplificationTolerance: 0,
+              polylines: [
+                for (var index = 0; index < trackSegments.length; index++)
+                  fallback.Polyline(
+                    points: trackSegments[index],
+                    strokeWidth: 1.6,
+                    strokeCap: StrokeCap.round,
+                    strokeJoin: StrokeJoin.round,
+                    color: const Color(0xFFFF7A1A).withValues(
+                      alpha: _trackOpacity(index, trackSegments.length),
                     ),
-                for (final segment in widget.trackSegments)
-                  if (segment.length >= 2)
-                    fallback.Polyline(
-                      points: segment,
-                      strokeWidth: 5,
-                      color: const Color(0xFFFF7A1A),
-                    ),
+                  ),
               ],
             ),
             fallback.MarkerLayer(

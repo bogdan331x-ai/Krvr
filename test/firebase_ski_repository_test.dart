@@ -1,10 +1,52 @@
 import 'dart:convert';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:flutter_application_ski/firebase_ski_repository.dart';
 
+class _SignedOutAuth implements FirebaseAuth {
+  @override
+  User? get currentUser => null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _UnusedFirestore implements FirebaseFirestore {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
+  test('signed-out presence writes fail before accessing Firestore', () async {
+    final repository = FirebaseSkiRepository(
+      firestore: _UnusedFirestore(),
+      auth: _SignedOutAuth(),
+    );
+    final unauthenticated = throwsA(
+      isA<FirebaseException>().having(
+        (error) => error.code,
+        'code',
+        'unauthenticated',
+      ),
+    );
+    await expectLater(repository.clearLocation('owner'), unauthenticated);
+    await expectLater(
+      repository.publishLocation(
+        uid: 'owner',
+        latitude: 46,
+        longitude: 10,
+        speedKmh: 0,
+        headingDegrees: 0,
+        altitudeM: 1000,
+        todayStats: {},
+      ),
+      unauthenticated,
+    );
+  });
+
   test('friend search reads public avatar and available activity count', () {
     final result = FriendSearchResult.fromDocument('uid', {
       'username': ' Rider ',

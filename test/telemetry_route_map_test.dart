@@ -56,6 +56,7 @@ class _FakeMapboxOptions
 
 class _FakeStyle implements platform_interface.StylePlatformInterface {
   final sources = <String, Map<String, dynamic>>{};
+  final sourceOptions = <String, Map<String, dynamic>>{};
   final layers = <String>[];
   final lineProperties = <String, Map<String, dynamic>>{};
   final lineLayouts = <String, Map<String, dynamic>>{};
@@ -75,6 +76,7 @@ class _FakeStyle implements platform_interface.StylePlatformInterface {
   Future<void> addStyleSource(String sourceId, String properties) async {
     if (sources.containsKey(sourceId)) throw StateError('Duplicate source');
     final source = jsonDecode(properties) as Map<String, dynamic>;
+    sourceOptions[sourceId] = Map.of(source);
     if (sourceId.startsWith('telemetry-')) {
       final data = jsonDecode(source['data'] as String) as Map<String, dynamic>;
       if (data['type'] != 'FeatureCollection' || data['features'] is! List) {
@@ -311,10 +313,31 @@ void main() {
     expect(track, hasLength(2));
     expect(track.first['geometry']['coordinates'].last, [10.01, 46.01]);
     expect(track.last['geometry']['coordinates'].first, [10.02, 46.02]);
+    expect(
+      track.first['properties']['opacity'],
+      lessThan(track.last['properties']['opacity']),
+    );
     final marker =
         telemetryPositionGeoJson(const LatLng(46, 10))['features'] as List;
     expect(marker.single['geometry']['coordinates'], [10.0, 46.0]);
     expect(telemetryPositionGeoJson(null)['features'], isEmpty);
+  });
+
+  test('route source keeps ten nearby tracks and every recorded point', () {
+    final segments = List.generate(
+      10,
+      (run) => List.generate(
+        6,
+        (point) => LatLng(46 + point * 0.00001, 10 + run * 0.00001),
+      ),
+    );
+    final features = telemetryTrackGeoJson(segments)['features'] as List;
+    expect(features, hasLength(10));
+    for (var index = 0; index < segments.length; index++) {
+      expect(features[index]['geometry']['coordinates'], [
+        for (final point in segments[index]) [point.longitude, point.latitude],
+      ]);
+    }
   });
 
   test('piste segments retain their own difficulty and fallback color', () {
@@ -446,6 +469,14 @@ void main() {
       platform.lineProperties['telemetry-lift-lines'],
       containsPair('line-dasharray', skiMapLiftDash),
     );
+    expect(platform.sourceOptions['telemetry-track']?['tolerance'], 0);
+    expect(platform.sourceOptions['telemetry-track']?['maxzoom'], 22);
+    expect(platform.lineProperties['telemetry-track-line']?['line-width'], 1.6);
+    expect(platform.lineProperties['telemetry-track-line']?['line-opacity'], [
+      'get',
+      'opacity',
+    ]);
+    expect(platform.layers, isNot(contains('telemetry-track-outline')));
     expect(platform.lineProperties['telemetry-piste-glow']?['line-color'], [
       'get',
       'color',
@@ -475,7 +506,6 @@ void main() {
       'telemetry-piste-outline',
       'telemetry-piste-lines',
       'telemetry-lift-lines',
-      'telemetry-track-outline',
       'telemetry-track-line',
     ]) {
       expect(platform.lineLayouts[id]?['line-cap'], 'round');
@@ -843,14 +873,19 @@ void main() {
   ) async {
     _useFakePlatform();
     mapbox.MapboxOptions.setAccessToken('');
+    final tracks = List.generate(
+      10,
+      (run) => List.generate(
+        6,
+        (point) => LatLng(46 + point * 0.00001, 10 + run * 0.00001),
+      ),
+    );
     await tester.pumpWidget(
       MaterialApp(
         home: TelemetryRouteMap(
           position: const LatLng(46, 10),
           fallbackCenter: const LatLng(45, 9),
-          trackSegments: const [
-            [LatLng(46, 10), LatLng(46.01, 10.01)],
-          ],
+          trackSegments: tracks,
           trackRevision: 1,
           features: [feature(id: 'run', difficulty: 'easy')],
         ),
@@ -862,12 +897,33 @@ void main() {
     expect(find.textContaining('MAPBOX_ACCESS_TOKEN'), findsOneWidget);
     expect(find.textContaining('--dart-define-from-file='), findsOneWidget);
     expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
-    expect(
-      tester
-          .widget<fallback.PolylineLayer>(find.byType(fallback.PolylineLayer))
-          .polylines,
-      hasLength(3),
+    final layers = tester.widgetList<fallback.PolylineLayer>(
+      find.byType(fallback.PolylineLayer),
+    ).toList();
+    expect(layers, hasLength(2));
+    expect(layers.first.polylines, hasLength(1));
+    expect(layers.last.simplificationTolerance, 0);
+    expect(layers.last.polylines, hasLength(10));
+    for (var index = 0; index < tracks.length; index++) {
+      expect(layers.last.polylines[index].points, tracks[index]);
+    }
+    final line = layers.last.polylines.first;
+    expect(line.strokeWidth, 1.6);
+    expect(line.useStrokeWidthInMeter, isFalse);
+    expect(line.strokeCap, StrokeCap.round);
+    expect(line.strokeJoin, StrokeJoin.round);
+    expect(line.color.a, lessThan(layers.last.polylines.last.color.a));
+    final map = tester.widget<fallback.FlutterMap>(
+      find.byType(fallback.FlutterMap),
     );
+    map.mapController!.move(const LatLng(46, 10), 20);
+    await tester.pump();
+    final zoomed = tester.widgetList<fallback.PolylineLayer>(
+      find.byType(fallback.PolylineLayer),
+    ).last;
+    expect(zoomed.simplificationTolerance, 0);
+    expect(zoomed.polylines.map((line) => line.points.length), everyElement(6));
+    expect(zoomed.polylines.map((line) => line.strokeWidth), everyElement(1.6));
     await tester.pumpWidget(const SizedBox());
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     await tester.pumpWidget(

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../strava_service.dart';
+import '../theme/space_theme.dart';
 
 class StravaActivitiesScreen extends StatefulWidget {
   const StravaActivitiesScreen({super.key, required this.service});
@@ -55,7 +56,12 @@ class _StravaActivitiesScreenState extends State<StravaActivitiesScreen> {
           : all.where((activity) => activity.isSnowSport).toList();
       final message = service.importError ?? _actionError;
       return Scaffold(
-        appBar: AppBar(title: const Text('Strava activities')),
+        appBar: AppBar(
+          title: const Text(
+            'Strava activities',
+            style: TextStyle(fontFamily: krvrDisplayFontFamily),
+          ),
+        ),
         body: Column(
           children: [
             Padding(

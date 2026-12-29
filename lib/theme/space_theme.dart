@@ -18,6 +18,7 @@ abstract final class SpacePalette {
 }
 
 const spaceFontFamily = 'PlusJakartaSans';
+const krvrDisplayFontFamily = 'Michroma';
 
 ThemeData buildSpaceTheme() {
   final base = ThemeData.dark();

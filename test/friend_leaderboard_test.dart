@@ -27,9 +27,6 @@ void main() {
           },
         },
       },
-      publicUsers: [
-        {'uid': 'not-a-friend', 'username': 'Other'},
-      ],
       photos: {'offline': photo},
       today: '2026-01-02',
     );
@@ -41,13 +38,11 @@ void main() {
     expect(entries.last.downhillDistanceKm, 0);
   });
 
-  test('uses available public profile and ignores earlier days', () {
+  test('uses friend profile data and ignores earlier days', () {
     final entries = buildFriendLeaderboard(
       friendIds: ['old'],
-      profiles: {},
-      publicUsers: [
-        {
-          'uid': 'old',
+      profiles: {
+        'old': {
           'username': 'Older',
           'todayStats': {
             'dateKey': '2026-01-01',
@@ -56,7 +51,7 @@ void main() {
             'maxSpeedKmh': 100,
           },
         },
-      ],
+      },
       photos: {},
       today: '2026-01-02',
     );

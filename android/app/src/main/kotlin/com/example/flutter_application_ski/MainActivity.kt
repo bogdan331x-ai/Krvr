@@ -16,6 +16,17 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            "krvr/map_config",
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "getAccessToken") {
+                val tokenId = resources.getIdentifier("mapbox_access_token", "string", packageName)
+                result.success(if (tokenId == 0) null else getString(tokenId))
+            } else {
+                result.notImplemented()
+            }
+        }
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             "krvr/recording_notification_permission",
         ).setMethodCallHandler { call, result ->
             if (call.method != "requestPermission") {

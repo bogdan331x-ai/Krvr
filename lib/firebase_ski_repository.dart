@@ -203,6 +203,9 @@ class FirebaseSkiRepository {
 
     final safeAccount = sanitizeAccountData(account);
     final userDocument = _users.doc(uid);
+    final friendProfileDocument = userDocument
+        .collection('friendProfile')
+        .doc('current');
     void ensureSignedInAsOwner() {
       if (_auth.currentUser?.uid != uid) {
         throw FirebaseException(
@@ -247,10 +250,6 @@ class FirebaseSkiRepository {
       'personalRecords': personalRecords,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
-    ensureSignedInAsOwner();
-    await userDocument.collection('friendProfile').doc('current').set({
-      'photoBytes': friendPhoto,
-    });
 
     final sessionsValue = safeAccount['sessions'];
     final sessions = sessionsValue is List
@@ -281,31 +280,38 @@ class FirebaseSkiRepository {
     await userDocument.set({
       'activityCount': retainedIds.length,
     }, SetOptions(merge: true));
+    ensureSignedInAsOwner();
+    await friendProfileDocument.set({
+      'uid': uid,
+      'username': username,
+      'usernameLower': username.toLowerCase(),
+      'avatarIndex': profile['avatarIndex'] ?? 0,
+      'activityCount': retainedIds.length,
+      'todayStats': todayStats,
+      'leaderboardDate': todayStats is Map<String, dynamic>
+          ? todayStats['dateKey']
+          : null,
+      'photoBytes': friendPhoto,
+      'updatedAt': FieldValue.serverTimestamp(),
+    });
     return uid;
   }
-
-  Stream<List<Map<String, dynamic>>> watchLeaderboard() =>
-      _users.snapshots().map(
-        (snapshot) => snapshot.docs
-            .map((document) => {...document.data(), 'uid': document.id})
-            .where(
-              (user) =>
-                  user['username'] is String &&
-                  (user['username'] as String).isNotEmpty,
-            )
-            .toList(growable: false),
-      );
 
   Future<FriendSearchResult?> findUserProfile(String username) async {
     final normalized = username.trim().toLowerCase();
     if (normalized.isEmpty) return null;
-    final snapshot = await _users
+    final snapshot = await _firestore
+        .collectionGroup('friendProfile')
         .where('usernameLower', isEqualTo: normalized)
         .limit(1)
         .get();
     if (snapshot.docs.isEmpty) return null;
-    final user = snapshot.docs.first;
-    return FriendSearchResult.fromDocument(user.id, user.data());
+    final profile = snapshot.docs.first;
+    final uid = profile.reference.parent.parent?.id;
+    if (uid == null) {
+      throw StateError('Friend profile is not nested under a user document.');
+    }
+    return FriendSearchResult.fromDocument(uid, profile.data());
   }
 
   Stream<List<FriendInvite>> watchIncomingFriendInvites(String uid) => _users
@@ -492,8 +498,12 @@ class FirebaseSkiRepository {
       .snapshots()
       .map((snapshot) => snapshot.docs.map((document) => document.id).toList());
 
-  Stream<Map<String, dynamic>?> watchPublicUser(String uid) =>
-      _users.doc(uid).snapshots().map((snapshot) => snapshot.data());
+  Stream<Map<String, dynamic>?> watchPublicUser(String uid) => _users
+      .doc(uid)
+      .collection('friendProfile')
+      .doc('current')
+      .snapshots()
+      .map((snapshot) => snapshot.data());
 
   Stream<Map<String, dynamic>?> watchFriendProfile(String uid) => _users
       .doc(uid)
@@ -589,7 +599,9 @@ class FirebaseSkiRepository {
     required int altitudeM,
     required Map<String, Object?> todayStats,
   }) async {
+    _ensureAuthenticatedAs(uid);
     final user = _users.doc(uid);
+    final friendProfile = user.collection('friendProfile').doc('current');
     final locationTimestamp = FieldValue.serverTimestamp();
     final batch = _firestore.batch()
       ..set(user.collection('presence').doc('current'), {
@@ -615,11 +627,18 @@ class FirebaseSkiRepository {
         'liveLocationEnabled': true,
         'lastLocationAt': locationTimestamp,
         'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true))
+      ..set(friendProfile, {
+        'todayStats': todayStats,
+        'leaderboardDate': todayStats['dateKey'],
+        'updatedAt': locationTimestamp,
       }, SetOptions(merge: true));
+    _ensureAuthenticatedAs(uid);
     await batch.commit();
   }
 
   Future<void> clearLocation(String uid) async {
+    _ensureAuthenticatedAs(uid);
     final user = _users.doc(uid);
     final locationTimestamp = FieldValue.serverTimestamp();
     final batch = _firestore.batch()

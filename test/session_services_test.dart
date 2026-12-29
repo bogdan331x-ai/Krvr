@@ -21,6 +21,48 @@ import 'package:flutter_application_ski/screens/history_screen.dart'
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('top speed celebration requires both strict thresholds', () {
+    bool qualifies(double speed, double previous) => isNewTopSpeedRecord(
+      sessionMaxSpeedKmh: speed,
+      previousPersonalRecordSpeedKmh: previous,
+    );
+
+    expect(qualifies(49, 40), isFalse);
+    expect(qualifies(50, 40), isFalse);
+    expect(qualifies(50.01, 40), isTrue);
+    expect(qualifies(60, 60), isFalse);
+    expect(qualifies(60, 65), isFalse);
+    expect(qualifies(64.2, 60), isTrue);
+    expect(qualifies(double.nan, 60), isFalse);
+    expect(qualifies(64, double.infinity), isFalse);
+  });
+
+  test('previous speed excludes the current and later sessions during load', () {
+    final time = DateTime.utc(2026, 1, 2);
+    final sessions = [
+      (completedAt: time.subtract(const Duration(days: 1)), maxSpeedKmh: 55.0),
+      (completedAt: time, maxSpeedKmh: 75.0),
+      (completedAt: time.add(const Duration(days: 1)), maxSpeedKmh: 90.0),
+    ];
+
+    expect(
+      previousMaxSpeedForSession(
+        loadedRecordSpeedKmh: 60,
+        completedAt: time,
+        sessions: sessions,
+      ),
+      60,
+    );
+    expect(
+      previousMaxSpeedForSession(
+        loadedRecordSpeedKmh: 40,
+        completedAt: time,
+        sessions: sessions,
+      ),
+      55,
+    );
+  });
+
   test('recording changes the stream profile even in a high accuracy zone', () {
     final idle = locationStreamProfile(
       recording: false,
@@ -260,6 +302,37 @@ void main() {
     );
     expect(recorded?.startsNewSegment, isTrue);
     expect(service.snapshot(), hasLength(2));
+  });
+
+  test('persists GPS discontinuities in the recorded samples', () {
+    final service = SessionRecordingService();
+    final start = DateTime.utc(2026);
+    service.start(start);
+    final recorded = service.record(
+      isRecording: true,
+      position: Position(
+        latitude: 46,
+        longitude: 10,
+        timestamp: start,
+        accuracy: 3,
+        altitude: 1000,
+        altitudeAccuracy: 2,
+        heading: 0,
+        headingAccuracy: 0,
+        speed: 5,
+        speedAccuracy: 1,
+      ),
+      altitudeM: 1000,
+      speedKmh: 18,
+      startsNewSegment: true,
+    );
+    expect(recorded?.startsNewSegment, isTrue);
+    expect(
+      decodeHistoryPoints(encodeHistoryPoints(service.snapshot()))
+          .single
+          .startsNewSegment,
+      isTrue,
+    );
   });
 
   test('estimates runs only from usable downhill GPS intervals', () {

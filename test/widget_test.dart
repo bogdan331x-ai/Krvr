@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter_application_ski/auth_screen.dart';
@@ -11,7 +12,12 @@ import 'package:flutter_application_ski/widgets/legal_document_sheet.dart';
 import 'helpers/space_test_fonts.dart';
 
 void main() {
-  setUpAll(loadSpaceTestFonts);
+  setUpAll(() async {
+    await loadSpaceTestFonts();
+    final loader = FontLoader(krvrDisplayFontFamily)
+      ..addFont(rootBundle.load('assets/fonts/michroma/Michroma-Regular.ttf'));
+    await loader.load();
+  });
   testWidgets('Firebase startup failure shows an error instead of the app', (
     WidgetTester tester,
   ) async {
@@ -73,6 +79,66 @@ void main() {
     expect(opacity(), 1);
   });
 
+  testWidgets('welcome title stays centered on exactly two lines', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+    for (final (size, scale) in [
+      (const Size(320, 480), 1.3),
+      (const Size(320, 600), 2.0),
+      (const Size(800, 600), 1.0),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await tester.pumpWidget(
+        MaterialApp(theme: buildSpaceTheme(), home: const AuthScreen()),
+      );
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 1));
+
+      final firstLine = find.byKey(const ValueKey('auth-title-line-0'));
+      final secondLine = find.byKey(const ValueKey('auth-title-line-11'));
+      final firstRect = tester.getRect(firstLine);
+      final secondRect = tester.getRect(secondLine);
+      expect(firstRect.center.dx, closeTo(size.width / 2, 0.1));
+      expect(secondRect.center.dx, closeTo(size.width / 2, 0.1));
+      expect(firstRect.left, greaterThanOrEqualTo(0));
+      expect(firstRect.right, lessThanOrEqualTo(size.width));
+      expect(secondRect.top, greaterThanOrEqualTo(firstRect.bottom));
+      expect(secondRect.left, greaterThanOrEqualTo(0));
+      expect(secondRect.right, lessThanOrEqualTo(size.width));
+
+      final welcomeLetters = find.descendant(
+        of: firstLine,
+        matching: find.byType(Text),
+      );
+      expect(
+        tester.widgetList<Text>(welcomeLetters).map((text) => text.data).join(),
+        'Welcometo',
+      );
+      final letters = find.descendant(
+        of: secondLine,
+        matching: find.byType(Text),
+      );
+      expect(
+        tester.widgetList<Text>(letters).map((text) => text.data),
+        ['K', 'r', 'v', 'r'],
+      );
+      for (final element in letters.evaluate()) {
+        final letter = find.byElementPredicate(
+          (candidate) => candidate == element,
+        );
+        expect(tester.getRect(letter).top, closeTo(secondRect.top, 0.1));
+        expect((element.widget as Text).style?.color, SpacePalette.orangeLight);
+      }
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('welcome text, mountains, notice and buttons do not overlap', (
     tester,
   ) async {
@@ -88,9 +154,7 @@ void main() {
       );
       await tester.pump(const Duration(seconds: 3));
       await tester.pump(const Duration(seconds: 1));
-      final title = find
-          .ancestor(of: find.text('W'), matching: find.byType(Wrap))
-          .first;
+      final title = find.byKey(const ValueKey('auth-title'));
       final tagline = find.text('Track every run. Own the mountain.');
       final mountains = find.byWidgetPredicate(
         (widget) =>

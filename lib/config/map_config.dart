@@ -28,10 +28,8 @@ abstract final class MapConfig {
         token = await _channel.invokeMethod<String>('getAccessToken') ?? '';
       } on PlatformException catch (error, stackTrace) {
         debugPrint('Mapbox token configuration failed: $error\n$stackTrace');
-      } on MissingPluginException catch (error, stackTrace) {
-        debugPrint(
-          'Mapbox token configuration unavailable: $error\n$stackTrace',
-        );
+      } on MissingPluginException {
+        // Older Android builds may not provide the optional native fallback.
       }
     }
     return token;

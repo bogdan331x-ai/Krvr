@@ -26,17 +26,12 @@ double _number(Object? value) =>
 List<FriendLeaderboardEntry> buildFriendLeaderboard({
   required Iterable<String> friendIds,
   required Map<String, Map<String, dynamic>?> profiles,
-  required Iterable<Map<String, dynamic>> publicUsers,
   required Map<String, Uint8List?> photos,
   required String today,
 }) {
-  final usersById = <String, Map<String, dynamic>>{
-    for (final user in publicUsers)
-      if (user['uid'] is String) user['uid'] as String: user,
-  };
   final entries = <FriendLeaderboardEntry>[];
   for (final uid in friendIds.toSet()) {
-    final profile = profiles[uid] ?? usersById[uid];
+    final profile = profiles[uid];
     final rawName = profile?['username'];
     final stats = profile?['todayStats'];
     final todayStats = stats is Map && stats['dateKey'] == today ? stats : null;

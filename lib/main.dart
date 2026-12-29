@@ -33,8 +33,10 @@ import 'models/profile_birth_date.dart';
 import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
 import 'services/google_auth_service.dart';
+import 'services/friend_camera_follow.dart';
 import 'services/gps_fix_filter.dart';
 import 'services/location_watch_policy.dart';
+import 'services/presence_write_queue.dart';
 import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
 import 'services/recording_notification_permission.dart';
@@ -45,6 +47,7 @@ import 'services/ski_activity_analyzer.dart';
 import 'services/ski_polyline.dart';
 import 'services/ski_recording_store.dart';
 import 'services/telemetry_resort_selection.dart';
+import 'services/telemetry_track_segments.dart';
 import 'services/weather_service.dart';
 import 'ski_map_data.dart';
 import 'services/gpx_exporter.dart';
@@ -57,6 +60,7 @@ import 'widgets/birth_date_field.dart';
 import 'widgets/home_section_bar.dart';
 import 'widgets/home_weather_card.dart';
 import 'widgets/legal_document_sheet.dart';
+import 'widgets/live_friend_map.dart';
 import 'widgets/favorite_resorts.dart';
 import 'widgets/map_edge_zoom.dart';
 import 'widgets/mapbox_style_support.dart';
@@ -70,6 +74,7 @@ import 'widgets/strava_account_card.dart';
 import 'widgets/rank_dialogs.dart';
 import 'widgets/telemetry_dashboard.dart';
 import 'widgets/telemetry_route_map.dart';
+import 'widgets/top_speed_celebration.dart';
 import 'widgets/user_location_map.dart';
 
 part 'models/app_constants.dart';
@@ -345,13 +350,6 @@ String _friendLocationStatus(_Friend? friend) {
   return 'Last seen $minutes min ago';
 }
 
-String _relativeFriendUpdate(DateTime lastSeenAt) {
-  final seconds = math.max(0, DateTime.now().difference(lastSeenAt).inSeconds);
-  if (seconds < 5) return 'just now';
-  if (seconds < 60) return '${seconds}s ago';
-  return '${seconds ~/ 60}m ago';
-}
-
 String _dateKey(DateTime date) =>
     '${date.year.toString().padLeft(4, '0')}-'
     '${date.month.toString().padLeft(2, '0')}-'
@@ -526,7 +524,7 @@ class LiveDashboardScreen extends StatefulWidget {
 enum _HomeSection { home, friends, weather, me }
 
 class _LiveDashboardScreenState extends State<LiveDashboardScreen>
-    with WidgetsBindingObserver {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final FirebaseSkiRepository _repository = FirebaseSkiRepository();
   late final StravaService _strava = StravaService(widget.user.uid);
   late final Future<void> _stravaInitialization;
@@ -550,7 +548,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   late Future<void> _accountLoadFuture;
   bool _startupSettled = false;
   final SkiAccountStorage _accountStorage = SkiAccountStorage();
-  final List<Map<String, dynamic>> _cloudLeaderboard = [];
   final Set<String> _friendIds = {};
   final Map<String, Map<String, dynamic>?> _friendProfiles = {};
   final Map<String, Map<String, dynamic>?> _friendPhotos = {};
@@ -562,7 +559,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   _friendPhotoSubscriptions = {};
   final Map<String, StreamSubscription<Map<String, dynamic>?>>
   _friendPresenceSubscriptions = {};
-  StreamSubscription<List<Map<String, dynamic>>>? _leaderboardSubscription;
   StreamSubscription<List<String>>? _friendLinksSubscription;
   StreamSubscription<List<FriendInvite>>? _incomingFriendInvitesSubscription;
   final List<FriendInvite> _pendingFriendInvites = [];
@@ -581,19 +577,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final _watchRequestThrottle = WatchRequestThrottle();
   DateTime? _lastIncomingBumpAt;
   DateTime? _lastLocationAttemptAt;
-  DateTime? _outgoingWatchExpiresAt;
   String? _outgoingWatchUid;
   bool _watchRequestFailed = false;
   bool _locationRefreshInProgress = false;
   bool _pendingLocationBump = false;
   Future<void> _watchWriteQueue = Future<void>.value();
-  Future<void> _presenceWriteQueue = Future<void>.value();
+  final PresenceWriteQueue _presenceWrites = PresenceWriteQueue();
+  Future<void> _liveLocationPreferenceWrites = Future<void>.value();
+  int _liveLocationChangeGeneration = 0;
+  bool _automaticLiveSharing = false;
   _PersonalRecords _personalRecords = _PersonalRecords.empty;
+  double _loadedBestMaxSpeedKmh = 0;
   late _DailyStats _todayStats = _DailyStats.emptyFor(DateTime.now());
   final List<_Friend> _friends = [];
   final ValueNotifier<List<Marker>> _friendMarkersNotifier = ValueNotifier(
     const <Marker>[],
   );
+  final ValueNotifier<Offset?> _selectedFriendMapboxOffset = ValueNotifier(
+    null,
+  );
+  bool _friendProjectionRunning = false;
+  bool _friendProjectionPending = false;
+  int _friendSelectionGeneration = 0;
+  int _mapboxTapGeneration = 0;
   final ValueNotifier<_CloudSyncStatus> _cloudSyncStatusNotifier =
       ValueNotifier(_CloudSyncStatus.checking);
   final ValueNotifier<_LiveMapSnapshot> _liveMapSnapshot = ValueNotifier(
@@ -601,6 +607,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       position: null,
       accuracyM: null,
       trackSegments: <List<LatLng>>[],
+      telemetryTrackSegments: <List<LatLng>>[],
       trackRevision: 0,
       locationStatus: 'GPS waiting',
       hasRealGpsFix: false,
@@ -703,6 +710,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   LatLng? _currentPosition;
   final List<LatLng> _currentTrackPoints = [];
   final List<List<LatLng>> _currentTrackSegments = [];
+  final TelemetryTrackSegments _telemetryTrack = TelemetryTrackSegments();
   int _trackRevision = 0;
   final SessionRecordingService _sessionRecording = SessionRecordingService();
   late final Future<void> _recordingBufferReady;
@@ -728,12 +736,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _is3DEnabled = true;
   final MapController _mapController = MapController();
   _MapboxStyleAdapter? _mapLibreController;
+  StreamSubscription<mapbox.MapContentGestureContext>? _mapboxPanSubscription;
+  AnimationController? _fallbackFollowAnimation;
+  LatLng? _fallbackFollowStart;
+  LatLng? _fallbackFollowTarget;
+  bool _fallbackMapReady = false;
   final Set<String> _mapLibreAvatarImages = {};
   LatLng _mapViewCenter = _ischglCenter;
   double? _mapViewZoom;
   double _mapViewBearing = 0;
   double _mapViewTilt = 60;
-  LatLng? _pendingFriendFocus;
   LatLng? _pendingEntryCenter;
   int _mapEntryGeneration = 0;
 
@@ -771,7 +783,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     null,
   );
   _MapFeature? _selectedMapFeature;
-  String? _selectedFriendUid;
+  final FriendCameraFollow _friendCameraFollow = FriendCameraFollow();
+  String? get _selectedFriendUid => _friendCameraFollow.selectedUid;
   final List<_SkiSession> _sessions = [];
 
   double get _averageSpeedKmh =>
@@ -866,6 +879,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _currentTrackPoints
           ..clear()
           ..addAll(recording.points.map((point) => point.position));
+        _telemetryTrack.clear();
+        for (final point in recording.points) {
+          _telemetryTrack.add(point);
+        }
         _trackRevision++;
         _sessionRecording.restorePaused(recording.startedAt, recording.points);
         _isRecording = true;
@@ -1067,6 +1084,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final sharingWasOptedIn =
         prefs?.getBool(_liveLocationOptInPreferenceKey) ?? false;
     if (sharingWasOptedIn &&
+        _liveLocationChangeGeneration == 0 &&
         FirebaseAuth.instance.currentUser?.uid == widget.user.uid &&
         mounted) {
       setState(() {
@@ -1098,6 +1116,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _personalRecords = _PersonalRecords.empty;
         _refreshAccountAggregates();
       }
+      // Capture the saved baseline before merging sessions finished during load.
+      _loadedBestMaxSpeedKmh = accountData == null
+          ? 0
+          : _personalRecords.bestMaxSpeedKmh;
       for (final current in currentSessions) {
         if (!_sessions.any(
           (existing) =>
@@ -1371,18 +1393,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       const Duration(seconds: 10),
       (_) => _refreshAllFriendsFromCloud(),
     );
-    _leaderboardSubscription = _repository.watchLeaderboard().listen(
-      (users) {
-        if (!mounted) return;
-        setState(() {
-          _cloudLeaderboard
-            ..clear()
-            ..addAll(users);
-        });
-      },
-      onError: (Object error) =>
-          _reportStreamError('leaderboard update', error),
-    );
     _friendLinksSubscription = _repository
         .watchFriendIds(widget.user.uid)
         .listen(
@@ -1446,11 +1456,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _friendPhotos.remove(uid);
     }
     if (removedIds.isNotEmpty && mounted) {
-      if (removedIds.contains(_selectedFriendUid)) _stopWatchingFriend();
       setState(() {
         _friends.removeWhere((friend) => removedIds.contains(friend.uid));
         _friendMarkersNotifier.value = _createFriendMarkers();
       });
+      if (removedIds.contains(_selectedFriendUid)) _clearSelectedFriend();
     }
     _friendIds
       ..clear()
@@ -1523,6 +1533,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
+    _updateSelectedFriendCamera();
   }
 
   void _refreshFriendFromCloud(String uid) {
@@ -1531,6 +1542,27 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _updateFriendFromCloud(uid);
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
+    if (_selectedFriendUid == uid) {
+      _updateSelectedFriendCamera();
+    }
+  }
+
+  void _updateSelectedFriendCamera() {
+    final uid = _selectedFriendUid;
+    if (uid == null) return;
+    final friend = _liveFriendWithUid(uid);
+    if (friend == null) {
+      _clearSelectedFriend();
+      return;
+    }
+    _queueSelectedFriendProjection();
+    if (_friendCameraFollow.update(
+      friend.uid,
+      friend.position,
+      friend.lastSeenAt,
+    )) {
+      _followSelectedFriend(friend);
+    }
   }
 
   void _updateFriendFromCloud(String uid) {
@@ -1687,12 +1719,22 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   List<Marker> _createFriendMarkers() => _friends
       .map(
         (friend) => Marker(
+          key: ValueKey(friend.uid),
           point: friend.position,
-          width: 138,
-          height: 118,
-          alignment: Alignment.bottomCenter,
-          child: _PremiumFriendMapMarker(
-            friend: friend,
+          width: liveFriendPinExtent,
+          height: liveFriendPinExtent,
+          alignment: Alignment.topCenter,
+          rotate: true,
+          child: LiveFriendMapPin(
+            username: friend.username,
+            avatar: _AlpineAvatar(
+              username: friend.username,
+              avatarIndex: friend.avatarIndex,
+              photoBytes: friend.photoBytes,
+              size: 38,
+            ),
+            isLive: friend.isLive,
+            selected: friend.uid == _selectedFriendUid,
             onTap: () => _showFriendDetails(friend),
           ),
         ),
@@ -1703,7 +1745,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       buildFriendLeaderboard(
         friendIds: _friendIds,
         profiles: _friendProfiles,
-        publicUsers: _cloudLeaderboard,
         photos: {
           for (final uid in _friendIds)
             uid: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
@@ -2308,6 +2349,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapViewZoom = position.zoom;
     _mapViewBearing = position.bearing;
     _mapViewTilt = position.pitch;
+    _queueSelectedFriendProjection();
   }
 
   void _handleMapLibreCameraIdle() {
@@ -2392,7 +2434,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _prepareMapEntry({LatLng? target}) {
+    final previousZoom = _mapViewZoom;
     _cancelMapEntryCentering();
+    _fallbackFollowAnimation?.stop();
+    _fallbackMapReady = false;
+    unawaited(_mapboxPanSubscription?.cancel());
+    _mapboxPanSubscription = null;
     _mapboxTerrainDiagnosticTimer?.cancel();
     _mapboxTerrainUpdating = false;
     _mapStyleGeneration++;
@@ -2400,12 +2447,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreLayersInstalling = false;
     _mapLibreStyleLoaded = false;
     _mapLibreController = null;
-    _pendingFriendFocus = null;
     _mapViewCenter =
         target ??
         (_hasRecentGpsFix ? _currentPosition : null) ??
         _selectedZone.center;
-    _mapViewZoom = target == null ? _selectedZone.zoom : 15;
+    _mapViewZoom = target == null ? _selectedZone.zoom : previousZoom ?? 15;
   }
 
   void _cancelMapEntryCentering() {
@@ -2649,30 +2695,27 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
     }
     for (final friend in _friends) {
-      features.add({
-        'type': 'Feature',
-        'id': 'friend-${friend.uid}',
-        'properties': {
-          'kind': 'friend',
-          'uid': friend.uid,
-          'label': friend.username,
-          'avatar': _mapLibreAvatarId(friend),
-        },
-        'geometry': {
-          'type': 'Point',
-          'coordinates': [friend.position.longitude, friend.position.latitude],
-        },
-      });
+      features.add(
+        liveFriendMapFeature(
+          uid: friend.uid,
+          position: friend.position,
+          avatarId: _mapLibreAvatarId(friend),
+          hasOverlay:
+              friend.uid == _selectedFriendUid &&
+              _selectedFriendMapboxOffset.value != null,
+        ),
+      );
     }
     return _geoJsonFeatureCollection(features);
   }
 
   String _mapLibreAvatarId(_Friend friend) =>
-      'avatar-${friend.uid}-${Object.hash(friend.avatarIndex, friend.username, friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!))}';
+      'avatar-${friend.uid}-${Object.hash(friend.avatarIndex, friend.username, friend.isLive, friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!))}';
 
   Future<Uint8List> _renderMapLibreAvatar(_Friend friend) async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
+    canvas.scale(0.5);
     const pinRect = Rect.fromLTWH(12, 12, 104, 104);
     final pinPath = ui.Path()
       ..addRRect(RRect.fromRectAndRadius(pinRect, const Radius.circular(28)))
@@ -2695,8 +2738,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       try {
         final codec = await ui.instantiateImageCodec(
           bytes,
-          targetWidth: 92,
-          targetHeight: 92,
+          targetWidth: 46,
+          targetHeight: 46,
         );
         try {
           final frame = await codec.getNextFrame();
@@ -2759,7 +2802,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     final picture = recorder.endRecording();
     try {
-      final image = await picture.toImage(128, 128);
+      final image = await picture.toImage(64, 64);
       try {
         final data = await image.toByteData(format: ui.ImageByteFormat.png);
         if (data == null) throw StateError('Could not encode map avatar.');
@@ -2826,6 +2869,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _handleMapLibreCreated(mapbox.MapboxMap map) {
     final controller = _MapboxStyleAdapter(map);
+    _friendSelectionGeneration++;
+    _selectedFriendMapboxOffset.value = null;
     _mapLibreController = controller;
     _mapLibreAvatarImages.clear();
     _mapLibreStyleReady = false;
@@ -2833,10 +2878,27 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapboxTerrainUpdating = false;
     _mapLibreStyleReloadPending = false;
     _mapLibreSourceIds.clear();
-    final pendingFriendFocus = _pendingFriendFocus;
-    _pendingFriendFocus = null;
-    if (pendingFriendFocus != null) {
-      _moveMapLibreCamera(pendingFriendFocus, 15);
+    unawaited(_mapboxPanSubscription?.cancel());
+    _mapboxPanSubscription = map.gestures.pan.gestureEvents.listen(
+      (event) {
+        if (!mounted || !identical(controller, _mapLibreController)) return;
+        if (event.gestureState != mapbox.GestureState.ended) {
+          _clearSelectedFriend();
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('Mapbox pan gestures unavailable: $error\n$stackTrace');
+        if (!mounted || !identical(controller, _mapLibreController)) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Map gesture tracking is unavailable.')),
+        );
+      },
+    );
+    _queueSelectedFriendProjection();
+    final selected = _selectedFriendUid;
+    final friend = selected == null ? null : _liveFriendWithUid(selected);
+    if (friend != null) {
+      _followSelectedFriend(friend);
     } else if (_pendingEntryCenter != null) {
       final target = _pendingEntryCenter!;
       _pendingEntryCenter = null;
@@ -2862,6 +2924,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     mapbox.MapContentGestureContext context,
   ) async {
     if (!_mapLibreStyleReady) return;
+    final tapGeneration = ++_mapboxTapGeneration;
     try {
       final hits = await controller.map.queryRenderedFeatures(
         mapbox.RenderedQueryGeometry.fromScreenCoordinate(
@@ -2869,7 +2932,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ),
         mapbox.RenderedQueryOptions(
           layerIds: [
-            'friend-labels',
             'friend-markers',
             'resort-pins',
             'ski-pistes',
@@ -2877,14 +2939,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           ],
         ),
       );
-      if (!mounted || !identical(controller, _mapLibreController)) return;
+      if (!mounted ||
+          !identical(controller, _mapLibreController) ||
+          tapGeneration != _mapboxTapGeneration) {
+        return;
+      }
       for (final hit in hits) {
         if (hit == null) continue;
         final feature = hit.queriedFeature.feature;
         final properties = feature['properties'];
         if (properties is! Map) continue;
-        if (hit.layers.contains('friend-labels') ||
-            hit.layers.contains('friend-markers')) {
+        if (hit.layers.contains('friend-markers')) {
           final uid = properties['uid'];
           final friend = uid is String ? _liveFriendWithUid(uid) : null;
           if (friend != null) _showFriendDetails(friend);
@@ -2916,6 +2981,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           }
         }
       }
+      _clearSelectedFriend();
     } on Object catch (error, stackTrace) {
       debugPrint('Mapbox feature query failed: $error\n$stackTrace');
     }
@@ -3232,56 +3298,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       await controller.addSymbolLayer(
         'live-source',
         'friend-markers',
-        const maplibre.SymbolLayerProperties(
-          iconImage: ['get', 'avatar'],
-          iconSize: 1.0,
-          iconAnchor: 'bottom',
-          iconAllowOverlap: true,
-          iconPadding: 3,
-        ),
-        filter: const [
-          'all',
-          [
-            '==',
-            ['geometry-type'],
-            'Point',
-          ],
-          [
-            '==',
-            ['get', 'kind'],
-            'friend',
-          ],
-        ],
-        enableInteraction: true,
-      );
-      await controller.addSymbolLayer(
-        'live-source',
-        'friend-labels',
-        const maplibre.SymbolLayerProperties(
-          textField: ['get', 'label'],
-          textFont: ['Open Sans Regular', 'Arial Unicode MS Regular'],
-          textSize: 11,
-          textColor: '#F6F8FB',
-          textHaloColor: '#090B0F',
-          textHaloWidth: 1.2,
-          textAnchor: 'bottom',
-          textOffset: [0, -5.8],
-          textMaxWidth: 12,
-          textAllowOverlap: true,
-        ),
-        filter: const [
-          'all',
-          [
-            '==',
-            ['geometry-type'],
-            'Point',
-          ],
-          [
-            '==',
-            ['get', 'kind'],
-            'friend',
-          ],
-        ],
+        liveFriendMarkerStyle,
+        filter: liveFriendMarkerFilter,
         enableInteraction: true,
       );
       await controller.addCircleLayer(
@@ -3593,20 +3611,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapboxTerrainUpdating = false;
     _mapLibreFailed = true;
     _mapLibreStyleReady = false;
+    unawaited(_mapboxPanSubscription?.cancel());
+    _mapboxPanSubscription = null;
+    _fallbackMapReady = false;
+    _friendSelectionGeneration++;
+    _selectedFriendMapboxOffset.value = null;
     _mapLibreLoadTimeout?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
     _updateFallbackCategoryPolylines(_selectedSkiCategory.value);
-    final pendingFriendFocus = _pendingFriendFocus;
-    _pendingFriendFocus = null;
     setState(() {
       _useMapLibre = false;
       _mapFailureReason = reason;
     });
-    if (pendingFriendFocus != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _mapController.move(pendingFriendFocus, 15);
-      });
-    }
     debugPrint('$reason; switched to offline Flutter map.');
   }
 
@@ -3625,6 +3641,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         );
       }
       if (_isRecording) {
+        unawaited(_setLiveLocationSharingEnabled(false, automatic: true));
         _sessionTimer?.cancel();
         _sessionStopwatch.stop();
         _advanceSessionClock();
@@ -3632,6 +3649,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _recordingWeatherGeneration++;
         await _recordingWrites;
         if (!mounted) return;
+        _SkiSession? finishedSession;
+        double? previousSpeedKmh;
         if (_elapsedSeconds > 0 || _sessionRecording.snapshot().isNotEmpty) {
           final points = _sessionRecording.snapshot();
           final matchedResort =
@@ -3695,14 +3714,23 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             resortId: matchedResort?.id ?? '',
             zoneName: matchedResort?.name ?? 'Unknown resort',
           );
+          previousSpeedKmh = _accountLoaded
+              ? _personalRecords.bestMaxSpeedKmh
+              : null;
           final store = _recordingStore;
           final id = _recordingBufferId;
           if (store != null && id != null) {
             await store.complete(id, points, _elapsedSeconds, session.toJson());
           }
           if (!mounted) return;
-          _sessions.insert(0, session);
+          if (!_sessions.any(
+            (existing) =>
+                existing.completedAt.isAtSameMomentAs(session.completedAt),
+          )) {
+            _sessions.insert(0, session);
+          }
           unawaited(_enqueueStravaSession(session));
+          finishedSession = session;
         } else {
           final store = _recordingStore;
           final id = _recordingBufferId;
@@ -3727,8 +3755,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _refreshAccountAggregates();
         _publishLiveMapSnapshot();
         unawaited(_persistCurrentAccount());
-        if (!_shareLiveLocationEnabled) unawaited(_clearCloudLocation());
         unawaited(_ensureLocationTracking());
+        if (finishedSession != null) {
+          unawaited(_celebrateTopSpeed(finishedSession, previousSpeedKmh));
+        }
         return;
       }
 
@@ -3800,6 +3830,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                     [initialPosition],
                   ],
           );
+        _telemetryTrack.clear();
         _trackRevision++;
         _sessionRecording.start(startedAt);
       });
@@ -3814,6 +3845,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
       unawaited(_ensureLocationTracking());
       _startSessionTimer();
+      unawaited(_setLiveLocationSharingEnabled(true, automatic: true));
     } on Object catch (error, stack) {
       if (_isRecording) {
         _reportRecordingStorageError(error, stack);
@@ -3830,6 +3862,45 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _recordingTransitionCompletion = null;
       transition.complete();
     }
+  }
+
+  Future<void> _celebrateTopSpeed(
+    _SkiSession session,
+    double? previousSpeedKmh,
+  ) async {
+    if (session.maxSpeedKmh <= 50.0) return;
+    if (previousSpeedKmh == null) {
+      try {
+        await _accountLoadFuture;
+      } on Object catch (error, stackTrace) {
+        debugPrint('Could not load previous speed record: $error\n$stackTrace');
+        return;
+      }
+      previousSpeedKmh = previousMaxSpeedForSession(
+        loadedRecordSpeedKmh: _loadedBestMaxSpeedKmh,
+        completedAt: session.completedAt,
+        sessions: _sessions.map(
+          (existing) => (
+            completedAt: existing.completedAt,
+            maxSpeedKmh: existing.maxSpeedKmh,
+          ),
+        ),
+      );
+    }
+    if (!mounted ||
+        _explicitSignOutInProgress ||
+        _accountDeletionInProgress ||
+        !isNewTopSpeedRecord(
+          sessionMaxSpeedKmh: session.maxSpeedKmh,
+          previousPersonalRecordSpeedKmh: previousSpeedKmh,
+        )) {
+      return;
+    }
+    await showTopSpeedCelebration(
+      context,
+      speedKmh: session.maxSpeedKmh,
+      previousSpeedKmh: previousSpeedKmh,
+    );
   }
 
   void _startSessionTimer() {
@@ -3955,16 +4026,61 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  Future<void> _setLiveLocationSharingEnabled(bool enabled) async {
-    if (!mounted || _shareLiveLocationEnabled == enabled) return;
-    if (enabled && FirebaseAuth.instance.currentUser?.uid != widget.user.uid) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Sign in again to share live location.')),
-      );
+  bool _isSignedInForLiveSharing() {
+    try {
+      return FirebaseAuth.instance.currentUser?.uid == widget.user.uid;
+    } on FirebaseException catch (error) {
+      debugPrint('Live sharing authentication unavailable: $error');
+      return false;
+    }
+  }
+
+  Future<void> _setLiveLocationSharingEnabled(
+    bool enabled, {
+    bool automatic = false,
+  }) async {
+    if (!mounted) return;
+    final generation = ++_liveLocationChangeGeneration;
+    if (enabled && !_isSignedInForLiveSharing()) {
+      if (automatic) {
+        debugPrint('Automatic live sharing skipped: account is not signed in.');
+        unawaited(_setLiveLocationSharingEnabled(false, automatic: true));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Sign in again to share live location.'),
+          ),
+        );
+      }
       return;
     }
-    final preferenceSaved = await _saveLiveLocationOptIn(enabled);
-    if (!mounted) return;
+    _automaticLiveSharing = automatic;
+    if (!enabled) {
+      setState(() => _shareLiveLocationEnabled = false);
+      _liveLocationHeartbeatTimer?.cancel();
+      _incomingBumpTimer?.cancel();
+      unawaited(_clearCloudLocation(silent: automatic));
+      if (_shouldTrackLocation) {
+        unawaited(_ensureLocationTracking());
+      } else {
+        _stopLocationTracking();
+      }
+    } else if (_shareLiveLocationEnabled) {
+      return;
+    }
+
+    if (enabled && automatic) {
+      // Session sharing is temporary; it is not a permanent manual opt-in.
+      _enableLiveLocationSharing();
+      return;
+    }
+
+    final savePreference = _liveLocationPreferenceWrites.then(
+      (_) => _saveLiveLocationOptIn(enabled),
+    );
+    _liveLocationPreferenceWrites = savePreference.then<void>((_) {});
+    final preferenceSaved = await savePreference;
+    if (!mounted || generation != _liveLocationChangeGeneration) return;
     if (enabled && !preferenceSaved) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -3975,48 +4091,63 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       return;
     }
-    setState(() {
-      _shareLiveLocationEnabled = enabled;
-      if (enabled) {
-        _liveLocationSyncError = false;
-        _locationWatchPolicy.lastPublishedAt = null;
+    if (enabled && !_isSignedInForLiveSharing()) {
+      debugPrint('Live sharing skipped: the signed-in account changed.');
+      final resetPreference = _liveLocationPreferenceWrites.then(
+        (_) => _saveLiveLocationOptIn(false),
+      );
+      _liveLocationPreferenceWrites = resetPreference.then<void>((_) {});
+      if (!await resetPreference) {
+        debugPrint('Could not clear the live sharing preference.');
       }
-    });
-
+      return;
+    }
     if (enabled) {
-      _startLiveLocationHeartbeat();
-      unawaited(_ensureLocationTracking());
+      _enableLiveLocationSharing();
       return;
     }
 
-    _liveLocationHeartbeatTimer?.cancel();
-    _incomingBumpTimer?.cancel();
-    await _clearCloudLocation();
     if (!preferenceSaved && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Sharing is off for now, but your preference could not be saved.',
+      if (automatic) {
+        debugPrint(
+          'Live sharing is off, but its preference could not be saved.',
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Sharing is off for now, but your preference could not be saved.',
+            ),
           ),
-        ),
-      );
+        );
+      }
     }
-    if (_shouldTrackLocation) {
-      unawaited(_ensureLocationTracking());
-    } else {
-      _stopLocationTracking();
-    }
+  }
+
+  void _enableLiveLocationSharing() {
+    setState(() {
+      _shareLiveLocationEnabled = true;
+      _liveLocationSyncError = false;
+      _locationWatchPolicy.lastPublishedAt = null;
+    });
+    _startLiveLocationHeartbeat();
+    unawaited(_ensureLocationTracking());
   }
 
   Future<bool> _saveLiveLocationOptIn(bool enabled) async {
     final preferences = await _accountStorage.openPreferences();
     if (preferences == null) return false;
     try {
-      return await preferences.setBool(
-        _liveLocationOptInPreferenceKey,
-        enabled,
-      );
+      return await preferences
+          .setBool(_liveLocationOptInPreferenceKey, enabled)
+          .timeout(const Duration(seconds: 3));
     } on PlatformException catch (error) {
+      debugPrint('Could not save live location preference: $error');
+      return false;
+    } on MissingPluginException catch (error) {
+      debugPrint('Could not save live location preference: $error');
+      return false;
+    } on TimeoutException catch (error) {
       debugPrint('Could not save live location preference: $error');
       return false;
     }
@@ -4495,6 +4626,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _lastTrackAnchorAccuracyM = position.accuracy;
     }
     if (assessment.isStationary) {
+      if (resumeAnchor) {
+        _recordPosition(
+          isRecording: true,
+          position: position,
+          altitudeM: altitudeM,
+          speedKmh: 0,
+          startsNewSegment: true,
+        );
+      }
       _applyLiveLocationSample(
         point: previousPosition!,
         speedKmh: 0,
@@ -4503,25 +4643,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         startsNewTrackSegment: resumeAnchor,
         recordSample: recordSample,
       );
-      if (resumeAnchor) {
-        _recordPosition(
-          isRecording: true,
-          position: position,
-          altitudeM: altitudeM,
-          speedKmh: 0,
-        );
-      }
       return;
     }
 
-    _applyLiveLocationSample(
-      point: point,
-      speedKmh: assessment.speedKmh,
-      altitudeM: altitudeM,
-      headingDegrees: headingDegrees,
-      startsNewTrackSegment: assessment.startsNewSegment || resumeAnchor,
-      recordSample: recordSample,
-    );
     if (previousPosition == null ||
         assessment.startsNewSegment ||
         assessment.movementMeters > 0 ||
@@ -4531,8 +4655,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         position: position,
         altitudeM: altitudeM,
         speedKmh: assessment.speedKmh,
+        startsNewSegment: assessment.startsNewSegment || resumeAnchor,
       );
     }
+    _applyLiveLocationSample(
+      point: point,
+      speedKmh: assessment.speedKmh,
+      altitudeM: altitudeM,
+      headingDegrees: headingDegrees,
+      startsNewTrackSegment: assessment.startsNewSegment || resumeAnchor,
+      recordSample: recordSample,
+    );
   }
 
   void _recordPosition({
@@ -4540,13 +4673,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required Position position,
     required double? altitudeM,
     required double speedKmh,
+    bool startsNewSegment = false,
   }) {
     final point = _sessionRecording.record(
       isRecording: isRecording,
       position: position,
       altitudeM: altitudeM,
       speedKmh: speedKmh,
+      startsNewSegment: startsNewSegment,
     );
+    if (point != null) _telemetryTrack.add(point);
     final id = _recordingBufferId;
     if (point != null && id != null) {
       final elapsed =
@@ -4670,7 +4806,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _isRecording ? _maxSpeedKmh : 0,
       ),
     };
-    _presenceWriteQueue = _presenceWriteQueue.then((_) async {
+    final generation = _liveLocationChangeGeneration;
+    final silent = _automaticLiveSharing;
+    final write = _presenceWrites.dispatch(() async {
       try {
         await _repository.publishLocation(
           uid: widget.user.uid,
@@ -4681,35 +4819,107 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           headingDegrees: headingDegrees,
           todayStats: currentStats,
         );
-        _locationWatchPolicy.lastPublishedAt = DateTime.now();
-        _lastLocationAttemptAt = null;
-        if (mounted && _liveLocationSyncError) {
-          setState(() => _liveLocationSyncError = false);
+        if (generation == _liveLocationChangeGeneration &&
+            _shareLiveLocationEnabled) {
+          _locationWatchPolicy.lastPublishedAt = DateTime.now();
+          _lastLocationAttemptAt = null;
+          if (mounted && _liveLocationSyncError) {
+            setState(() => _liveLocationSyncError = false);
+          }
         }
       } on FirebaseException catch (error) {
-        if (mounted) setState(() => _liveLocationSyncError = true);
-        _reportCloudError('share live location', error);
+        _reportPresenceWriteFailure(
+          'share live location',
+          error,
+          generation,
+          silent,
+        );
+      } on PlatformException catch (error) {
+        _reportPresenceWriteFailure(
+          'share live location',
+          error,
+          generation,
+          silent,
+        );
+      } on MissingPluginException catch (error) {
+        _reportPresenceWriteFailure(
+          'share live location',
+          error,
+          generation,
+          silent,
+        );
+      } on TimeoutException catch (error) {
+        _reportPresenceWriteFailure(
+          'share live location',
+          error,
+          generation,
+          silent,
+        );
       }
     });
-    await _presenceWriteQueue;
+    await write;
   }
 
-  Future<void> _clearCloudLocation() async {
+  Future<void> _clearCloudLocation({bool silent = false}) async {
     _locationWatchPolicy.lastPublishedAt = null;
-    final clearLocation = _presenceWriteQueue.then((_) async {
-      if (_shareLiveLocationEnabled) return;
+    if (_shareLiveLocationEnabled) return;
+    final generation = _liveLocationChangeGeneration;
+    final clearLocation = _presenceWrites.dispatch(() async {
       try {
         await _repository.clearLocation(widget.user.uid);
-        if (mounted && _liveLocationSyncError) {
+        if (mounted &&
+            generation == _liveLocationChangeGeneration &&
+            _liveLocationSyncError) {
           setState(() => _liveLocationSyncError = false);
         }
       } on FirebaseException catch (error) {
-        if (mounted) setState(() => _liveLocationSyncError = true);
-        _reportCloudError('stop location sharing', error);
+        _reportPresenceWriteFailure(
+          'stop location sharing',
+          error,
+          generation,
+          silent,
+        );
+      } on PlatformException catch (error) {
+        _reportPresenceWriteFailure(
+          'stop location sharing',
+          error,
+          generation,
+          silent,
+        );
+      } on MissingPluginException catch (error) {
+        _reportPresenceWriteFailure(
+          'stop location sharing',
+          error,
+          generation,
+          silent,
+        );
+      } on TimeoutException catch (error) {
+        _reportPresenceWriteFailure(
+          'stop location sharing',
+          error,
+          generation,
+          silent,
+        );
       }
     });
-    _presenceWriteQueue = clearLocation;
     await clearLocation;
+  }
+
+  void _reportPresenceWriteFailure(
+    String operation,
+    Object error,
+    int generation,
+    bool silent,
+  ) {
+    if (silent || !mounted || generation != _liveLocationChangeGeneration) {
+      debugPrint('Firebase $operation failed: $error');
+      if (mounted && generation == _liveLocationChangeGeneration) {
+        setState(() => _liveLocationSyncError = true);
+      }
+      return;
+    }
+    setState(() => _liveLocationSyncError = true);
+    _reportCloudError(operation, error);
   }
 
   Future<void> _signOut() async {
@@ -4723,6 +4933,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           throw StateError('The recording could not be saved locally.');
         }
       }
+      _liveLocationChangeGeneration++;
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
       _stopWatchingFriend();
@@ -5062,6 +5273,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _sessionStopwatch.stop();
       _sessionRecording.stop();
       _isRecording = false;
+      _liveLocationChangeGeneration++;
       _shareLiveLocationEnabled = false;
       _liveLocationHeartbeatTimer?.cancel();
       _stopWatchingFriend();
@@ -5075,7 +5287,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       await _stravaInitialization;
       await _strava.clearAccountData();
       await _watchWriteQueue;
-      await _presenceWriteQueue;
+      await _presenceWrites.pending;
       await _accountStorage.clearAccount(
         _activeAccountKey,
         preferenceKeys: [
@@ -5128,6 +5340,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       position: _currentPosition,
       accuracyM: accuracyM,
       trackSegments: _currentTrackSegments,
+      telemetryTrackSegments: _telemetryTrack.segments,
       trackRevision: _trackRevision,
       locationStatus: _locationStatus,
       hasRealGpsFix: _hasRealGpsFix,
@@ -5162,13 +5375,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreLoadTimeout?.cancel();
     _mapboxTerrainDiagnosticTimer?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
+    unawaited(_mapboxPanSubscription?.cancel());
+    _fallbackFollowAnimation?.dispose();
     _resortViewportTimer?.cancel();
     _resortData.dispose();
     _friendPresenceExpiryTimer?.cancel();
     _liveLocationHeartbeatTimer?.cancel();
     _incomingBumpTimer?.cancel();
     _stopLocationTracking();
-    unawaited(_leaderboardSubscription?.cancel());
     unawaited(_friendLinksSubscription?.cancel());
     unawaited(_incomingFriendInvitesSubscription?.cancel());
     for (final subscription in _friendProfileSubscriptions.values) {
@@ -5190,6 +5404,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _liveMapSnapshot.dispose();
     _navigationPlanNotifier.dispose();
     _friendMarkersNotifier.dispose();
+    _selectedFriendMapboxOffset.dispose();
     _cloudSyncStatusNotifier.dispose();
     _batteryPercentNotifier.dispose();
     _updateController.dispose();
@@ -5600,6 +5815,112 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void _showFriendDetails(_Friend friend) =>
       _showFriendDetailsByUid(friend.uid);
 
+  void _queueSelectedFriendProjection() {
+    if (!mounted ||
+        _selectedTab != 2 ||
+        !_useMapLibre ||
+        _mapLibreFailed ||
+        _selectedFriendUid == null ||
+        _mapLibreController == null) {
+      return;
+    }
+    _friendProjectionPending = true;
+    if (!_friendProjectionRunning) unawaited(_projectSelectedFriend());
+  }
+
+  Future<void> _projectSelectedFriend() async {
+    _friendProjectionRunning = true;
+    try {
+      while (_friendProjectionPending && mounted) {
+        _friendProjectionPending = false;
+        final uid = _selectedFriendUid;
+        final friend = uid == null ? null : _liveFriendWithUid(uid);
+        final controller = _mapLibreController;
+        if (friend == null || controller == null || _selectedTab != 2) continue;
+        final generation = _friendSelectionGeneration;
+        try {
+          final screen = await controller.map.pixelForCoordinate(
+            mapbox.Point(
+              coordinates: mapbox.Position(
+                friend.position.longitude,
+                friend.position.latitude,
+              ),
+            ),
+          );
+          if (!mounted ||
+              generation != _friendSelectionGeneration ||
+              !identical(controller, _mapLibreController) ||
+              _selectedTab != 2) {
+            continue;
+          }
+          if (!screen.x.isFinite || !screen.y.isFinite) {
+            throw StateError('Mapbox returned an invalid friend position.');
+          }
+          final wasHidden = _selectedFriendMapboxOffset.value == null;
+          _selectedFriendMapboxOffset.value = Offset(screen.x, screen.y);
+          if (wasHidden) {
+            unawaited(_refreshMapLibreSources(includeMap: false));
+          }
+        } on PlatformException catch (error) {
+          _reportFriendProjectionFailure(error, generation, controller);
+        } on MissingPluginException catch (error) {
+          _reportFriendProjectionFailure(error, generation, controller);
+        } on StateError catch (error) {
+          _reportFriendProjectionFailure(error, generation, controller);
+        }
+      }
+    } finally {
+      _friendProjectionRunning = false;
+    }
+  }
+
+  void _reportFriendProjectionFailure(
+    Object error,
+    int generation,
+    _MapboxStyleAdapter controller,
+  ) {
+    debugPrint('Could not position selected friend on map: $error');
+    if (!mounted ||
+        generation != _friendSelectionGeneration ||
+        !identical(controller, _mapLibreController)) {
+      return;
+    }
+    if (_selectedFriendMapboxOffset.value != null) {
+      _selectedFriendMapboxOffset.value = null;
+      unawaited(_refreshMapLibreSources(includeMap: false));
+    }
+  }
+
+  void _clearSelectedFriend() {
+    _mapboxTapGeneration++;
+    if (_selectedFriendUid == null) return;
+    _stopWatchingFriend();
+    _fallbackFollowAnimation?.stop();
+    final controller = _mapLibreController;
+    if (_useMapLibre && !_mapLibreFailed && controller != null) {
+      unawaited(_cancelFriendCameraAnimation(controller));
+    }
+    _friendSelectionGeneration++;
+    _selectedFriendMapboxOffset.value = null;
+    setState(() {
+      _friendCameraFollow.clear();
+      _friendMarkersNotifier.value = _createFriendMarkers();
+    });
+    unawaited(_refreshMapLibreSources(includeMap: false));
+  }
+
+  Future<void> _cancelFriendCameraAnimation(
+    _MapboxStyleAdapter controller,
+  ) async {
+    try {
+      await controller.map.cancelCameraAnimation();
+    } on PlatformException catch (error) {
+      debugPrint('Could not stop friend camera animation: $error');
+    } on MissingPluginException catch (error) {
+      debugPrint('Could not stop friend camera animation: $error');
+    }
+  }
+
   void _showFriendDetailsByUid(String uid) {
     final entry = _buildDailyLeaderboard()
         .where((item) => item.uid == uid)
@@ -5621,8 +5942,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       );
       return;
     }
-    setState(() => _selectedFriendUid = uid);
+    _mapboxTapGeneration++;
+    if (_selectedFriendUid != uid) {
+      _friendSelectionGeneration++;
+      _selectedFriendMapboxOffset.value = null;
+      setState(() {
+        _friendCameraFollow.select(uid, friend.position, friend.lastSeenAt);
+        _watchRequestFailed = false;
+        _friendMarkersNotifier.value = _createFriendMarkers();
+      });
+      unawaited(_refreshMapLibreSources(includeMap: false));
+    }
     _centerOnFriend(friend);
+    _queueSelectedFriendProjection();
     _requestFriendWatch(uid);
   }
 
@@ -5646,12 +5978,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         }
         _watchRequestThrottle.lastSentAt = DateTime.now();
         _outgoingWatchUid = uid;
-        setState(() {
-          _outgoingWatchExpiresAt = DateTime.now().add(
-            LocationWatchPolicy.watchDuration,
-          );
-          _watchRequestFailed = false;
-        });
+        setState(() => _watchRequestFailed = false);
         _watchWriteQueue = _watchWriteQueue.then((_) async {
           try {
             await _repository.requestLocationWatch(uid, widget.user.uid);
@@ -5670,7 +5997,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _watchRequestDebounce?.cancel();
     final uid = _outgoingWatchUid;
     _outgoingWatchUid = null;
-    _outgoingWatchExpiresAt = null;
     if (uid == null) return;
     _watchWriteQueue = _watchWriteQueue.then((_) async {
       try {
@@ -5689,23 +6015,76 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() => _selectedTab = 2);
       unawaited(_ensureLocationTracking());
     }
+    _followSelectedFriend(friend);
+  }
+
+  void _followSelectedFriend(_Friend friend) {
+    if (!mounted || _selectedTab != 2 || _selectedFriendUid != friend.uid) {
+      return;
+    }
+    _mapViewCenter = friend.position;
     if (_useMapLibre && !_mapLibreFailed) {
-      if (!changingTab) {
-        if (_mapLibreController != null) {
-          _moveMapLibreCamera(friend.position, 15);
-        } else {
-          _pendingFriendFocus = friend.position;
-        }
+      final controller = _mapLibreController;
+      if (controller != null) {
+        unawaited(_easeCameraToFriend(controller, friend.position));
       }
       return;
     }
-    if (changingTab) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _mapController.move(friend.position, 15);
-      });
-    } else {
-      _mapController.move(friend.position, 15);
+    if (!_fallbackMapReady) return;
+    _fallbackFollowStart = _mapController.camera.center;
+    _fallbackFollowTarget = friend.position;
+    var animation = _fallbackFollowAnimation;
+    if (animation == null) {
+      animation = AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 450),
+      )..addListener(_tickFallbackFriendCamera);
+      _fallbackFollowAnimation = animation;
     }
+    animation.forward(from: 0);
+  }
+
+  Future<void> _easeCameraToFriend(
+    _MapboxStyleAdapter controller,
+    LatLng target,
+  ) async {
+    try {
+      await controller.map.easeTo(
+        friendFollowCameraOptions(target),
+        mapbox.MapAnimationOptions(duration: 450),
+      );
+    } on PlatformException catch (error) {
+      debugPrint('Could not follow friend on Mapbox: $error');
+    } on MissingPluginException catch (error) {
+      debugPrint('Could not follow friend on Mapbox: $error');
+    }
+  }
+
+  void _tickFallbackFriendCamera() {
+    final animation = _fallbackFollowAnimation;
+    final start = _fallbackFollowStart;
+    final target = _fallbackFollowTarget;
+    if (!mounted ||
+        !_fallbackMapReady ||
+        _selectedTab != 2 ||
+        _selectedFriendUid == null ||
+        animation == null ||
+        start == null ||
+        target == null) {
+      animation?.stop();
+      return;
+    }
+    final t = Curves.easeOutCubic.transform(animation.value);
+    final longitudeDelta =
+        (target.longitude - start.longitude + 540) % 360 - 180;
+    final longitude = (start.longitude + longitudeDelta * t + 540) % 360 - 180;
+    _mapController.move(
+      LatLng(
+        start.latitude + (target.latitude - start.latitude) * t,
+        longitude,
+      ),
+      _mapController.camera.zoom,
+    );
   }
 
   void _navigateToFriend(_Friend friend) {
@@ -5949,7 +6328,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _handleMapFeatureTap() {
     final hits = _mapFeatureHitNotifier.value?.hitValues;
-    if (hits == null || hits.isEmpty) return;
+    if (hits == null || hits.isEmpty) {
+      _clearSelectedFriend();
+      return;
+    }
     _selectMapFeature(hits.first);
   }
 
@@ -5969,127 +6351,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final uid = _selectedFriendUid;
     final friend = uid == null ? null : _liveFriendWithUid(uid);
     if (friend == null) return const SizedBox.shrink();
-    final entry = _buildDailyLeaderboard()
-        .where((item) => item.uid == uid)
-        .firstOrNull;
-    final distance = _currentPosition == null
-        ? null
-        : const Distance().as(
-            LengthUnit.Meter,
-            _currentPosition!,
-            friend.position,
-          );
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 390),
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-      decoration: BoxDecoration(
-        color: _charcoal.withValues(alpha: 0.96),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.28),
-            blurRadius: 16,
-            offset: const Offset(0, 5),
-          ),
-        ],
+    return LiveFriendSelectionCard(
+      username: friend.username,
+      lastSeenAt: friend.lastSeenAt,
+      avatar: _AlpineAvatar(
+        username: friend.username,
+        avatarIndex: friend.avatarIndex,
+        photoBytes: friend.photoBytes,
+        size: 36,
       ),
-      child: Row(
-        children: [
-          _AlpineAvatar(
-            username: friend.username,
-            avatarIndex: friend.avatarIndex,
-            photoBytes: friend.photoBytes,
-            size: 48,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  friend.username,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: _ivory,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '${distance == null ? '--' : _formatNavigationDistance(distance)} · ${_friendLocationStatus(friend)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _mutedSlate, fontSize: 10),
-                ),
-                Text(
-                  _watchRequestFailed
-                      ? 'Live update unavailable'
-                      : _outgoingWatchUid == uid &&
-                            (_outgoingWatchExpiresAt?.isAfter(DateTime.now()) ??
-                                false)
-                      ? 'Updating live… · ${_relativeFriendUpdate(friend.lastSeenAt)}'
-                      : 'Last update ${_relativeFriendUpdate(friend.lastSeenAt)}',
-                  style: const TextStyle(color: _alpineBlue, fontSize: 10),
-                ),
-                if (entry != null)
-                  Text(
-                    '${entry.downhillDistanceKm.toStringAsFixed(1)} km today',
-                    style: const TextStyle(
-                      color: _champagne,
-                      fontSize: 9,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          _LuxuryScaleButton(
-            onTap: () => _navigateToFriend(friend),
-            child: Container(
-              height: 42,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [_champagne, _warmAmber],
-                ),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.navigation, size: 16, color: _obsidian),
-                  SizedBox(width: 5),
-                  Text(
-                    'Navigate',
-                    style: TextStyle(
-                      color: _obsidian,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: 'Refresh friend location',
-            onPressed: () => _requestFriendWatch(uid!),
-            icon: const Icon(Icons.refresh, size: 18, color: _ivory),
-          ),
-          IconButton(
-            tooltip: 'Close friend card',
-            onPressed: () {
-              _stopWatchingFriend();
-              setState(() => _selectedFriendUid = null);
-            },
-            icon: const Icon(Icons.close, size: 18, color: _mutedSlate),
-          ),
-        ],
-      ),
+      watchRequestFailed: _watchRequestFailed,
+      onRefresh: () => _requestFriendWatch(friend.uid),
+      onClose: _clearSelectedFriend,
+      onNavigate: () => _navigateToFriend(friend),
     );
   }
 
@@ -6296,7 +6570,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           resortId: _telemetrySelection.active?.id,
           preferResortCenter: _telemetrySelection.manuallySelected,
           focusRevision: _telemetrySelection.focusRevision,
-          trackSegments: live.trackSegments,
+          trackSegments: live.telemetryTrackSegments,
           trackRevision: live.trackRevision,
           features: _telemetryFeatures,
           is3DEnabled: _is3DEnabled,
@@ -6455,6 +6729,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             fontSize: 25,
             fontWeight: FontWeight.w700,
             letterSpacing: -0.5,
+            fontFamily: krvrDisplayFontFamily,
           ),
         ),
         const SizedBox(height: 4),
@@ -7303,6 +7578,21 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       minZoom: 4,
                       maxZoom: 17.5,
                       backgroundColor: Colors.transparent,
+                      onTap: (_, _) => _clearSelectedFriend(),
+                      onMapEvent: (event) {
+                        if (isManualLiveFriendPan(event)) _clearSelectedFriend();
+                      },
+                      onMapReady: () {
+                        if (!mounted || _selectedTab != 2 || _useMapLibre) {
+                          return;
+                        }
+                        _fallbackMapReady = true;
+                        final selected = _selectedFriendUid;
+                        final friend = selected == null
+                            ? null
+                            : _liveFriendWithUid(selected);
+                        if (friend != null) _followSelectedFriend(friend);
+                      },
                       onPositionChanged: (camera, _) {
                         _mapViewCenter = camera.center;
                         _mapViewZoom = camera.zoom;
@@ -7443,6 +7733,39 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       ),
                     ],
                   ),
+                ),
+              ),
+            if (_useMapLibre && !_mapLibreFailed && _selectedFriendUid != null)
+              Positioned.fill(
+                child: ValueListenableBuilder<Offset?>(
+                  valueListenable: _selectedFriendMapboxOffset,
+                  builder: (context, offset, child) {
+                    final friend = _liveFriendWithUid(_selectedFriendUid!);
+                    if (offset == null || friend == null) {
+                      return const SizedBox.shrink();
+                    }
+                    return Stack(
+                      children: [
+                        Positioned(
+                          left: offset.dx - liveFriendPinExtent / 2,
+                          top: offset.dy - liveFriendPinExtent,
+                          child: LiveFriendMapPin(
+                            key: ValueKey(friend.uid),
+                            username: friend.username,
+                            avatar: _AlpineAvatar(
+                              username: friend.username,
+                              avatarIndex: friend.avatarIndex,
+                              photoBytes: friend.photoBytes,
+                              size: 38,
+                            ),
+                            isLive: friend.isLive,
+                            selected: true,
+                            onTap: () => _showFriendDetails(friend),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
             Positioned.fill(child: MapEdgeZoom(onZoom: _zoomMap)),
@@ -7647,13 +7970,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (index == _selectedTab) return;
     unawaited(HapticFeedback.selectionClick());
     if (index == 2) {
-      _prepareMapEntry();
+      final uid = _selectedFriendUid;
+      final friend = uid == null ? null : _liveFriendWithUid(uid);
+      _prepareMapEntry(target: friend?.position);
     } else if (_selectedTab == 2) {
       _stopWatchingFriend();
+      _fallbackFollowAnimation?.stop();
+      _fallbackMapReady = false;
+      unawaited(_mapboxPanSubscription?.cancel());
+      _mapboxPanSubscription = null;
+      _friendSelectionGeneration++;
+      _selectedFriendMapboxOffset.value = null;
       _resortViewportGeneration++;
       _resortViewportTimer?.cancel();
       _cancelMapEntryCentering();
-      _pendingFriendFocus = null;
       _mapLibreStyleReady = false;
       _mapboxTerrainUpdating = false;
       _mapLibreStyleLoaded = false;
@@ -7663,11 +7993,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _mapLibreLiveUpdateTimer?.cancel();
     }
     setState(() => _selectedTab = index);
+    if (index == 2 && _selectedFriendUid != null) {
+      _requestFriendWatch(_selectedFriendUid!);
+    }
     if (index == 0 && _selectedHomeSection == _HomeSection.home) {
       _refreshHomeWeather();
     }
     if (_shouldTrackLocation) {
-      if (index == 2 && !_hasRecentGpsFix) {
+      if (index == 2 &&
+          _selectedFriendUid == null &&
+          !_hasRecentGpsFix) {
         unawaited(_centerMapOnEntry());
       } else {
         unawaited(_ensureLocationTracking());
@@ -7851,6 +8186,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               fontWeight: FontWeight.w900,
               letterSpacing: 1.5,
               color: _ivory,
+              fontFamily: krvrDisplayFontFamily,
             ),
             children: [
               TextSpan(
@@ -8307,141 +8643,6 @@ class _AlpineAvatar extends StatelessWidget {
       ),
     );
   }
-}
-
-class _PremiumFriendMapMarker extends StatelessWidget {
-  final _Friend friend;
-  final VoidCallback onTap;
-
-  const _PremiumFriendMapMarker({required this.friend, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final statusColor = friend.isLive ? const Color(0xFF36A768) : _champagne;
-    return _LuxuryScaleButton(
-      onTap: onTap,
-      child: SizedBox(
-        width: 138,
-        height: 118,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 88,
-              constraints: const BoxConstraints(minHeight: 22, maxHeight: 28),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(
-                color: _charcoal.withValues(alpha: 0.96),
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x66000000),
-                    blurRadius: 8,
-                    offset: Offset(0, 3),
-                  ),
-                ],
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                friend.username,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: _ivory,
-                  fontSize: 10,
-                  height: 1.0,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ),
-            const SizedBox(height: 4),
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Container(
-                  width: 66,
-                  height: 66,
-                  decoration: BoxDecoration(
-                    color: _charcoal,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.82),
-                      width: 1.5,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.34),
-                        blurRadius: 14,
-                        offset: const Offset(0, 7),
-                      ),
-                      BoxShadow(
-                        color: statusColor.withValues(alpha: 0.22),
-                        blurRadius: 9,
-                        offset: const Offset(0, 2),
-                      ),
-                    ],
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: _AlpineAvatar(
-                      username: friend.username,
-                      avatarIndex: friend.avatarIndex,
-                      photoBytes: friend.photoBytes,
-                      size: 56,
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: -1,
-                  bottom: 4,
-                  child: Container(
-                    width: 13,
-                    height: 13,
-                    decoration: BoxDecoration(
-                      color: statusColor,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: _ivory, width: 2),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: 27,
-                  bottom: -9,
-                  child: CustomPaint(
-                    size: const Size(12, 12),
-                    painter: _SquirclePinPointPainter(),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SquirclePinPointPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final path = ui.Path()
-      ..moveTo(size.width / 2, size.height)
-      ..quadraticBezierTo(0, size.height * 0.25, size.width / 2, 0)
-      ..quadraticBezierTo(
-        size.width,
-        size.height * 0.25,
-        size.width / 2,
-        size.height,
-      )
-      ..close();
-    canvas.drawShadow(path, Colors.black54, 4, true);
-    canvas.drawPath(path, Paint()..color = _charcoal);
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _LeaderboardCard extends StatelessWidget {
@@ -9014,6 +9215,7 @@ class _MyAccountScreenState extends State<_MyAccountScreen> {
             fontSize: 14,
             fontWeight: FontWeight.w700,
             letterSpacing: 1,
+            fontFamily: krvrDisplayFontFamily,
           ),
         ),
         flexibleSpace: const DecoratedBox(

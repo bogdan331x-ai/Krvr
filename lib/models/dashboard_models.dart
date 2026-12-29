@@ -358,6 +358,7 @@ class _LiveMapSnapshot {
   final LatLng? position;
   final double? accuracyM;
   final List<List<LatLng>> trackSegments;
+  final List<List<LatLng>> telemetryTrackSegments;
   final int trackRevision;
   final String locationStatus;
   final bool hasRealGpsFix;
@@ -366,6 +367,7 @@ class _LiveMapSnapshot {
     required this.position,
     required this.accuracyM,
     required this.trackSegments,
+    required this.telemetryTrackSegments,
     required this.trackRevision,
     required this.locationStatus,
     required this.hasRealGpsFix,

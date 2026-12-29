@@ -48,7 +48,9 @@ class AuthScreen extends StatefulWidget {
 }
 
 class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
-  static const _title = 'Welcome to Krvr';
+  static const _titleFirstLine = 'Welcome to';
+  static const _titleSecondLine = 'Krvr';
+  static const _title = '$_titleFirstLine $_titleSecondLine';
 
   late final AnimationController _titleController = AnimationController(
     vsync: this,
@@ -120,20 +122,36 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       builder: (context, _) => Semantics(
         label: _title,
         child: ExcludeSemantics(
-          child: Wrap(
-            alignment: WrapAlignment.center,
+          child: Column(
+            key: const ValueKey('auth-title'),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              for (var i = 0; i < letters; i++)
-                if (_title[i] == ' ')
-                  const SizedBox(width: 12)
-                else
-                  _letter(i, letters),
+              _titleLine(0, _titleFirstLine.length, letters),
+              _titleLine(_titleFirstLine.length + 1, letters, letters),
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _titleLine(int start, int end, int letters) => FittedBox(
+    fit: BoxFit.scaleDown,
+    child: Row(
+      key: ValueKey('auth-title-line-$start'),
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        for (var i = start; i < end; i++)
+          if (_title[i] == ' ')
+            const SizedBox(width: 12)
+          else
+            _letter(i, letters),
+      ],
+    ),
+  );
 
   Widget _letter(int index, int count) {
     final start = index / count * 0.7;
@@ -146,11 +164,15 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
         offset: Offset(0, (1 - t) * 14),
         child: Text(
           _title[index],
+          textAlign: TextAlign.center,
           style: TextStyle(
-            color: index >= 11 ? _authOrangeLight : _authIvory,
+            color: index > _titleFirstLine.length
+                ? _authOrangeLight
+                : _authIvory,
             fontSize: 36,
             fontWeight: FontWeight.w900,
             letterSpacing: 0.3,
+            fontFamily: krvrDisplayFontFamily,
           ),
         ),
       ),

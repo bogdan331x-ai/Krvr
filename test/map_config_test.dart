@@ -58,6 +58,30 @@ void main() {
     expect(messages.single, contains('--dart-define-from-file='));
   });
 
+  test('Missing native channel is a silent token fallback', () async {
+    if (MapConfig.accessToken.isNotEmpty) return;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel('krvr/map_config');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      throw MissingPluginException();
+    });
+    final messages = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      if (message != null) messages.add(message);
+    };
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+      debugPrint = previousDebugPrint;
+    });
+
+    expect(await MapConfig.resolveAccessToken(), isEmpty);
+    expect(messages, isEmpty);
+  });
+
   test(
     'Dart-defined token takes priority over Android configuration',
     () async {

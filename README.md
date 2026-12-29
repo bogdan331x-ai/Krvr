@@ -58,10 +58,15 @@ flutter build apk --release --dart-define-from-file=mapbox.local.json
 adb -s <android-device-id> install -r build\app\outputs\flutter-apk\app-release.apk
 ```
 
+The VS Code launch configuration also passes `mapbox.local.json` as Dart
+defines. On Android, when no Dart token is defined, the app optionally falls
+back to an Android string resource named `mapbox_access_token`. Do not commit
+token-bearing resource files; if neither source is configured, the app reports
+the missing token.
+
 The define is compiled into the APK, not loaded from the local file on the
 phone. Rebuild and reinstall an existing APK if the token was missing. The
-Android method-channel fallback has no native handler in this project; neither
-the app manifest nor app resources provide a token. Do not uninstall an existing
+project does not include a native token resource. Do not uninstall an existing
 app to work around a signing mismatch without backing up its data.
 
 For the GitHub release workflow, configure repository secrets
@@ -175,6 +180,9 @@ Existing accounts publish their activity count on their next successful account
 save, so older profiles may temporarily show the count as unavailable.
 The friends leaderboard includes friends without a live location; location
 actions are available only while their shared location is available.
+On the map, tap a friend's compact pin to see their name and the age of their
+last location update. The map follows their location while selected; dragging
+the map, tapping empty space, or closing the card stops following.
 
 ## Session history and GPX
 
@@ -182,6 +190,11 @@ Telemetry shows the recorded route above an expandable stats sheet. Start a
 session, then use Pause/Resume or Stop. Pausing excludes time and movement from
 the recording while live GPS and opted-in location sharing continue. Resuming
 starts a new route segment, including for short pauses.
+Starting a new session also enables live location sharing when signed in; the
+manual toggle can still turn it off during the session. Stopping the session
+turns sharing off, including a previous manual opt-in. Automatic session sharing
+is not saved as a persistent opt-in. GPS recording remains local if sharing is
+unavailable; when offline, the stop update reaches Firestore after reconnection.
 On Android and iOS, accepted samples are written to a per-account SQLite
 recording while the session is active, without requiring mobile data. If the
 app is interrupted, the saved recording reopens paused; resume or finish it.
@@ -189,6 +202,8 @@ Samples still being written when the process is killed may be lost. A storage
 error pauses the recording and must be resolved before resuming. Raw local
 samples remain until the session or account is deleted. This buffer and
 interrupted-session recovery are not available on web or desktop.
+When a saved session beats the previous personal top speed and exceeds 50 km/h,
+Telemetry celebrates the new record; lower records are still saved normally.
 
 Android background recording uses an ongoing location notification. Enable
 precise location, allow background location and consider setting battery use to
