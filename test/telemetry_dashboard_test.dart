@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/widgets/telemetry_dashboard.dart';
 import 'package:flutter_application_ski/widgets/scroll_edge_fade.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
+import 'package:flutter_application_ski/ui/liquid_glass.dart';
 
 import 'helpers/space_test_fonts.dart';
 
@@ -114,9 +115,9 @@ void main() {
           }
 
           void expectSheetStartsAtHandle() {
-            final sheetTop = tester.getTopLeft(
-              find.byKey(const ValueKey('telemetry-stats-sheet')),
-            ).dy;
+            final sheetTop = tester
+                .getTopLeft(find.byKey(const ValueKey('telemetry-stats-sheet')))
+                .dy;
             final handleTop = tester
                 .getTopLeft(
                   find.byKey(const ValueKey('telemetry-sheet-handle')),
@@ -146,9 +147,11 @@ void main() {
           await tester.tapAt(
             Offset(
               5,
-              tester.getTopLeft(
-                    find.byKey(const ValueKey('telemetry-stats-sheet')),
-                  ).dy -
+              tester
+                      .getTopLeft(
+                        find.byKey(const ValueKey('telemetry-stats-sheet')),
+                      )
+                      .dy -
                   5,
             ),
           );
@@ -238,6 +241,51 @@ void main() {
       expect(handle.top - sheet.top, inInclusiveRange(0, 20));
     });
   }
+
+  testWidgets('split controls fit a compact screen with enlarged text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var paused = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => TelemetryDashboard(
+              isRecording: true,
+              isPaused: paused,
+              routeMap: const SizedBox(),
+              speedKmh: 0,
+              maxSpeedKmh: 0,
+              duration: '00:00:00',
+              distanceKm: 0,
+              downhillKm: 0,
+              verticalM: 0,
+              lifts: 0,
+              pisteCount: 0,
+              liftCount: 0,
+              altitudeM: 0,
+              onStartStop: () {},
+              onPauseResume: () => setState(() => paused = !paused),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Pause'));
+    await tester.pumpAndSettle();
+    expect(find.text('Resume'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('stats sheet expands by dragging on a compact phone', (
     tester,
@@ -351,6 +399,44 @@ void main() {
     expect(dividers, findsNWidgets(2));
     expect(tester.getSize(dividers.first), const Size(1, 28));
     final startButton = find.widgetWithText(FilledButton, 'Start Session');
+    final leftSurface = find.byKey(const ValueKey('session-left-surface'));
+    final rightSurface = find.byKey(const ValueKey('session-right-surface'));
+    final controlStrip = find.byKey(const ValueKey('session-controls-strip'));
+    void expectIndependentSurfaces() {
+      expect(
+        find.descendant(
+          of: controlStrip,
+          matching: find.byType(BackdropFilter),
+        ),
+        findsNothing,
+      );
+      final surfaces = [
+        tester.getRect(leftSurface),
+        if (rightSurface.evaluate().isNotEmpty) tester.getRect(rightSurface),
+      ];
+      final decorations = find.descendant(
+        of: controlStrip,
+        matching: find.byType(DecoratedBox),
+      );
+      for (final element in decorations.evaluate()) {
+        final rect = tester.getRect(find.byWidget(element.widget));
+        expect(
+          surfaces.any(
+            (surface) =>
+                rect.left >= surface.left - 0.01 &&
+                rect.top >= surface.top - 0.01 &&
+                rect.right <= surface.right + 0.01 &&
+                rect.bottom <= surface.bottom + 0.01,
+          ),
+          isTrue,
+          reason: 'A decoration extends outside the individual button surfaces',
+        );
+      }
+    }
+
+    final initialSurface = tester.getRect(leftSurface);
+    final fullWidth = initialSurface.width;
+    expectIndependentSurfaces();
     expect(tester.getBottomLeft(startButton).dy, 794);
     final startStyle = tester.widget<FilledButton>(startButton).style!;
     final startShape = startStyle.shape!.resolve(<WidgetState>{});
@@ -359,11 +445,55 @@ void main() {
       BorderRadius.circular(12),
     );
     await tester.tap(find.text('Start Session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    final leftDuringSplit = tester.getRect(leftSurface);
+    final rightDuringSplit = tester.getRect(rightSurface);
+    expect(leftDuringSplit.width, greaterThan((fullWidth - 12) / 2));
+    expect(leftDuringSplit.width, lessThan(fullWidth));
+    expect(rightDuringSplit.width, closeTo(leftDuringSplit.width, 0.1));
+    expect(leftDuringSplit.left, closeTo(initialSurface.left, 0.1));
+    expect(rightDuringSplit.right, closeTo(initialSurface.right, 0.1));
+    expectIndependentSurfaces();
+    final pauseGesture = await tester.startGesture(
+      tester.getCenter(find.text('Pause')),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    await pauseGesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Resume'), findsOneWidget);
+    await tester.tap(find.text('Resume'));
     await tester.pumpAndSettle();
     expect(find.text('Pause'), findsOneWidget);
     expect(find.text('Stop'), findsOneWidget);
+    expect(find.byKey(const ValueKey('session-split-row')), findsOneWidget);
+    final leftFinal = tester.getRect(leftSurface);
+    final rightFinal = tester.getRect(rightSurface);
+    expect(leftFinal.left, closeTo(initialSurface.left, 0.01));
+    expect(rightFinal.right, closeTo(initialSurface.right, 0.01));
+    expect(rightFinal.left - leftFinal.right, closeTo(12, 0.01));
+    expect(leftFinal.width, closeTo(rightFinal.width, 0.01));
+    expectIndependentSurfaces();
     final pauseButton = find.widgetWithText(FilledButton, 'Pause');
     final stopButton = find.widgetWithText(FilledButton, 'Stop');
+    for (final (surface, accent) in [
+      (leftSurface, SpacePalette.orange),
+      (rightSurface, SpacePalette.red),
+    ]) {
+      final glass = tester.widget<KrvrLiquidGlassSurface>(
+        find.descendant(
+          of: surface,
+          matching: find.byType(KrvrLiquidGlassSurface),
+        ),
+      );
+      expect(glass.tint, accent);
+      expect(glass.specularTint, accent);
+      expect(glass.blur, isFalse);
+      expect(
+        find.descendant(of: surface, matching: find.byType(ClipRRect)),
+        findsOneWidget,
+      );
+    }
     for (final button in [pauseButton, stopButton]) {
       expect(tester.getBottomLeft(button).dy, 794);
       final shape = tester
@@ -395,9 +525,75 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('SESSION PAUSED'), findsOneWidget);
     await tester.tap(find.text('Stop'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(
+      tester.getSize(leftSurface).width,
+      greaterThan((fullWidth - 12) / 2),
+    );
+    expect(tester.getSize(leftSurface).width, lessThan(fullWidth));
+    expectIndependentSurfaces();
     await tester.pumpAndSettle();
     expect(stops, 1);
     expect(find.text('Start Session'), findsOneWidget);
+    expectIndependentSurfaces();
+    await tester.tap(find.text('Start Session'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    final stopGesture = await tester.startGesture(
+      tester.getCenter(find.text('Stop')),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    await stopGesture.up();
+    await tester.pumpAndSettle();
+    expect(stops, 2);
+    expect(find.text('Start Session'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('restored and reduced-motion sessions show their final state', (
+    tester,
+  ) async {
+    var recording = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: true),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => TelemetryDashboard(
+              isRecording: recording,
+              isPaused: recording,
+              routeMap: const SizedBox(),
+              speedKmh: 0,
+              maxSpeedKmh: 0,
+              duration: '00:00:00',
+              distanceKm: 0,
+              downhillKm: 0,
+              verticalM: 0,
+              lifts: 0,
+              pisteCount: 0,
+              liftCount: 0,
+              altitudeM: 0,
+              onStartStop: () => setState(() => recording = !recording),
+              onPauseResume: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Resume'), findsOneWidget);
+    expect(find.text('Stop'), findsOneWidget);
+    expect(find.text('Start Session'), findsNothing);
+    await tester.tap(find.text('Stop'));
+    await tester.pump();
+    expect(find.text('Start Session'), findsOneWidget);
+    expect(find.text('Stop'), findsNothing);
+    await tester.tap(find.text('Start Session'));
+    await tester.pump();
+    expect(find.text('Resume'), findsOneWidget);
+    expect(find.text('Stop'), findsOneWidget);
   });
 }

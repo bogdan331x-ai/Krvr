@@ -104,7 +104,7 @@ class ResortIndex {
   }) {
     if (zoom < 11.5) return [];
     const distance = Distance();
-    const margin = 0.04;
+    const margin = 0.02;
     final visible = resorts.where((resort) {
       final point = resort.position;
       final inLongitude = west <= east
@@ -115,10 +115,7 @@ class ResortIndex {
           point.latitude >= south - margin &&
           point.latitude <= north + margin &&
           inLongitude;
-      final nearby =
-          (point.latitude - center.latitude).abs() < 0.11 &&
-          distance(center, point) <= 12000;
-      return inBounds || nearby;
+      return inBounds;
     }).toList();
     visible.sort(
       (a, b) =>

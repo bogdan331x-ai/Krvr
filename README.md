@@ -23,7 +23,7 @@ return to Sign in or reset their password.
 
 ## Android releases
 
-Current app version: 0.3.3 (build 35). See [CHANGELOG.md](CHANGELOG.md) for
+Current app version: 0.3.5 (build 37). See [CHANGELOG.md](CHANGELOG.md) for
 release notes and known limitations.
 
 Regenerate launcher icons with `dart run flutter_launcher_icons`. Version 0.14.4
@@ -78,7 +78,7 @@ URL used in `mapbox.local.json`. The workflow requires this variable so a
 missing override cannot silently change the release map's style. Both the token
 and style URL are compiled into the APK.
 The workflow builds the requested tag and refuses a tag that does not match the
-app version. Publish `v0.3.3+35` with the signed APK to make this build visible
+app version. Publish `v0.3.5+37` with the signed APK to make this build visible
 to installations on an earlier build. Each release must increase Android's build number and use the
 same signing key as existing installations.
 
@@ -136,16 +136,24 @@ relief, with modest elevation exaggeration on supported platforms. The selected
 mode lasts for the current app session.
 
 Search the bundled global resort index by name or country from the Map or
-Weather screen. Resort pins cluster when zoomed out; at zoom 11.5 and above,
-nearby and visible piste data is loaded and removed again when leaving the area.
-Remote resort details are cached locally for up to 12 resorts. Ischgl and
-Sinaia prefer their bundled GeoJSON datasets, including offline; their remote
-details are cached as a fallback when available.
+Weather screen. Approximate, extensible perimeters select Sölden and Ischgl
+from the current GPS fix; dragging outside the selected perimeter switches to
+the new resort or viewport after a short debounce. Elsewhere, at zoom 11.5 and
+above, details for indexed resorts in the buffered viewport are loaded; the
+index is not a complete spatial inventory of every piste. Resort pins cluster
+when zoomed out. Parsed resort details stay in memory during the app session.
+Remote details are also cached locally for up to 12 resorts; after seven days,
+cached details remain available while a refresh runs in the background. Ischgl
+and Sinaia prefer bundled GeoJSON, including offline. Unchanged piste sources
+are retained across tab switches and movements within a resort.
+Perimeters are approximations, not official resort boundaries.
 
 The dots on the left highlight easy (blue), intermediate (red), hard (black),
 or lift lines. Tap the active dot again to restore all lines. Green novice and
 unknown-difficulty pistes remain visible, but are dimmed while a category is
-selected.
+selected. Tap near a piste or lift to open its details; tap empty map space or
+the close button to dismiss it. Changing tabs or resort data clears the
+selection.
 
 On Android and iOS, the current MapLibre plugin supports camera pitch and
 hillshade but not a raised terrain mesh; real DEM terrain is available on web.
@@ -172,6 +180,9 @@ shared only with users the owner has added as friends. Deploy the updated
 `firestore.rules` before using this feature; existing users publish their
 thumbnail on their next account save.
 
+Main tabs are initialized on first use and retained between switches. Inactive
+tabs pause Flutter animations and nonessential map refresh timers.
+
 Friend search shows a profile preview before sending an invite. The public
 profile exposes the preset avatar and the total number of recorded activities
 to signed-in users; sessions stay private and photos are shared only with
@@ -182,7 +193,14 @@ The friends leaderboard includes friends without a live location; location
 actions are available only while their shared location is available.
 On the map, tap a friend's compact pin to see their name and the age of their
 last location update. The map follows their location while selected; dragging
-the map, tapping empty space, or closing the card stops following.
+the map, tapping empty space, or closing the card stops following. The camera
+ignores movements under 3 meters, coalesces rapid updates, and uses a short
+prediction capped at 6 meters for recent, plausible fixes. Prediction affects
+only the follow camera, not shared locations, pins, or recorded GPS samples.
+
+Controls use a shared grey glass surface. Backdrop blur is opt-in and nested
+surfaces reuse the existing blur; the reusable glass slider uses a value
+notifier so its updates need not rebuild the surrounding screen.
 
 ## Session history and GPX
 

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'services/google_auth_service.dart';
 import 'services/password_reset.dart';
 import 'theme/space_theme.dart';
+import 'ui/liquid_glass.dart';
 import 'widgets/legal_document_sheet.dart';
 
 const _authObsidian = SpacePalette.background;
@@ -341,35 +342,20 @@ class _PressableButtonState extends State<_PressableButton> {
 
   @override
   Widget build(BuildContext context) {
-    final foreground = widget.filled ? _authObsidian : _authIvory;
+    final foreground = widget.filled ? _authOrangeLight : _authIvory;
     return AnimatedScale(
       scale: _pressed ? 0.96 : 1,
-      duration: const Duration(milliseconds: 110),
+      duration: krvrGlassMotionDuration(
+        context,
+        const Duration(milliseconds: 110),
+      ),
       curve: Curves.easeOut,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: widget.filled
-              ? const LinearGradient(
-                  colors: [_authOrangeLight, _authGold, _authOrangeDeep],
-                )
-              : null,
-          color: widget.filled ? null : _authSlate.withValues(alpha: 0.82),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: _authOrangeLight.withValues(
-              alpha: widget.filled ? 0.4 : 0.2,
-            ),
-          ),
-          boxShadow: widget.filled
-              ? [
-                  BoxShadow(
-                    color: _authGold.withValues(alpha: 0.18),
-                    blurRadius: 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ]
-              : null,
-        ),
+      child: KrvrLiquidGlassSurface(
+        variant: KrvrLiquidGlassVariant.button,
+        borderRadius: BorderRadius.circular(18),
+        blur: true,
+        highContrast: true,
+        pressed: _pressed,
         child: Material(
           color: Colors.transparent,
           borderRadius: BorderRadius.circular(18),

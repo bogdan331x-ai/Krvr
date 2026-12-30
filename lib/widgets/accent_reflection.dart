@@ -2,6 +2,8 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../ui/liquid_glass.dart';
+
 class AccentReflection extends StatelessWidget {
   const AccentReflection({
     super.key,
@@ -25,13 +27,19 @@ class AccentReflection extends StatelessWidget {
     final position = (selectedIndex + 0.5) / itemCount;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: position, end: position),
-      duration: const Duration(milliseconds: 260),
+      duration: krvrGlassMotionDuration(
+        context,
+        const Duration(milliseconds: 260),
+      ),
       curve: Curves.easeOutCubic,
       child: child,
       builder: (context, animatedPosition, child) =>
           TweenAnimationBuilder<Color?>(
             tween: ColorTween(begin: accent, end: accent),
-            duration: const Duration(milliseconds: 260),
+            duration: krvrGlassMotionDuration(
+              context,
+              const Duration(milliseconds: 260),
+            ),
             curve: Curves.easeOutCubic,
             child: child,
             builder: (context, animatedAccent, child) => CustomPaint(

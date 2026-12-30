@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_application_ski/screens/weather_screen.dart';
 import 'package:flutter_application_ski/services/resort_data_service.dart';
 import 'package:flutter_application_ski/services/resort_index.dart';
+import 'package:flutter_application_ski/services/resort_map_selection.dart';
 import 'package:flutter_application_ski/services/telemetry_resort_selection.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
 import 'package:flutter_application_ski/ski_map_data.dart';
@@ -21,39 +22,42 @@ const otherId = 'abcdefabcdefabcdefabcdefabcdefabcdefabcd';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('telemetry follows GPS and preserves a manual selection until a move', () {
-    const first = Resort(
-      id: resortId,
-      name: 'First',
-      country: 'A',
-      position: LatLng(46, 10),
-    );
-    const second = Resort(
-      id: otherId,
-      name: 'Second',
-      country: 'B',
-      position: LatLng(45, 25),
-    );
-    final selection = TelemetryResortSelection();
-    expect(selection.active, isNull);
-    selection.observeGps(null);
-    expect(selection.active, isNull);
-    selection.observeGps(first);
-    expect(selection.active, first);
-    selection.select(second);
-    selection.observeGps(first);
-    selection.observeGps(null);
-    expect(selection.active, second);
-    expect(selection.manuallySelected, isTrue);
-    selection.observeGps(first);
-    expect(selection.active, second);
-    expect(selection.manuallySelected, isTrue);
-    selection.observeGps(second);
-    expect(selection.active, second);
-    expect(selection.manuallySelected, isFalse);
-    selection.observeGps(null);
-    expect(selection.active, isNull);
-  });
+  test(
+    'telemetry follows GPS and preserves a manual selection until a move',
+    () {
+      const first = Resort(
+        id: resortId,
+        name: 'First',
+        country: 'A',
+        position: LatLng(46, 10),
+      );
+      const second = Resort(
+        id: otherId,
+        name: 'Second',
+        country: 'B',
+        position: LatLng(45, 25),
+      );
+      final selection = TelemetryResortSelection();
+      expect(selection.active, isNull);
+      selection.observeGps(null);
+      expect(selection.active, isNull);
+      selection.observeGps(first);
+      expect(selection.active, first);
+      selection.select(second);
+      selection.observeGps(first);
+      selection.observeGps(null);
+      expect(selection.active, second);
+      expect(selection.manuallySelected, isTrue);
+      selection.observeGps(first);
+      expect(selection.active, second);
+      expect(selection.manuallySelected, isTrue);
+      selection.observeGps(second);
+      expect(selection.active, second);
+      expect(selection.manuallySelected, isFalse);
+      selection.observeGps(null);
+      expect(selection.active, isNull);
+    },
+  );
 
   test('first GPS fix does not override an earlier manual selection', () {
     const selected = Resort(
@@ -149,7 +153,7 @@ void main() {
     expect(thresholdIndex.nearest(const LatLng(0.181, 0)), isNull);
   });
 
-  test('viewport loading starts at zoom 11.5 and includes nearby resorts', () {
+  test('viewport loading starts at zoom 11.5 and excludes distant resorts', () {
     final index = ResortIndex([
       const Resort(
         id: resortId,
@@ -173,8 +177,78 @@ void main() {
       east: 10.01,
     );
     expect(atZoom(11.49), isEmpty);
-    expect(atZoom(11.5).map((resort) => resort.id), [resortId]);
+    expect(atZoom(11.5), isEmpty);
   });
+
+  test(
+    'GPS locks the resort until a manual pan leaves its perimeter',
+    () async {
+      final index = await ResortIndex.load();
+      final selection = ResortMapSelection();
+      const solden = '78e5f98d8527df7216b08962f372659abcd4f711';
+      const ischgl = '7c2f2690d339d9df6f820e7c6e596a9b0ba3dce5';
+      selection.observeGps(index, const LatLng(46.95, 10.97));
+      expect(selection.active?.id, solden);
+      selection.moveManually(index, const LatLng(46.93, 10.95));
+      expect(selection.active?.id, solden);
+      selection.observeGps(index, const LatLng(46.97, 10.32));
+      expect(selection.active?.id, solden);
+      selection.moveManually(index, const LatLng(46.97, 10.32));
+      expect(selection.active?.id, ischgl);
+      selection.moveManually(index, const LatLng(47.2, 10.6));
+      expect(selection.active, isNull);
+      selection.reset();
+      selection.observeGps(index, const LatLng(47.2, 10.6));
+      expect(selection.active, isNull);
+    },
+  );
+
+  test(
+    'viewport filter includes crossing segments and excludes distant lines',
+    () {
+      final dataset = parseSkiMapGeoJson(
+        jsonEncode({
+          'type': 'FeatureCollection',
+          'features': [
+            for (final (id, coordinates) in [
+              (
+                'crossing',
+                [
+                  [9.9, 46.0],
+                  [10.1, 46.0],
+                ],
+              ),
+              (
+                'distant',
+                [
+                  [11.0, 47.0],
+                  [11.1, 47.1],
+                ],
+              ),
+            ])
+              {
+                'type': 'Feature',
+                'id': id,
+                'properties': {'piste:type': 'downhill', 'name': id},
+                'geometry': {'type': 'LineString', 'coordinates': coordinates},
+              },
+          ],
+        }),
+      );
+      const bounds = BufferedMapBounds(
+        south: 45.99,
+        north: 46.01,
+        west: 9.99,
+        east: 10.01,
+      );
+      expect(
+        dataset.features
+            .where(bounds.intersects)
+            .map((feature) => feature.name),
+        ['crossing'],
+      );
+    },
+  );
 
   test(
     'remote details preserve piste difficulty, labels, and lift geometry',
@@ -261,6 +335,163 @@ void main() {
       offline.dispose();
     },
   );
+
+  test(
+    'expired cache is returned before the background refresh finishes',
+    () async {
+      final oldRaw = jsonEncode({'id': resortId, 'runs': [], 'lifts': []});
+      final newRaw = jsonEncode({
+        'id': resortId,
+        'runs': [
+          {
+            'coords': [
+              [10, 46],
+              [10.01, 46.01],
+            ],
+          },
+        ],
+        'lifts': [],
+      });
+      final key = 'resort-detail-v2-$resortId';
+      SharedPreferences.setMockInitialValues({
+        key: oldRaw,
+        '$key-saved-at': DateTime.now()
+            .subtract(const Duration(days: 8))
+            .millisecondsSinceEpoch,
+      });
+      final response = Completer<http.Response>();
+      final requestStarted = Completer<void>();
+      final refreshed = Completer<SkiMapDataset>();
+      var requests = 0;
+      final service = ResortDataService(
+        onRefreshed: (_, dataset) => refreshed.complete(dataset),
+        client: MockClient((_) {
+          requests++;
+          requestStarted.complete();
+          return response.future;
+        }),
+      );
+      const resort = Resort(
+        id: resortId,
+        name: 'First',
+        country: 'A',
+        position: LatLng(46, 10),
+      );
+      expect((await service.load(resort)).pisteCount, 0);
+      await requestStarted.future.timeout(const Duration(seconds: 5));
+      expect(requests, 1);
+      response.complete(http.Response(newRaw, 200));
+      expect(
+        (await refreshed.future.timeout(const Duration(seconds: 5))).pisteCount,
+        1,
+      );
+      final prefs = await SharedPreferences.getInstance();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (prefs.getString(key) != newRaw &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(prefs.getString(key), newRaw);
+      service.dispose();
+    },
+  );
+
+  test('RAM cache survives revisits and refreshes once after TTL', () async {
+    SharedPreferences.setMockInitialValues({});
+    var now = DateTime(2026, 1, 1);
+    final oldRaw = jsonEncode({'id': resortId, 'runs': [], 'lifts': []});
+    final newRaw = jsonEncode({
+      'id': resortId,
+      'runs': [
+        {
+          'coords': [
+            [10, 46],
+            [10.01, 46.01],
+          ],
+        },
+      ],
+      'lifts': [],
+    });
+    final response = Completer<http.Response>();
+    final requestStarted = Completer<void>();
+    final refreshed = Completer<SkiMapDataset>();
+    var requests = 0;
+    final service = ResortDataService(
+      clock: () => now,
+      onRefreshed: (_, dataset) => refreshed.complete(dataset),
+      client: MockClient((_) async {
+        requests++;
+        if (requests == 1) return http.Response(oldRaw, 200);
+        requestStarted.complete();
+        return response.future;
+      }),
+    );
+    addTearDown(service.dispose);
+    const resort = Resort(
+      id: resortId,
+      name: 'First',
+      country: 'A',
+      position: LatLng(46, 10),
+    );
+    final initial = await service.load(resort);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('resort-detail-v2-$resortId');
+    expect(await service.load(resort), same(initial));
+    expect(requests, 1);
+
+    now = now.add(const Duration(days: 8));
+    expect(await service.load(resort), same(initial));
+    expect(await service.load(resort), same(initial));
+    await requestStarted.future.timeout(const Duration(seconds: 5));
+    expect(requests, 2);
+    response.complete(http.Response(newRaw, 200));
+    final updated = await refreshed.future.timeout(const Duration(seconds: 5));
+    expect(updated.pisteCount, 1);
+    expect(await service.load(resort), same(updated));
+    expect(requests, 2);
+  });
+
+  test('unchanged expired data keeps the parsed RAM dataset', () async {
+    var now = DateTime(2026, 1, 1);
+    SharedPreferences.setMockInitialValues({});
+    final raw = jsonEncode({'id': resortId, 'runs': [], 'lifts': []});
+    final response = Completer<http.Response>();
+    var requests = 0;
+    var notifications = 0;
+    final service = ResortDataService(
+      clock: () => now,
+      onRefreshed: (_, _) => notifications++,
+      client: MockClient((_) async {
+        requests++;
+        return requests == 1 ? http.Response(raw, 200) : response.future;
+      }),
+    );
+    addTearDown(service.dispose);
+    const resort = Resort(
+      id: resortId,
+      name: 'First',
+      country: 'A',
+      position: LatLng(46, 10),
+    );
+    final initial = await service.load(resort);
+    now = now.add(const Duration(days: 8));
+    expect(await service.load(resort), same(initial));
+    response.complete(http.Response(raw, 200));
+    final prefs = await SharedPreferences.getInstance();
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (prefs.getInt('resort-detail-v2-$resortId-saved-at') !=
+            now.millisecondsSinceEpoch &&
+        DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(
+      prefs.getInt('resort-detail-v2-$resortId-saved-at'),
+      now.millisecondsSinceEpoch,
+    );
+    expect(await service.load(resort), same(initial));
+    expect(notifications, 0);
+    expect(requests, 2);
+  });
 
   test('concurrent resort downloads keep the cache bounded', () async {
     SharedPreferences.setMockInitialValues({});

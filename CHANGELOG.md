@@ -1,3 +1,20 @@
+## v0.3.5
+
+Versiune 0.3.5+37.
+
+- Aspect nou „frosted grey liquid glass” pentru butoane, tab bar și controale.
+- Butonul lung Start se împarte animat în Pause/Resume și Stop; fundalul gri
+  rămas lângă Stop a fost eliminat.
+- Tab bar: comutare prin swipe pe capsulă și etichete mai lizibile peste hartă.
+- Popup-ul pârtiilor și lifturilor nu mai afișează ID-uri interne, are o zonă de
+  atingere mai mare și se închide corect.
+- Pârtiile se încarcă doar pentru stațiunea curentă (Sölden, Ischgl) sau zona
+  vizibilă, cu cache în memorie și pe disc.
+- Schimbarea tab-urilor este mai fluidă, iar camera hărții rămâne unde ai
+  lăsat-o când revii pe Map.
+- Live Share mai fluid: camera ignoră micile variații GPS și urmărește prietenul
+  fără animații suprapuse.
+
 # Krvr 0.3.4+36
 
 - Live Share pornește și se oprește automat cu sesiunea; pinurile compacte

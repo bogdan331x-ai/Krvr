@@ -1,9 +1,14 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter_application_ski/services/friend_camera_follow.dart';
+import 'package:flutter_application_ski/services/friend_photo_cache.dart';
+import 'package:flutter_application_ski/services/map_interaction_gate.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
 import 'package:flutter_application_ski/widgets/live_friend_map.dart';
 
@@ -23,8 +28,21 @@ void main() {
       follow.select('alice', position, first);
       expect(follow.update('bob', moved, next), isFalse);
       expect(follow.update('alice', position, first), isFalse);
-      expect(follow.update('alice', position, next), isTrue);
+      expect(follow.update('alice', position, next), isFalse);
+      expect(
+        follow.update('alice', const LatLng(45.35001, 25.55), next),
+        isFalse,
+      );
+      expect(
+        follow.update('alice', const LatLng(45.35002, 25.55), next),
+        isFalse,
+      );
+      expect(
+        follow.update('alice', const LatLng(45.35003, 25.55), next),
+        isTrue,
+      );
       expect(follow.update('alice', moved, next), isTrue);
+      expect(follow.update('alice', position, first), isFalse);
       final options = friendFollowCameraOptions(moved);
       expect(options.center!.coordinates.lat, moved.latitude);
       expect(options.center!.coordinates.lng, moved.longitude);
@@ -39,6 +57,209 @@ void main() {
       expect(follow.update('bob', position, next), isFalse);
     },
   );
+
+  test('friend prediction is recent, bounded, and camera-only', () {
+    final follow = FriendCameraFollow();
+    const distance = Distance(roundResult: false);
+    const start = LatLng(46, 10);
+    final time = DateTime.utc(2026, 12, 30, 12);
+    final current = distance.offset(start, 100, 0);
+    follow.select('alice', start, time);
+    expect(
+      follow.update(
+        'alice',
+        current,
+        time.add(const Duration(seconds: 5)),
+        now: time.add(const Duration(seconds: 5)),
+      ),
+      isTrue,
+    );
+    final predicted = follow.cameraTarget!;
+    expect(predicted.latitude, greaterThan(current.latitude));
+    expect(
+      distance.as(LengthUnit.Meter, current, predicted),
+      closeTo(FriendCameraFollow.maxPredictionMeters, 0.1),
+    );
+    expect(current, distance.offset(start, 100, 0));
+    follow.clear();
+    expect(follow.cameraTarget, isNull);
+    expect(follow.update('alice', current, time), isFalse);
+  });
+
+  test('friend prediction rejects stale, implausible and invalid timing', () {
+    const distance = Distance(roundResult: false);
+    const start = LatLng(46, 10);
+    final time = DateTime.utc(2026, 12, 30, 12);
+    for (final (elapsed, age, meters) in [
+      (const Duration(milliseconds: 500), Duration.zero, 10.0),
+      (const Duration(seconds: 31), Duration.zero, 100.0),
+      (const Duration(seconds: 2), Duration.zero, 100.0),
+      (const Duration(seconds: 5), const Duration(seconds: 11), 50.0),
+      (const Duration(seconds: 5), const Duration(seconds: -1), 50.0),
+      (Duration.zero, Duration.zero, 50.0),
+    ]) {
+      final follow = FriendCameraFollow()..select('alice', start, time);
+      final point = distance.offset(start, meters, 0);
+      final timestamp = time.add(elapsed);
+      expect(
+        follow.update('alice', point, timestamp, now: timestamp.add(age)),
+        isTrue,
+      );
+      expect(follow.cameraTarget, point);
+    }
+  });
+
+  testWidgets('interaction gate waits for all gestures and inertia to stop', (
+    tester,
+  ) async {
+    var settled = 0;
+    var nowMicros = 0;
+    final gate = MapInteractionGate(
+      onSettled: () => settled++,
+      nowMicros: () => nowMicros,
+    );
+    Future<void> advance(Duration duration) {
+      nowMicros += duration.inMicroseconds;
+      return tester.pump(duration);
+    }
+
+    expect(gate.begin('pan'), isTrue);
+    expect(gate.begin('zoom'), isFalse);
+    gate.moved();
+    gate.end('pan');
+    await advance(const Duration(seconds: 1));
+    expect(settled, 0);
+    expect(gate.busy, isTrue);
+    gate.end('zoom');
+    var idle = false;
+    gate.waitUntilIdle().then((_) => idle = true);
+    await advance(const Duration(milliseconds: 200));
+    gate.moved();
+    await advance(const Duration(milliseconds: 150));
+    expect(settled, 0);
+    expect(idle, isFalse);
+    await advance(const Duration(milliseconds: 199));
+    expect(settled, 0);
+    await advance(const Duration(milliseconds: 1));
+    expect(settled, 1);
+    expect(idle, isTrue);
+    expect(gate.busy, isFalse);
+    gate.begin('pan');
+    var resetWaiterCompleted = false;
+    gate.waitUntilIdle().then((_) => resetWaiterCompleted = true);
+    gate.reset();
+    await tester.pump();
+    expect(resetWaiterCompleted, isTrue);
+    gate.dispose();
+  });
+
+  testWidgets('camera requests coalesce and cancel without overlapping', (
+    tester,
+  ) async {
+    final firstMove = Completer<void>();
+    final moves = <LatLng>[];
+    final queue = FriendCameraQueue(
+      move: (target) {
+        moves.add(target);
+        return moves.length == 1 ? firstMove.future : Future<void>.value();
+      },
+      onError: (error, stack) => fail('$error\n$stack'),
+    );
+    const first = LatLng(45, 10);
+    const second = LatLng(45.01, 10);
+    const latest = LatLng(45.02, 10);
+    queue.request(first);
+    queue.request(first);
+    queue.request(second);
+    queue.request(latest);
+    expect(moves, [first]);
+    firstMove.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 449));
+    expect(moves, [first]);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(moves, [first, latest]);
+    queue.request(second);
+    queue.cancel();
+    await tester.pump(const Duration(seconds: 1));
+    expect(moves, [first, latest]);
+    queue.request(second);
+    expect(moves, [first, latest, second]);
+    queue.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('camera waits for an in-flight call even after the interval', (
+    tester,
+  ) async {
+    final firstMove = Completer<void>();
+    final moves = <LatLng>[];
+    final queue = FriendCameraQueue(
+      move: (target) {
+        moves.add(target);
+        return moves.length == 1 ? firstMove.future : Future<void>.value();
+      },
+      onError: (error, stack) => fail('$error\n$stack'),
+    );
+    const first = LatLng(45, 10);
+    const latest = LatLng(45.02, 10);
+    queue.request(first);
+    queue.request(latest);
+    await tester.pump(const Duration(seconds: 1));
+    expect(moves, [first]);
+    firstMove.complete();
+    await tester.pump();
+    expect(moves, [first, latest]);
+    queue.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('cancelling an in-flight follow drops its queued targets', (
+    tester,
+  ) async {
+    final firstMove = Completer<void>();
+    final moves = <LatLng>[];
+    final queue = FriendCameraQueue(
+      move: (target) {
+        moves.add(target);
+        return moves.length == 1 ? firstMove.future : Future<void>.value();
+      },
+      onError: (error, stack) => fail('$error\n$stack'),
+    );
+    const first = LatLng(45, 10);
+    const discarded = LatLng(45.01, 10);
+    const newFriend = LatLng(46, 11);
+    queue.request(first);
+    queue.request(discarded);
+    queue.cancel();
+    queue.request(newFriend);
+    expect(moves, [first]);
+    firstMove.complete();
+    await tester.pump();
+    expect(moves, [first, newFriend]);
+    queue.dispose();
+    await tester.pump();
+  });
+
+  test('friend photos are decoded only when their source changes', () {
+    var decodes = 0;
+    final cache = FriendPhotoCache((source) {
+      decodes++;
+      return Uint8List.fromList(source.codeUnits);
+    });
+    expect(cache.update('alice', 'photo'), isTrue);
+    final original = cache.bytes('alice');
+    final originalVersion = cache.version('alice');
+    expect(cache.update('alice', 'photo'), isFalse);
+    expect(identical(cache.bytes('alice'), original), isTrue);
+    expect(decodes, 1);
+    expect(cache.update('alice', null), isTrue);
+    expect(cache.bytes('alice'), isNull);
+    cache.remove('alice');
+    expect(cache.update('alice', 'new photo'), isTrue);
+    expect(cache.version('alice'), greaterThan(originalVersion));
+    expect(decodes, 2);
+  });
 
   test(
     'Mapbox friend marker has no name label and hides beneath its overlay',
@@ -61,6 +282,39 @@ void main() {
       });
       expect(
         liveFriendMarkerFilter,
+        contains(
+          equals([
+            '!=',
+            ['get', 'overlay'],
+            true,
+          ]),
+        ),
+      );
+      final visibleDuringPan = liveFriendAllowedMarkerFilter([
+        'friend-1',
+      ], showOverlay: true);
+      expect(
+        visibleDuringPan,
+        isNot(
+          contains(
+            equals([
+              '!=',
+              ['get', 'overlay'],
+              true,
+            ]),
+          ),
+        ),
+      );
+      expect(visibleDuringPan.last, [
+        'in',
+        ['get', 'uid'],
+        [
+          'literal',
+          ['friend-1'],
+        ],
+      ]);
+      expect(
+        liveFriendAllowedMarkerFilter([], showOverlay: false),
         contains(
           equals([
             '!=',
@@ -268,6 +522,7 @@ void main() {
     var open = true;
     var navigated = false;
     var refreshed = false;
+    var avatarBuilds = 0;
     await tester.pumpWidget(
       MaterialApp(
         theme: buildSpaceTheme(),
@@ -280,10 +535,15 @@ void main() {
                     ? LiveFriendSelectionCard(
                         username: 'optimus331b',
                         lastSeenAt: lastSeen,
-                        avatar: const SizedBox(
-                          width: 36,
-                          height: 36,
-                          child: ColoredBox(color: Colors.blue),
+                        avatar: Builder(
+                          builder: (context) {
+                            avatarBuilds++;
+                            return const SizedBox(
+                              width: 36,
+                              height: 36,
+                              child: ColoredBox(color: Colors.blue),
+                            );
+                          },
                         ),
                         watchRequestFailed: false,
                         onNavigate: () => navigated = true,
@@ -302,6 +562,7 @@ void main() {
     expect(find.textContaining('m away'), findsNothing);
     final label = find.textContaining('Last updated ·');
     final before = tester.widget<Text>(label).data;
+    final buildsBeforeTimer = avatarBuilds;
     final labelText = tester.widget<Text>(label);
     final labelContext = tester.element(label);
     final painter = TextPainter(
@@ -320,6 +581,17 @@ void main() {
     );
     await tester.pump(const Duration(seconds: 1));
     expect(tester.widget<Text>(label).data, isNot(before));
+    expect(avatarBuilds, buildsBeforeTimer);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    final pausedLabel = tester.widget<Text>(label).data;
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 1100)),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.widget<Text>(label).data, pausedLabel);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(tester.widget<Text>(label).data, isNot(pausedLabel));
     await tester.tap(find.byTooltip('Navigate to friend'));
     await tester.tap(find.byTooltip('Refresh friend location'));
     expect(navigated, isTrue);
@@ -328,5 +600,45 @@ void main() {
     await tester.pump();
     expect(find.text('optimus331b'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('selected card pauses age updates when its tab is hidden', (
+    tester,
+  ) async {
+    final visible = ValueNotifier(true);
+    addTearDown(visible.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildSpaceTheme(),
+        home: ValueListenableBuilder<bool>(
+          valueListenable: visible,
+          builder: (context, active, child) =>
+              TickerMode(enabled: active, child: child!),
+          child: Center(
+            child: LiveFriendSelectionCard(
+              username: 'Alice',
+              lastSeenAt: DateTime.now(),
+              avatar: const SizedBox(width: 36, height: 36),
+              watchRequestFailed: false,
+              onNavigate: () {},
+              onRefresh: () {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    final label = find.textContaining('Last updated');
+    visible.value = false;
+    await tester.pump();
+    final paused = tester.widget<Text>(label);
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.widget<Text>(label), same(paused));
+
+    visible.value = true;
+    await tester.pump();
+    final resumed = tester.widget<Text>(label);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<Text>(label), isNot(same(resumed)));
   });
 }

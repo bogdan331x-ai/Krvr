@@ -1,8 +1,7 @@
-import 'dart:ui' as ui;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/space_theme.dart';
+import '../ui/liquid_glass.dart';
 
 class HomeSectionBar extends StatelessWidget {
   const HomeSectionBar({
@@ -28,118 +27,98 @@ class HomeSectionBar extends StatelessWidget {
     const accent = SpacePalette.orange;
     return SizedBox(
       height: 38,
-      child: ClipRRect(
+      child: KrvrLiquidGlassSurface(
+        variant: KrvrLiquidGlassVariant.tabBar,
         borderRadius: BorderRadius.circular(20),
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 4, sigmaY: 4),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: SpacePalette.night.withValues(alpha: 0.78),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(4),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  AnimatedAlign(
-                    alignment: Alignment(-1 + 2 * selectedIndex / 3, 0),
-                    duration: const Duration(milliseconds: 220),
-                    curve: Curves.easeOutCubic,
-                    child: FractionallySizedBox(
-                      widthFactor: 0.25,
-                      heightFactor: 1,
-                      child: AnimatedContainer(
-                        key: const ValueKey('home-section-indicator'),
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutCubic,
+        blur: true,
+        highContrast: true,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              AnimatedAlign(
+                alignment: Alignment(-1 + 2 * selectedIndex / 3, 0),
+                duration: krvrGlassMotionDuration(
+                  context,
+                  const Duration(milliseconds: 220),
+                ),
+                curve: Curves.easeOutCubic,
+                child: FractionallySizedBox(
+                  widthFactor: 0.25,
+                  heightFactor: 1,
+                  child: KrvrLiquidGlassSurface(
+                    key: const ValueKey('home-section-indicator'),
+                    variant: KrvrLiquidGlassVariant.pill,
+                    borderRadius: BorderRadius.circular(16),
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: Container(
+                        width: 30,
+                        height: 1,
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
                             colors: [
-                              accent.withValues(alpha: 0.26),
-                              SpacePalette.orangeLight.withValues(alpha: 0.12),
-                              SpacePalette.orangeDeep.withValues(alpha: 0.08),
-                              SpacePalette.orange.withValues(alpha: 0.1),
+                              accent.withValues(alpha: 0),
+                              accent.withValues(alpha: 0.38),
+                              accent.withValues(alpha: 0),
                             ],
-                            stops: const [0, 0.38, 0.72, 1],
-                          ),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: accent.withValues(alpha: 0.26),
-                          ),
-                        ),
-                        child: Align(
-                          alignment: Alignment.topCenter,
-                          child: Container(
-                            width: 30,
-                            height: 1,
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                colors: [
-                                  accent.withValues(alpha: 0),
-                                  accent.withValues(alpha: 0.38),
-                                  accent.withValues(alpha: 0),
-                                ],
-                              ),
-                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                  Material(
-                    color: Colors.transparent,
-                    child: Row(
-                      children: [
-                        for (var index = 0; index < _labels.length; index++)
-                          Expanded(
-                            child: Semantics(
-                              button: true,
-                              selected: index == selectedIndex,
+                ),
+              ),
+              Material(
+                color: Colors.transparent,
+                child: Row(
+                  children: [
+                    for (var index = 0; index < _labels.length; index++)
+                      Expanded(
+                        child: Semantics(
+                          button: true,
+                          selected: index == selectedIndex,
+                          enabled: enabled,
+                          label: _labels[index],
+                          onTap: enabled ? () => onSelected(index) : null,
+                          child: ExcludeSemantics(
+                            child: KrvrGlassPressEffect(
                               enabled: enabled,
-                              label: _labels[index],
-                              onTap: enabled ? () => onSelected(index) : null,
-                              child: ExcludeSemantics(
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(16),
-                                  onTap: enabled
-                                      ? () => onSelected(index)
-                                      : null,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 2,
-                                    ),
-                                    child: Center(
-                                      child: FittedBox(
-                                        fit: BoxFit.scaleDown,
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              _icons[index],
-                                              size: 14,
-                                              weight: 400,
+                              builder: (context, pressed) => InkWell(
+                                borderRadius: BorderRadius.circular(16),
+                                onTap: enabled ? () => onSelected(index) : null,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 2,
+                                  ),
+                                  child: Center(
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            _icons[index],
+                                            size: 14,
+                                            weight: 400,
+                                            color: index == selectedIndex
+                                                ? accent
+                                                : SpacePalette.muted,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            _labels[index],
+                                            maxLines: 1,
+                                            style: TextStyle(
                                               color: index == selectedIndex
-                                                  ? accent
+                                                  ? SpacePalette.text
                                                   : SpacePalette.muted,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
                                             ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              _labels[index],
-                                              maxLines: 1,
-                                              style: TextStyle(
-                                                color: index == selectedIndex
-                                                    ? SpacePalette.text
-                                                    : SpacePalette.muted,
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ),
@@ -147,12 +126,12 @@ class HomeSectionBar extends StatelessWidget {
                               ),
                             ),
                           ),
-                      ],
-                    ),
-                  ),
-                ],
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
         ),
       ),

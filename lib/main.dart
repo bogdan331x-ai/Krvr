@@ -34,11 +34,14 @@ import 'screens/history_screen.dart';
 import 'screens/weather_screen.dart';
 import 'services/google_auth_service.dart';
 import 'services/friend_camera_follow.dart';
+import 'services/friend_photo_cache.dart';
 import 'services/gps_fix_filter.dart';
 import 'services/location_watch_policy.dart';
+import 'services/map_interaction_gate.dart';
 import 'services/presence_write_queue.dart';
 import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
+import 'services/resort_map_selection.dart';
 import 'services/recording_notification_permission.dart';
 import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
@@ -54,21 +57,27 @@ import 'services/gpx_exporter.dart';
 import 'strava_models.dart';
 import 'strava_service.dart';
 import 'theme/space_theme.dart';
+import 'ui/liquid_glass.dart';
 import 'widgets/accent_reflection.dart';
 import 'widgets/add_friend_dialog.dart';
 import 'widgets/birth_date_field.dart';
+import 'widgets/draggable_glass_tab_strip.dart';
 import 'widgets/home_section_bar.dart';
 import 'widgets/home_weather_card.dart';
 import 'widgets/legal_document_sheet.dart';
 import 'widgets/live_friend_map.dart';
 import 'widgets/favorite_resorts.dart';
 import 'widgets/map_edge_zoom.dart';
+import 'widgets/map_attribution.dart';
 import 'widgets/mapbox_style_support.dart';
 import 'widgets/password_reset_action.dart';
+import 'widgets/retained_tab_stack.dart';
 import 'widgets/resort_search.dart';
 import 'widgets/scroll_edge_fade.dart';
 import 'widgets/ski_map_category.dart';
 import 'widgets/ski_map_category_selector.dart';
+import 'widgets/ski_map_feature_callout.dart';
+import 'widgets/ski_map_selectable_layer.dart';
 import 'widgets/ski_map_style.dart';
 import 'widgets/strava_account_card.dart';
 import 'widgets/rank_dialogs.dart';
@@ -529,7 +538,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   late final StravaService _strava = StravaService(widget.user.uid);
   late final Future<void> _stravaInitialization;
 
-  int _selectedTab = 0;
+  final ValueNotifier<int> _selectedTabNotifier = ValueNotifier(0);
+  int get _selectedTab => _selectedTabNotifier.value;
+  set _selectedTab(int index) {
+    final previous = _selectedTabNotifier.value;
+    if (previous == index) return;
+    final generation = ++_tabTransitionGeneration;
+    if (previous == 2) _suspendMapTab();
+    _selectedTabNotifier.value = index;
+    if (index == 2) _resumeMapTab(generation);
+  }
+
+  int _tabTransitionGeneration = 0;
+  bool _didInitialCameraSetup = false;
   _HomeSection _selectedHomeSection = _HomeSection.home;
   String _profileUsername = 'AlpineSkier';
   int _profileAvatarIndex = 0;
@@ -550,7 +571,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final SkiAccountStorage _accountStorage = SkiAccountStorage();
   final Set<String> _friendIds = {};
   final Map<String, Map<String, dynamic>?> _friendProfiles = {};
-  final Map<String, Map<String, dynamic>?> _friendPhotos = {};
+  final FriendPhotoCache _friendPhotoCache = FriendPhotoCache(
+    _decodePhotoBytes,
+  );
+  final Map<String, ({String id, Uint8List bytes})> _renderedFriendAvatars = {};
   final Map<String, Map<String, dynamic>?> _friendPresences = {};
   final Map<String, StreamSubscription<Map<String, dynamic>?>>
   _friendProfileSubscriptions = {};
@@ -578,7 +602,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   DateTime? _lastIncomingBumpAt;
   DateTime? _lastLocationAttemptAt;
   String? _outgoingWatchUid;
-  bool _watchRequestFailed = false;
+  final ValueNotifier<bool> _watchRequestFailed = ValueNotifier(false);
   bool _locationRefreshInProgress = false;
   bool _pendingLocationBump = false;
   Future<void> _watchWriteQueue = Future<void>.value();
@@ -590,6 +614,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   double _loadedBestMaxSpeedKmh = 0;
   late _DailyStats _todayStats = _DailyStats.emptyFor(DateTime.now());
   final List<_Friend> _friends = [];
+  final ValueNotifier<_Friend?> _selectedFriendNotifier = ValueNotifier(null);
+  final ValueNotifier<_Friend?> _selectedFriendPinNotifier = ValueNotifier(
+    null,
+  );
+  final Map<String, (_Friend, bool, Marker)> _friendMarkerCache = {};
+  int _friendMapRevision = 0;
   final ValueNotifier<List<Marker>> _friendMarkersNotifier = ValueNotifier(
     const <Marker>[],
   );
@@ -598,6 +628,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   );
   bool _friendProjectionRunning = false;
   bool _friendProjectionPending = false;
+  Timer? _friendProjectionTimer;
   int _friendSelectionGeneration = 0;
   int _mapboxTapGeneration = 0;
   final ValueNotifier<_CloudSyncStatus> _cloudSyncStatusNotifier =
@@ -632,7 +663,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   Resort? _weatherSelectedResort;
   String? _resortIndexError;
   bool _resortsSourceDirty = true;
-  final ResortDataService _resortData = ResortDataService();
+  late final ResortDataService _resortData = ResortDataService(
+    onRefreshed: _handleRefreshedResort,
+  );
+  final ResortMapSelection _mapResortSelection = ResortMapSelection();
+  bool _pendingManualResortMove = false;
+  bool _visibleResortsDirty = false;
+  BufferedMapBounds? _resortViewportBounds;
   final Map<String, SkiMapDataset> _resortDatasets = {};
   final Map<String, Future<SkiMapDataset>> _resortDatasetLoads = {};
   Set<String> _visibleResortIds = {};
@@ -693,10 +730,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   final MapboxReliefQueue _mapboxReliefQueue = MapboxReliefQueue();
   bool _mapboxTerrainUpdating = false;
   final Set<String> _mapLibreSourceIds = {};
+  final SkiMapSourceGuard _slopesSourceGuard = SkiMapSourceGuard();
+  int _slopesDataRevision = 0;
   bool _mapLibreRefreshing = false;
   bool _mapLibreRefreshPending = false;
   bool _mapLibreRefreshPendingMap = false;
   int _mapLibreRefreshToken = 0;
+  _LiveMapSnapshot? _lastMapLibreLiveSnapshot;
+  int? _lastMapLibreFriendRevision;
+  int? _lastMapLibreTrackRevision;
+  String? _lastMapLibreOverlayUid;
+  String? _lastMapLibreUsername;
   static const _dynamicMapLibreSources = {
     'ski-source',
     'ski-label-source',
@@ -730,13 +774,26 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   bool _showReliefContours = true;
   bool _useMapLibre = _mapboxAvailable;
-  int _mapStyleGeneration = 0;
+  final int _mapStyleGeneration = 0;
   int? _mapboxViewportGeneration;
   mapbox.CameraViewportState? _mapboxInitialViewport;
   bool _is3DEnabled = true;
   final MapController _mapController = MapController();
   _MapboxStyleAdapter? _mapLibreController;
-  StreamSubscription<mapbox.MapContentGestureContext>? _mapboxPanSubscription;
+  final List<StreamSubscription<mapbox.MapContentGestureContext>>
+  _mapboxGestureSubscriptions = [];
+  StreamSubscription<mapbox.MapKeyboardGestureContext>?
+  _mapboxKeyboardSubscription;
+  late final MapInteractionGate _mapInteractionGate = MapInteractionGate(
+    onSettled: _onMapInteractionSettled,
+  );
+  bool _mapViewportDeferred = false;
+  bool _mapRefreshDeferred = false;
+  bool _mapRefreshDeferredMap = false;
+  ({String uid, LatLng target})? _deferredFriendTarget;
+  bool _friendMarkerFilterOverridden = false;
+  bool _friendMarkerFilterRestricted = false;
+  Future<void> _friendMarkerFilterWrites = Future<void>.value();
   AnimationController? _fallbackFollowAnimation;
   LatLng? _fallbackFollowStart;
   LatLng? _fallbackFollowTarget;
@@ -779,11 +836,26 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   );
   bool _mapCategoryUpdating = false;
   bool _mapCategoryUpdatePending = false;
-  final LayerHitNotifier<_MapFeature> _mapFeatureHitNotifier = ValueNotifier(
-    null,
-  );
   _MapFeature? _selectedMapFeature;
   final FriendCameraFollow _friendCameraFollow = FriendCameraFollow();
+  late final FriendCameraQueue _friendCameraQueue = FriendCameraQueue(
+    move: (target) async {
+      if (!mounted ||
+          !_isAppInForeground ||
+          _selectedTab != 2 ||
+          _selectedFriendUid == null) {
+        return;
+      }
+      if (_useMapLibre && !_mapLibreFailed) {
+        final controller = _mapLibreController;
+        if (controller != null) await _easeCameraToFriend(controller, target);
+      } else if (_fallbackMapReady) {
+        await _animateFallbackFriendCamera(target);
+      }
+    },
+    onError: (error, stackTrace) =>
+        debugPrint('Friend camera update failed: $error\n$stackTrace'),
+  );
   String? get _selectedFriendUid => _friendCameraFollow.selectedUid;
   final List<_SkiSession> _sessions = [];
 
@@ -948,10 +1020,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _startDeferredServices() {
     unawaited(_refreshBattery());
-    _batteryTimer = Timer.periodic(
-      const Duration(minutes: 1),
-      (_) => unawaited(_refreshBattery()),
-    );
+    _batteryTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (_isAppInForeground) unawaited(_refreshBattery());
+    });
     _batterySubscription = _battery.onBatteryStateChanged.listen(
       (_) => unawaited(_refreshBattery()),
       onError: (Object error) =>
@@ -1325,6 +1396,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   void _startSessionFromHome() {
     if (_isRecording) {
       setState(() => _selectedTab = 1);
+      _syncTelemetryResort();
       return;
     }
     unawaited(_toggleRecording());
@@ -1389,10 +1461,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             _reportStreamError('location watch update', error);
           },
         );
-    _friendPresenceExpiryTimer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => _refreshAllFriendsFromCloud(),
-    );
+    _friendPresenceExpiryTimer = Timer.periodic(const Duration(seconds: 10), (
+      _,
+    ) {
+      if (_isAppInForeground) _refreshAllFriendsFromCloud();
+    });
     _friendLinksSubscription = _repository
         .watchFriendIds(widget.user.uid)
         .listen(
@@ -1453,13 +1526,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       unawaited(_friendPhotoSubscriptions.remove(uid)?.cancel());
       _friendProfiles.remove(uid);
       _friendPresences.remove(uid);
-      _friendPhotos.remove(uid);
+      _friendPhotoCache.remove(uid);
+      _renderedFriendAvatars.remove(uid);
+      _friendMarkerCache.remove(uid);
     }
     if (removedIds.isNotEmpty && mounted) {
-      setState(() {
-        _friends.removeWhere((friend) => removedIds.contains(friend.uid));
-        _friendMarkersNotifier.value = _createFriendMarkers();
-      });
+      _friends.removeWhere((friend) => removedIds.contains(friend.uid));
+      _restrictFriendMarkersDuringInteraction();
+      _notifyFriendMapChanged();
+      if (_selectedTab == 0 && _selectedHomeSection == _HomeSection.friends) {
+        setState(() {});
+      }
       if (removedIds.contains(_selectedFriendUid)) _clearSelectedFriend();
     }
     _friendIds
@@ -1488,7 +1565,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   unawaited(_friendPresenceSubscriptions.remove(uid)?.cancel());
                   unawaited(_friendPhotoSubscriptions.remove(uid)?.cancel());
                   _friendPresences[uid] = null;
-                  _friendPhotos.remove(uid);
+                  _setFriendPhoto(uid, null);
                   _refreshFriendFromCloud(uid);
                   return;
                 }
@@ -1496,7 +1573,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   uid,
                   () => _repository.watchFriendProfile(uid).listen(
                     (profile) {
-                      _friendPhotos[uid] = profile;
+                      _setFriendPhoto(uid, profile?['photoBytes']);
                       _refreshFriendFromCloud(uid);
                     },
                     onError: (Object error) =>
@@ -1525,24 +1602,87 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _refreshAllFriendsFromCloud();
   }
 
+  void _setFriendPhoto(String uid, Object? value) {
+    if (_friendPhotoCache.update(uid, value)) {
+      _renderedFriendAvatars.remove(uid);
+    }
+  }
+
+  bool _friendPinChanged(_Friend? before, _Friend? after) {
+    if (before == null || after == null) return before != after;
+    return before.username != after.username ||
+        before.avatarIndex != after.avatarIndex ||
+        !identical(before.photoBytes, after.photoBytes) ||
+        before.isLive != after.isLive;
+  }
+
+  bool _friendMapChanged(_Friend? before, _Friend? after) =>
+      _friendPinChanged(before, after) || before?.position != after?.position;
+
+  void _notifyFriendMapChanged() {
+    _friendMapRevision++;
+    _friendMarkersNotifier.value = _createFriendMarkers();
+    unawaited(_refreshMapLibreSources(includeMap: false));
+  }
+
   void _refreshAllFriendsFromCloud() {
     if (!mounted || _friendIds.isEmpty) return;
-    setState(() {
-      for (final uid in _friendIds) {
-        _updateFriendFromCloud(uid);
+    final old = {for (final friend in _friends) friend.uid: friend};
+    var changed = false;
+    var removed = false;
+    for (final uid in _friendIds) {
+      _updateFriendFromCloud(uid);
+      final friend = _liveFriendWithUid(uid);
+      if (_friendMapChanged(old[uid], friend)) changed = true;
+      if (old[uid] != null && friend == null) removed = true;
+    }
+    if (changed) {
+      if (removed) _restrictFriendMarkersDuringInteraction();
+      _notifyFriendMapChanged();
+      if (_selectedTab == 0 && _selectedHomeSection == _HomeSection.friends) {
+        setState(() {});
       }
-      _friendMarkersNotifier.value = _createFriendMarkers();
-    });
+    }
+    final selected = _selectedFriendUid;
+    if (selected != null) {
+      final friend = _liveFriendWithUid(selected);
+      if (_friendMapChanged(old[selected], friend) ||
+          old[selected]?.lastSeenAt != friend?.lastSeenAt) {
+        _selectedFriendNotifier.value = friend;
+      }
+      if (_friendPinChanged(old[selected], friend)) {
+        _selectedFriendPinNotifier.value = friend;
+      }
+      if (old[selected]?.position != friend?.position) {
+        _queueSelectedFriendProjection();
+      }
+    }
     _updateSelectedFriendCamera();
   }
 
   void _refreshFriendFromCloud(String uid) {
     if (!mounted) return;
-    setState(() {
-      _updateFriendFromCloud(uid);
-      _friendMarkersNotifier.value = _createFriendMarkers();
-    });
+    final before = _liveFriendWithUid(uid);
+    _updateFriendFromCloud(uid);
+    final friend = _liveFriendWithUid(uid);
+    if (before != null && friend == null) {
+      _restrictFriendMarkersDuringInteraction();
+    }
+    if (_selectedTab == 0 && _selectedHomeSection == _HomeSection.friends) {
+      setState(() {});
+    }
+    if (_friendMapChanged(before, friend)) _notifyFriendMapChanged();
     if (_selectedFriendUid == uid) {
+      if (_friendMapChanged(before, friend) ||
+          before?.lastSeenAt != friend?.lastSeenAt) {
+        _selectedFriendNotifier.value = friend;
+      }
+      if (_friendPinChanged(before, friend)) {
+        _selectedFriendPinNotifier.value = friend;
+      }
+      if (before?.position != friend?.position) {
+        _queueSelectedFriendProjection();
+      }
       _updateSelectedFriendCamera();
     }
   }
@@ -1555,13 +1695,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _clearSelectedFriend();
       return;
     }
-    _queueSelectedFriendProjection();
+    if (!_isAppInForeground) return;
     if (_friendCameraFollow.update(
       friend.uid,
       friend.position,
       friend.lastSeenAt,
     )) {
-      _followSelectedFriend(friend);
+      _followSelectedFriend(
+        friend,
+        cameraTarget: _friendCameraFollow.cameraTarget,
+      );
     }
   }
 
@@ -1591,29 +1734,36 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ? rawUsername.trim()
         : uid;
 
-    _friends.removeWhere((friend) => friend.uid == uid);
+    final previousIndex = _friends.indexWhere((friend) => friend.uid == uid);
     if (position != null && lastSeenAt != null && ageMilliseconds != null) {
       final stats = publicData?['todayStats'];
       final statsMap = stats is Map<String, dynamic> ? stats : null;
-      _friends.add(
-        _Friend(
-          uid: uid,
-          username: username,
-          avatarIndex: _jsonInt(publicData?['avatarIndex']),
-          photoBytes: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
-          position: position,
-          lastSeenAt: lastSeenAt,
-          isLive:
-              math.max(0, ageMilliseconds) <=
-              _friendPresenceFreshDuration.inMilliseconds,
-          speedKmh: _jsonDouble(presence?['speedKmh']),
-          piste: '',
-          altitudeM: _jsonInt(presence?['altitudeM']),
-          downhillDistanceKm: _jsonDouble(statsMap?['downhillDistanceKm']),
-          verticalDropM: _jsonInt(statsMap?['verticalDropM']),
-          maxSpeedKmh: _jsonDouble(statsMap?['maxSpeedKmh']),
-        ),
+      final friend = _Friend(
+        uid: uid,
+        username: username,
+        avatarIndex: _jsonInt(publicData?['avatarIndex']),
+        photoBytes: _friendPhotoCache.bytes(uid),
+        photoVersion: _friendPhotoCache.version(uid),
+        position: position,
+        lastSeenAt: lastSeenAt,
+        isLive:
+            math.max(0, ageMilliseconds) <=
+            _friendPresenceFreshDuration.inMilliseconds,
+        speedKmh: _jsonDouble(presence?['speedKmh']),
+        piste: '',
+        altitudeM: _jsonInt(presence?['altitudeM']),
+        downhillDistanceKm: _jsonDouble(statsMap?['downhillDistanceKm']),
+        verticalDropM: _jsonInt(statsMap?['verticalDropM']),
+        maxSpeedKmh: _jsonDouble(statsMap?['maxSpeedKmh']),
       );
+      if (previousIndex < 0) {
+        _friends.add(friend);
+      } else {
+        _friends[previousIndex] = friend;
+      }
+    } else if (previousIndex >= 0) {
+      _friends.removeAt(previousIndex);
+      _friendMarkerCache.remove(uid);
     }
   }
 
@@ -1692,6 +1842,43 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
+    if (_isAppInForeground) {
+      _mapInteractionGate.end('background');
+      _publishLiveMapSnapshot();
+      if (_isRecording && !_isSessionPaused) setState(_advanceSessionClock);
+      _refreshAllFriendsFromCloud();
+      if (_visibleResortsDirty && _selectedTab == 2) {
+        _applyVisibleResortDatasets();
+      }
+      if (_selectedTab == 2 && _mapLibreStyleReady) {
+        _startMapLibreLiveUpdates();
+        unawaited(_refreshMapLibreSources());
+        _scheduleResortViewportUpdate();
+      }
+      final selected = _selectedFriendUid;
+      final friend = selected == null ? null : _liveFriendWithUid(selected);
+      if (_selectedTab == 2 && friend != null) {
+        _followSelectedFriend(friend);
+        _queueSelectedFriendProjection();
+      }
+    } else {
+      _mapLibreLiveUpdateTimer?.cancel();
+      _friendCameraQueue.cancel();
+      _fallbackFollowAnimation?.stop();
+      if (!_mapInteractionGate.isActive('background')) {
+        _mapInteractionGate.reset();
+        _mapInteractionGate.begin('background');
+        if (_selectedTab != 2) _mapInteractionGate.begin('tab-hidden');
+      }
+      _mapViewportDeferred = false;
+      _mapRefreshDeferred = false;
+      _mapRefreshDeferredMap = false;
+      _deferredFriendTarget = null;
+      _friendProjectionTimer?.cancel();
+      _friendProjectionTimer = null;
+      _resortViewportTimer?.cancel();
+      _resortViewportGeneration++;
+    }
     if (_isAppInForeground) unawaited(_strava.processQueue());
     if (!_isAppInForeground) _stopWatchingFriend();
     if (_isAppInForeground && _selectedTab == 2 && _selectedFriendUid != null) {
@@ -1716,54 +1903,68 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  List<Marker> _createFriendMarkers() => _friends
-      .map(
-        (friend) => Marker(
-          key: ValueKey(friend.uid),
-          point: friend.position,
-          width: liveFriendPinExtent,
-          height: liveFriendPinExtent,
-          alignment: Alignment.topCenter,
-          rotate: true,
-          child: LiveFriendMapPin(
+  List<Marker> _createFriendMarkers() {
+    final markers = <Marker>[];
+    for (final friend in _friends) {
+      final selected = friend.uid == _selectedFriendUid;
+      final cached = _friendMarkerCache[friend.uid];
+      if (cached != null &&
+          cached.$2 == selected &&
+          !_friendMapChanged(cached.$1, friend)) {
+        markers.add(cached.$3);
+        continue;
+      }
+      final marker = Marker(
+        key: ValueKey(friend.uid),
+        point: friend.position,
+        width: liveFriendPinExtent,
+        height: liveFriendPinExtent,
+        alignment: Alignment.topCenter,
+        rotate: true,
+        child: LiveFriendMapPin(
+          username: friend.username,
+          avatar: _AlpineAvatar(
             username: friend.username,
-            avatar: _AlpineAvatar(
-              username: friend.username,
-              avatarIndex: friend.avatarIndex,
-              photoBytes: friend.photoBytes,
-              size: 38,
-            ),
-            isLive: friend.isLive,
-            selected: friend.uid == _selectedFriendUid,
-            onTap: () => _showFriendDetails(friend),
+            avatarIndex: friend.avatarIndex,
+            photoBytes: friend.photoBytes,
+            size: 38,
           ),
+          isLive: friend.isLive,
+          selected: selected,
+          onTap: () => _showFriendDetailsByUid(friend.uid),
         ),
-      )
-      .toList(growable: false);
+      );
+      _friendMarkerCache[friend.uid] = (friend, selected, marker);
+      markers.add(marker);
+    }
+    return markers;
+  }
 
   List<FriendLeaderboardEntry> _buildDailyLeaderboard() =>
       buildFriendLeaderboard(
         friendIds: _friendIds,
         profiles: _friendProfiles,
         photos: {
-          for (final uid in _friendIds)
-            uid: _decodePhotoBytes(_friendPhotos[uid]?['photoBytes']),
+          for (final uid in _friendIds) uid: _friendPhotoCache.bytes(uid),
         },
         today: _dateKey(DateTime.now()),
       );
 
-  SkiMapCategory? _segmentCategory(_MapFeature feature, int index) =>
-      skiMapCategory(
-        isLift: feature.isLift,
-        difficulty: resolveAdjacentSegmentDifficulty(
-          _mapFeatures,
-          index < feature.segmentDifficulties.length
-              ? feature.segmentDifficulties[index]
-              : feature.difficulty,
-          feature.segments[index].first,
-          feature.segments[index].last,
-        ),
-      );
+  SkiMapCategory? _segmentCategory(
+    _MapFeature feature,
+    int index, {
+    List<_MapFeature>? features,
+  }) => skiMapCategory(
+    isLift: feature.isLift,
+    difficulty: resolveAdjacentSegmentDifficulty(
+      features ?? _mapFeatures,
+      index < feature.segmentDifficulties.length
+          ? feature.segmentDifficulties[index]
+          : feature.difficulty,
+      feature.segments[index].first,
+      feature.segments[index].last,
+    ),
+  );
 
   ({List<Polyline> glow, List<Polyline<_MapFeature>> lines})
   _skiCategoryPolylines(List<_MapFeature> features, SkiMapCategory? selected) {
@@ -1845,11 +2046,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         setState(() {
           _pisteCount = 0;
           _liftCount = 0;
-          _mapFeatures = [];
+          _setMapFeatures([]);
           _mapGlowPolylines = [];
           _mapPolylines = [];
-          _selectedMapFeature = null;
-          _selectedMapPolylines = [];
+          _resetMapFeatureSelection();
           _osmStatus = '${zone.name} · GPS test zone';
         });
         unawaited(_refreshMapLibreSources());
@@ -1870,11 +2070,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() {
         _pisteCount = parsed.pisteCount;
         _liftCount = parsed.liftCount;
-        _mapFeatures = mapFeatures;
+        _setMapFeatures(mapFeatures);
         _mapGlowPolylines = polylines.glow;
         _mapPolylines = polylines.lines;
-        _selectedMapFeature = null;
-        _selectedMapPolylines = [];
+        _resetMapFeatureSelection();
         final hasSamnaunFeatures = mapFeatures.any(
           (feature) => feature.sector.contains('Samnaun'),
         );
@@ -1888,11 +2087,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       setState(() {
         _pisteCount = 0;
         _liftCount = 0;
-        _mapFeatures = [];
+        _setMapFeatures([]);
         _mapGlowPolylines = [];
         _mapPolylines = [];
-        _selectedMapFeature = null;
-        _selectedMapPolylines = [];
+        _resetMapFeatureSelection();
         _osmStatus = 'GeoJSON check: $e';
       });
       unawaited(_refreshMapLibreSources());
@@ -1959,7 +2157,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<SkiMapDataset> _loadResortDataset(Resort resort) {
     final cached = _resortDatasets[resort.id];
-    if (cached != null) return Future.value(cached);
+    if (cached != null) {
+      _resortData.refreshIfExpired(resort);
+      return Future.value(cached);
+    }
     return _resortDatasetLoads.putIfAbsent(resort.id, () async {
       try {
         final asset = resort.id == _ischglResortId
@@ -1983,39 +2184,77 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             parsed = await _resortData.load(resort);
           }
         }
-        final dataset = SkiMapDataset(
-          pisteCount: parsed.pisteCount,
-          liftCount: parsed.liftCount,
-          pisteFragmentCount: parsed.pisteFragmentCount,
-          liftFragmentCount: parsed.liftFragmentCount,
-          features: [
-            for (final feature in parsed.features)
-              SkiMapFeature(
-                id: '${resort.id}:${feature.id}',
-                name: feature.name,
-                ref: feature.ref,
-                pisteRef: feature.pisteRef,
-                pisteType: feature.pisteType,
-                difficulty: feature.difficulty,
-                segmentDifficulties: feature.segmentDifficulties,
-                aerialway: feature.aerialway,
-                status: feature.status,
-                isLift: feature.isLift,
-                sector: feature.sector,
-                segments: feature.segments,
-              ),
-          ],
-        );
-        if (_visibleResortIds.contains(resort.id) ||
-            _telemetryResortId == resort.id ||
-            _recordingResort?.id == resort.id) {
-          _resortDatasets[resort.id] = dataset;
+        final dataset = _qualifyResortDataset(resort, parsed);
+        _resortDatasets[resort.id] = dataset;
+        if (_visibleResortIds.contains(resort.id)) {
+          _visibleResortsDirty = true;
         }
         return dataset;
       } finally {
         _resortDatasetLoads.remove(resort.id);
       }
     });
+  }
+
+  SkiMapDataset _qualifyResortDataset(Resort resort, SkiMapDataset parsed) =>
+      SkiMapDataset(
+        pisteCount: parsed.pisteCount,
+        liftCount: parsed.liftCount,
+        pisteFragmentCount: parsed.pisteFragmentCount,
+        liftFragmentCount: parsed.liftFragmentCount,
+        features: [
+          for (final feature in parsed.features)
+            SkiMapFeature(
+              id: '${resort.id}:${feature.id}',
+              name: feature.name,
+              ref: feature.ref,
+              pisteRef: feature.pisteRef,
+              pisteType: feature.pisteType,
+              difficulty: feature.difficulty,
+              segmentDifficulties: feature.segmentDifficulties,
+              aerialway: feature.aerialway,
+              status: feature.status,
+              isLift: feature.isLift,
+              sector: feature.sector,
+              segments: feature.segments,
+            ),
+        ],
+      );
+
+  void _handleRefreshedResort(Resort resort, SkiMapDataset parsed) {
+    unawaited(_applyRefreshedResort(resort, parsed));
+  }
+
+  Future<void> _applyRefreshedResort(
+    Resort resort,
+    SkiMapDataset parsed,
+  ) async {
+    final pending = _resortDatasetLoads[resort.id];
+    if (pending != null) {
+      try {
+        await pending;
+      } on Object catch (error, stackTrace) {
+        debugPrint('Initial resort load failed: $error\n$stackTrace');
+      }
+    }
+    if (!mounted) return;
+    final visible = _visibleResortIds.contains(resort.id);
+    final telemetry = _telemetryResortId == resort.id;
+    final dataset = _qualifyResortDataset(resort, parsed);
+    _resortDatasets[resort.id] = dataset;
+    if (telemetry) {
+      if (_isAppInForeground) {
+        setState(() => _telemetryFeatures = dataset.features);
+      } else {
+        _telemetryFeatures = dataset.features;
+      }
+    }
+    if (visible) {
+      _visibleResortsDirty = true;
+      if (_isAppInForeground && _selectedTab == 2) {
+        _applyVisibleResortDatasets();
+      }
+    }
   }
 
   Future<void> _loadTelemetryResort(Resort resort) async {
@@ -2042,6 +2281,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _syncTelemetryResort({bool retryNow = false}) {
+    if (_selectedTab != 1) return;
     final resort = _telemetrySelection.active;
     if (resort == null) {
       if (_telemetryResortId != null || _telemetryMapError != null) {
@@ -2076,6 +2316,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _scheduleResortViewportUpdate() {
     _resortViewportTimer?.cancel();
+    if (!_isAppInForeground || _selectedTab != 2) return;
+    if (_mapInteractionGate.busy) {
+      _mapViewportDeferred = true;
+      return;
+    }
     _resortViewportTimer = Timer(
       const Duration(milliseconds: 350),
       () => unawaited(_updateResortViewport()),
@@ -2084,17 +2329,36 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _updateResortViewport() async {
     final index = _resortIndex;
-    if (!mounted || index == null || _selectedTab != 2) return;
+    if (!mounted || !_isAppInForeground || index == null || _selectedTab != 2) {
+      return;
+    }
+    if (_mapInteractionGate.busy) {
+      _mapViewportDeferred = true;
+      return;
+    }
+    if (_pendingManualResortMove) {
+      _pendingManualResortMove = false;
+      _mapResortSelection.moveManually(index, _mapViewCenter);
+    } else if (_hasRecentGpsFix && _currentPosition != null) {
+      _mapResortSelection.observeGps(index, _currentPosition!);
+    }
+    final activeResort = _mapResortSelection.active;
+    if (activeResort != null &&
+        _resortViewportBounds == null &&
+        _visibleResortIds.length == 1 &&
+        _visibleResortIds.contains(activeResort.id) &&
+        _resortDatasets.containsKey(activeResort.id)) {
+      _resortData.refreshIfExpired(activeResort);
+      if (_visibleResortsDirty) _applyVisibleResortDatasets();
+      return;
+    }
     final generation = ++_resortViewportGeneration;
     final zoom = _mapViewZoom ?? _selectedZone.zoom;
     if (!_useMapLibre || _mapLibreFailed) {
       _updateFallbackResortMarkers(index, zoom);
     }
-    if (zoom < resortDetailMinZoom) {
+    if (zoom < resortDetailMinZoom && activeResort == null) {
       _visibleResortIds = {};
-      _resortDatasets.removeWhere(
-        (id, _) => id != _telemetryResortId && id != _recordingResort?.id,
-      );
       _applyVisibleResortDatasets();
       return;
     }
@@ -2132,21 +2396,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     if (!mounted || generation != _resortViewportGeneration) return;
-    final visible = index.forViewport(
-      zoom: zoom,
-      center: _mapViewCenter,
-      south: south,
-      north: north,
-      west: west,
-      east: east,
-    );
+    _resortViewportBounds = activeResort == null
+        ? BufferedMapBounds(south: south, north: north, west: west, east: east)
+        : null;
+    final visible = activeResort == null
+        ? index.forViewport(
+            zoom: zoom,
+            center: _mapViewCenter,
+            south: south,
+            north: north,
+            west: west,
+            east: east,
+          )
+        : [activeResort];
     _visibleResortIds = visible.map((resort) => resort.id).toSet();
-    _resortDatasets.removeWhere(
-      (id, _) =>
-          !_visibleResortIds.contains(id) &&
-          id != _telemetryResortId &&
-          id != _recordingResort?.id,
-    );
     _applyVisibleResortDatasets();
     var next = 0;
     Future<void> worker() async {
@@ -2240,29 +2503,55 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _applyVisibleResortDatasets() {
+    _visibleResortsDirty = false;
     final datasets = _visibleResortIds
         .map((id) => _resortDatasets[id])
         .whereType<SkiMapDataset>();
-    final features = datasets.expand((dataset) => dataset.features).toList();
+    final bounds = _resortViewportBounds;
+    final features = datasets
+        .expand((dataset) => dataset.features)
+        .where((feature) => bounds == null || bounds.intersects(feature))
+        .toList();
     final polylines = _skiCategoryPolylines(
       features,
       _selectedSkiCategory.value,
     );
     setState(() {
-      _mapFeatures = features;
+      _setMapFeatures(features);
       _pisteCount = features.where((feature) => !feature.isLift).length;
       _liftCount = features.where((feature) => feature.isLift).length;
       _mapGlowPolylines = polylines.glow;
       _mapPolylines = polylines.lines;
-      _selectedMapFeature = null;
-      _selectedMapPolylines = [];
+      _resetMapFeatureSelection();
       _osmStatus = '$_pisteCount piste routes · $_liftCount lifts';
     });
     unawaited(_refreshMapLibreSources());
   }
 
+  void _setMapFeatures(List<_MapFeature> features) {
+    if (_mapFeatures.length != features.length ||
+        Iterable<int>.generate(features.length)
+            .any((index) => !identical(_mapFeatures[index], features[index]))) {
+      _slopesDataRevision++;
+    }
+    _mapFeatures = features;
+  }
+
+  (String, String?, int) get _slopesResortKey {
+    final ids = _visibleResortIds.toList()..sort();
+    // Category emphasis changes layer paint, not the all-categories source.
+    return (
+      _resortViewportBounds == null ? 'resort:${ids.join(",")}' : 'viewport',
+      'all-categories',
+      _slopesDataRevision,
+    );
+  }
+
   void _selectIndexedResort(Resort resort) {
+    _clearSelectedMapFeature();
     final zone = _zoneForResort(resort);
+    final index = _resortIndex;
+    if (index != null) _mapResortSelection.select(index, resort);
     setState(() {
       _selectedZone = zone;
       _selectedIndexedResort = resort;
@@ -2342,6 +2631,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   String get _mapLibreStyleString => MapConfig.monochromeStyleUrl;
 
   void _handleMapLibreCameraMove(mapbox.CameraState position) {
+    _mapInteractionGate.moved();
     _mapViewCenter = LatLng(
       position.center.coordinates.lat.toDouble(),
       position.center.coordinates.lng.toDouble(),
@@ -2434,24 +2724,39 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _prepareMapEntry({LatLng? target}) {
+    _friendCameraQueue.cancel();
+    _mapResortSelection.reset();
+    _pendingManualResortMove = false;
     final previousZoom = _mapViewZoom;
     _cancelMapEntryCentering();
     _fallbackFollowAnimation?.stop();
-    _fallbackMapReady = false;
-    unawaited(_mapboxPanSubscription?.cancel());
-    _mapboxPanSubscription = null;
-    _mapboxTerrainDiagnosticTimer?.cancel();
-    _mapboxTerrainUpdating = false;
-    _mapStyleGeneration++;
-    _mapLibreStyleReady = false;
-    _mapLibreLayersInstalling = false;
-    _mapLibreStyleLoaded = false;
-    _mapLibreController = null;
     _mapViewCenter =
         target ??
         (_hasRecentGpsFix ? _currentPosition : null) ??
         _selectedZone.center;
     _mapViewZoom = target == null ? _selectedZone.zoom : previousZoom ?? 15;
+    // The first setup is applied by the MapWidget's initial viewport.
+    if (!_didInitialCameraSetup) {
+      _didInitialCameraSetup = true;
+      return;
+    }
+    final generation = _mapEntryGeneration;
+    final center = _mapViewCenter;
+    final zoom = _mapViewZoom!;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _selectedTab != 2 || generation != _mapEntryGeneration) {
+        return;
+      }
+      if (_useMapLibre && !_mapLibreFailed) {
+        if (_mapLibreController == null) {
+          _pendingEntryCenter = center;
+        } else {
+          _moveMapLibreCamera(center, zoom);
+        }
+      } else if (_fallbackMapReady) {
+        _mapController.move(center, zoom.clamp(4.0, 17.5));
+      }
+    });
   }
 
   void _cancelMapEntryCentering() {
@@ -2532,8 +2837,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     'features': features.toList(growable: false),
   };
 
-  Map<String, dynamic> _skiMapGeoJson() => _geoJsonFeatureCollection([
-    for (final feature in _mapFeatures)
+  Map<String, dynamic> _skiMapGeoJson(
+    List<_MapFeature> features,
+  ) => _geoJsonFeatureCollection([
+    for (final feature in features)
       for (var index = 0; index < feature.segments.length; index++)
         <String, dynamic>{
           'type': 'Feature',
@@ -2541,10 +2848,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           'properties': <String, dynamic>{
             'featureId': feature.id,
             'isLift': feature.isLift,
-            'category': _segmentCategory(feature, index)?.name ?? '',
+            'category':
+                _segmentCategory(feature, index, features: features)?.name ??
+                '',
             'color': feature.isLift
                 ? '#FF7A1A'
-                : '#${_colorForDifficulty(resolveAdjacentSegmentDifficulty(_mapFeatures, index < feature.segmentDifficulties.length ? feature.segmentDifficulties[index] : feature.difficulty, feature.segments[index].first, feature.segments[index].last)).toARGB32().toRadixString(16).substring(2)}',
+                : '#${_colorForDifficulty(resolveAdjacentSegmentDifficulty(features, index < feature.segmentDifficulties.length ? feature.segmentDifficulties[index] : feature.difficulty, feature.segments[index].first, feature.segments[index].last)).toARGB32().toRadixString(16).substring(2)}',
             'outline': '#101520',
           },
           'geometry': <String, dynamic>{
@@ -2557,8 +2866,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         },
   ]);
 
-  Map<String, dynamic> _skiLabelGeoJson() => _geoJsonFeatureCollection([
-    for (final feature in _mapFeatures)
+  Map<String, dynamic> _skiLabelGeoJson(
+    List<_MapFeature> features,
+  ) => _geoJsonFeatureCollection([
+    for (final feature in features)
       if (feature.numberRef != null || feature.name?.trim().isNotEmpty == true)
         if (skiMapLabelPosition(feature) case final position?)
           <String, dynamic>{
@@ -2710,7 +3021,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   String _mapLibreAvatarId(_Friend friend) =>
-      'avatar-${friend.uid}-${Object.hash(friend.avatarIndex, friend.username, friend.isLive, friend.photoBytes == null ? null : Object.hashAll(friend.photoBytes!))}';
+      'avatar-${friend.uid}-${Object.hash(friend.avatarIndex, friend.username, friend.isLive, friend.photoVersion)}';
 
   Future<Uint8List> _renderMapLibreAvatar(_Friend friend) async {
     final recorder = ui.PictureRecorder();
@@ -2867,31 +3178,169 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return _geoJsonFeatureCollection([...features]);
   }
 
+  void _resetMapboxGestures() {
+    for (final subscription in _mapboxGestureSubscriptions) {
+      unawaited(subscription.cancel());
+    }
+    _mapboxGestureSubscriptions.clear();
+    unawaited(_mapboxKeyboardSubscription?.cancel());
+    _mapboxKeyboardSubscription = null;
+    _mapInteractionGate.reset();
+    if (!_isAppInForeground) _mapInteractionGate.begin('background');
+    if (_selectedTab != 2) _mapInteractionGate.begin('tab-hidden');
+    _mapViewportDeferred = false;
+    _mapRefreshDeferred = false;
+    _mapRefreshDeferredMap = false;
+    _deferredFriendTarget = null;
+    _friendMarkerFilterOverridden = false;
+    _friendMarkerFilterRestricted = false;
+  }
+
+  void _restrictFriendMarkersDuringInteraction() {
+    final controller = _mapLibreController;
+    if (!_mapInteractionGate.busy ||
+        !_isAppInForeground ||
+        !_mapLibreStyleReady ||
+        controller == null) {
+      return;
+    }
+    _friendMarkerFilterRestricted = true;
+    _queueFriendMarkerFilter(
+      controller,
+      showAll: _friendMarkerFilterOverridden,
+    );
+  }
+
+  void _queueFriendMarkerFilter(
+    _MapboxStyleAdapter controller, {
+    required bool showAll,
+  }) {
+    final styleEpoch = _mapLibreStyleEpoch;
+    final filter = _friendMarkerFilterRestricted
+        ? liveFriendAllowedMarkerFilter(
+            _friends.map((friend) => friend.uid),
+            showOverlay: showAll,
+          )
+        : showAll
+        ? liveFriendAllMarkerFilter
+        : liveFriendMarkerFilter;
+    _friendMarkerFilterWrites = _friendMarkerFilterWrites
+        .then((_) async {
+          if (!mounted ||
+              !_mapLibreStyleReady ||
+              styleEpoch != _mapLibreStyleEpoch ||
+              !identical(controller, _mapLibreController)) {
+            return;
+          }
+          await controller.map.setStyleLayerProperty(
+            'friend-markers',
+            'filter',
+            filter,
+          );
+        })
+        .catchError((Object error, StackTrace stackTrace) {
+          debugPrint(
+            'Could not update friend marker filter: $error\n$stackTrace',
+          );
+        });
+  }
+
+  void _onMapboxGesture(String gesture, mapbox.GestureState state) {
+    if (!mounted || !_isAppInForeground || _selectedTab != 2) return;
+    if (state == mapbox.GestureState.ended) {
+      _mapInteractionGate.end(gesture);
+      return;
+    }
+    final firstForGesture = !_mapInteractionGate.isActive(gesture);
+    final startedInteraction = _mapInteractionGate.begin(gesture);
+    if (startedInteraction) {
+      _resortViewportTimer?.cancel();
+      _resortViewportGeneration++;
+      _mapViewportDeferred = true;
+      _friendCameraQueue.cancel();
+    }
+    if (firstForGesture && (gesture == 'pan' || gesture == 'keyboard')) {
+      final controller = _mapLibreController;
+      if (_selectedFriendUid != null &&
+          _selectedFriendMapboxOffset.value != null &&
+          controller != null &&
+          _mapLibreStyleReady) {
+        _friendMarkerFilterOverridden = true;
+        _queueFriendMarkerFilter(controller, showAll: true);
+      }
+      _pendingManualResortMove = true;
+      _clearSelectedFriend();
+    }
+  }
+
+  void _onMapInteractionSettled() {
+    if (!mounted || !_isAppInForeground || _selectedTab != 2) return;
+    final refresh = _mapRefreshDeferred;
+    final refreshMap = _mapRefreshDeferredMap;
+    final viewport = _mapViewportDeferred;
+    final follow = _deferredFriendTarget;
+    _mapRefreshDeferred = false;
+    _mapRefreshDeferredMap = false;
+    _mapViewportDeferred = false;
+    _deferredFriendTarget = null;
+    if (refresh) unawaited(_refreshMapLibreSources(includeMap: refreshMap));
+    if (viewport) unawaited(_updateResortViewport());
+    if (follow != null && _selectedFriendUid == follow.uid) {
+      _friendCameraQueue.request(follow.target);
+    }
+  }
+
   void _handleMapLibreCreated(mapbox.MapboxMap map) {
+    _resetMapboxGestures();
+    _friendCameraQueue.cancel();
     final controller = _MapboxStyleAdapter(map);
     _friendSelectionGeneration++;
     _selectedFriendMapboxOffset.value = null;
     _mapLibreController = controller;
+    _slopesSourceGuard.reset();
     _mapLibreAvatarImages.clear();
+    _resetMapLibreLiveRevisions();
     _mapLibreStyleReady = false;
     _mapLibreLayersInstalling = false;
     _mapboxTerrainUpdating = false;
     _mapLibreStyleReloadPending = false;
     _mapLibreSourceIds.clear();
-    unawaited(_mapboxPanSubscription?.cancel());
-    _mapboxPanSubscription = map.gestures.pan.gestureEvents.listen(
+    void listen(String name, Stream<mapbox.MapContentGestureContext> events) {
+      _mapboxGestureSubscriptions.add(
+        events.listen(
+          (event) {
+            if (!identical(controller, _mapLibreController)) return;
+            _onMapboxGesture(name, event.gestureState);
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            debugPrint(
+              'Mapbox $name gestures unavailable: $error\n$stackTrace',
+            );
+            _mapInteractionGate.end(name);
+            if (!mounted || !identical(controller, _mapLibreController)) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Map gesture tracking is unavailable.'),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
+    listen('pan', map.gestures.pan.gestureEvents);
+    listen('zoom', map.gestures.zoom.gestureEvents);
+    listen('rotate', map.gestures.rotate.gestureEvents);
+    listen('pitch', map.gestures.pitch.gestureEvents);
+    _mapboxKeyboardSubscription = map.gestures.keyboard.gestureEvents.listen(
       (event) {
-        if (!mounted || !identical(controller, _mapLibreController)) return;
-        if (event.gestureState != mapbox.GestureState.ended) {
-          _clearSelectedFriend();
+        if (identical(controller, _mapLibreController)) {
+          _onMapboxGesture('keyboard', event.gestureState);
         }
       },
       onError: (Object error, StackTrace stackTrace) {
-        debugPrint('Mapbox pan gestures unavailable: $error\n$stackTrace');
-        if (!mounted || !identical(controller, _mapLibreController)) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Map gesture tracking is unavailable.')),
-        );
+        debugPrint('Mapbox keyboard gestures unavailable: $error\n$stackTrace');
+        _mapInteractionGate.end('keyboard');
       },
     );
     _queueSelectedFriendProjection();
@@ -2912,39 +3361,47 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         unawaited(_handleMapboxTap(controller, context));
       }),
     );
+    _startMapLibreLoadTimeout();
+    if (_mapLibreStyleLoaded) unawaited(_handleMapLibreStyleLoaded());
+  }
+
+  void _startMapLibreLoadTimeout() {
     _mapLibreLoadTimeout?.cancel();
+    if (!_isAppInForeground || _selectedTab != 2) return;
     _mapLibreLoadTimeout = Timer(const Duration(seconds: 18), () {
       if (!_mapLibreStyleReady) _fallbackFromMapLibre('Map style timed out');
     });
-    if (_mapLibreStyleLoaded) unawaited(_handleMapLibreStyleLoaded());
   }
 
   Future<void> _handleMapboxTap(
     _MapboxStyleAdapter controller,
     mapbox.MapContentGestureContext context,
   ) async {
-    if (!_mapLibreStyleReady) return;
+    if (!_mapLibreStyleReady) {
+      _clearSelectedMapFeature();
+      return;
+    }
     final tapGeneration = ++_mapboxTapGeneration;
+    final styleEpoch = _mapLibreStyleEpoch;
+    bool current() =>
+        mounted &&
+        _isAppInForeground &&
+        _selectedTab == 2 &&
+        _mapLibreStyleReady &&
+        styleEpoch == _mapLibreStyleEpoch &&
+        identical(controller, _mapLibreController) &&
+        tapGeneration == _mapboxTapGeneration;
     try {
-      final hits = await controller.map.queryRenderedFeatures(
+      final markers = await controller.map.queryRenderedFeatures(
         mapbox.RenderedQueryGeometry.fromScreenCoordinate(
           context.touchPosition,
         ),
         mapbox.RenderedQueryOptions(
-          layerIds: [
-            'friend-markers',
-            'resort-pins',
-            'ski-pistes',
-            'ski-lifts',
-          ],
+          layerIds: ['friend-markers', 'resort-pins'],
         ),
       );
-      if (!mounted ||
-          !identical(controller, _mapLibreController) ||
-          tapGeneration != _mapboxTapGeneration) {
-        return;
-      }
-      for (final hit in hits) {
+      if (!current()) return;
+      for (final hit in markers) {
         if (hit == null) continue;
         final feature = hit.queriedFeature.feature;
         final properties = feature['properties'];
@@ -2952,8 +3409,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         if (hit.layers.contains('friend-markers')) {
           final uid = properties['uid'];
           final friend = uid is String ? _liveFriendWithUid(uid) : null;
-          if (friend != null) _showFriendDetails(friend);
-          return;
+          if (friend != null) {
+            _clearSelectedMapFeature();
+            _showFriendDetails(friend);
+            return;
+          }
+          continue;
         }
         if (hit.layers.contains('resort-pins')) {
           final resortId = properties['resortId'];
@@ -2962,7 +3423,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               : _resortIndex?.byId(resortId.toString());
           if (resort != null) {
             _selectIndexedResort(resort);
-          } else {
+            return;
+          } else if (properties['point_count'] is num) {
+            _clearSelectedMapFeature();
             _moveMapLibreCamera(
               LatLng(
                 context.point.coordinates.lat.toDouble(),
@@ -2970,9 +3433,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
               math.min((_mapViewZoom ?? 4) + 2, 13),
             );
+            return;
           }
-          return;
         }
+      }
+      final hits = await controller.map.queryRenderedFeatures(
+        skiMapTapGeometry(context.touchPosition),
+        mapbox.RenderedQueryOptions(layerIds: ['ski-pistes', 'ski-lifts']),
+      );
+      if (!current()) return;
+      for (final hit in hits) {
+        if (hit == null) continue;
+        final properties = hit.queriedFeature.feature['properties'];
+        if (properties is! Map) continue;
         final id = properties['featureId'];
         for (final candidate in _mapFeatures) {
           if (candidate.id == id) {
@@ -2981,9 +3454,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           }
         }
       }
+      _clearSelectedMapFeature();
       _clearSelectedFriend();
     } on Object catch (error, stackTrace) {
       debugPrint('Mapbox feature query failed: $error\n$stackTrace');
+      if (current()) _clearSelectedMapFeature();
     }
   }
 
@@ -2995,9 +3470,30 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     _mapLibreLayersInstalling = true;
+    final styleEpoch = _mapLibreStyleEpoch;
+    Future<bool> readyForStyleWork() async {
+      while (_mapInteractionGate.busy) {
+        final restartTimeout = _mapLibreLoadTimeout?.isActive ?? false;
+        if (restartTimeout) _mapLibreLoadTimeout?.cancel();
+        await _mapInteractionGate.waitUntilIdle();
+        if (!mounted ||
+            !identical(controller, _mapLibreController) ||
+            styleEpoch != _mapLibreStyleEpoch) {
+          return false;
+        }
+        if (restartTimeout) {
+          _startMapLibreLoadTimeout();
+        }
+      }
+      return mounted &&
+          identical(controller, _mapLibreController) &&
+          styleEpoch == _mapLibreStyleEpoch;
+    }
+
     try {
       final existing = await controller.getSourceIds();
       if (!identical(controller, _mapLibreController)) return;
+      if (!await readyForStyleWork()) return;
       if (existing.contains('track-source')) {
         // Layers already installed for this style; avoid duplicate adds.
         await _applyCurrentMapRelief(controller);
@@ -3015,24 +3511,40 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       }
       _mapLibreSourceIds.clear();
       _mapLibreAvatarImages.clear();
-      await controller.addGeoJsonSource('ski-source', _skiMapGeoJson());
-      await controller.addGeoJsonSource('ski-label-source', _skiLabelGeoJson());
+      _slopesSourceGuard.reset();
+      final slopesKey = _slopesResortKey;
+      final slopesFeatures = _mapFeatures;
+      await controller.addGeoJsonSource(
+        'ski-source',
+        _skiMapGeoJson(slopesFeatures),
+      );
+      if (!await readyForStyleWork()) return;
+      await controller.addGeoJsonSource(
+        'ski-label-source',
+        _skiLabelGeoJson(slopesFeatures),
+      );
+      if (!await readyForStyleWork()) return;
+      _slopesSourceGuard.markInstalled(slopesKey);
       await controller.addGeoJsonSource(
         'highlight-source',
         _highlightGeoJson(),
       );
+      if (!await readyForStyleWork()) return;
       await controller.addGeoJsonSource(
         'live-source',
         _liveMapGeoJson(_liveMapSnapshot.value),
       );
+      if (!await readyForStyleWork()) return;
       await controller.addGeoJsonSource(
         'track-source',
         _trackGeoJson(_liveMapSnapshot.value),
       );
+      if (!await readyForStyleWork()) return;
       await controller.addGeoJsonSource(
         'navigation-source',
         _navigationGeoJson(),
       );
+      if (!await readyForStyleWork()) return;
       await controller.addGeoJsonSource(
         'resorts-source',
         _resortsGeoJson(),
@@ -3327,6 +3839,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (!mounted || !identical(controller, _mapLibreController)) return;
       await _applyCurrentMapRelief(controller);
       if (!mounted || !identical(controller, _mapLibreController)) return;
+      if (!await readyForStyleWork()) return;
       _mapLibreSourceIds.addAll(_dynamicMapLibreSources);
       _mapLibreStyleReady = true;
       _mapLibreLoadTimeout?.cancel();
@@ -3388,6 +3901,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _startMapLibreLiveUpdates() {
     _mapLibreLiveUpdateTimer?.cancel();
+    if (!_isAppInForeground || _selectedTab != 2) return;
     _mapLibreLiveUpdateTimer = Timer.periodic(
       const Duration(seconds: 5),
       (_) => unawaited(_refreshMapLibreSources(includeMap: false)),
@@ -3461,7 +3975,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   Future<void> _refreshMapLibreSources({bool includeMap = true}) async {
     final controller = _mapLibreController;
-    if (!mounted || !_mapLibreStyleReady || controller == null) return;
+    if (!mounted ||
+        !_isAppInForeground ||
+        !_mapLibreStyleReady ||
+        controller == null) {
+      return;
+    }
+    if (_mapInteractionGate.busy) {
+      _mapRefreshDeferred = true;
+      _mapRefreshDeferredMap |= includeMap;
+      return;
+    }
     if (!_mapLibreSourceIds.containsAll(_dynamicMapLibreSources)) {
       // Style was swapped and sources are gone: rebuild instead of updating.
       _mapLibreStyleReady = false;
@@ -3476,43 +4000,103 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     _mapLibreRefreshing = true;
     final token = ++_mapLibreRefreshToken;
-    bool stale() =>
-        !mounted ||
-        token != _mapLibreRefreshToken ||
-        !_mapLibreStyleReady ||
-        !identical(controller, _mapLibreController);
+    final styleEpoch = _mapLibreStyleEpoch;
+    bool currentStyle() =>
+        mounted &&
+        token == _mapLibreRefreshToken &&
+        styleEpoch == _mapLibreStyleEpoch &&
+        _mapLibreStyleReady &&
+        identical(controller, _mapLibreController);
+    bool stale() {
+      if (_mapInteractionGate.busy) {
+        _mapRefreshDeferred = true;
+        _mapRefreshDeferredMap |= includeMap;
+        return true;
+      }
+      return !currentStyle();
+    }
+
     try {
-      Future<void> update(String id, Map<String, dynamic> data) async {
+      Future<void> update(
+        String id,
+        Map<String, dynamic> Function() data,
+      ) async {
         if (stale() || !_mapLibreSourceIds.contains(id)) return;
-        await controller.setGeoJsonSource(id, data);
+        await controller.setGeoJsonSource(id, data());
       }
 
       if (includeMap) {
         if (_resortsSourceDirty) {
           final index = _resortIndex;
-          await update('resorts-source', _resortsGeoJson());
+          await update('resorts-source', _resortsGeoJson);
           if (!stale() && identical(index, _resortIndex)) {
             _resortsSourceDirty = false;
           }
         }
-        await update('ski-source', _skiMapGeoJson());
-        await update('ski-label-source', _skiLabelGeoJson());
-        await update('highlight-source', _highlightGeoJson());
-        await update('navigation-source', _navigationGeoJson());
+        final slopesKey = _slopesResortKey;
+        final slopesFeatures = _mapFeatures;
+        await _slopesSourceGuard.update(
+          key: slopesKey,
+          isCurrent: currentStyle,
+          canUpdate: () => !stale(),
+          slopes: () => controller.setGeoJsonSource(
+            'ski-source',
+            _skiMapGeoJson(slopesFeatures),
+          ),
+          labels: () => controller.setGeoJsonSource(
+            'ski-label-source',
+            _skiLabelGeoJson(slopesFeatures),
+          ),
+        );
+        await update('highlight-source', _highlightGeoJson);
+        await update('navigation-source', _navigationGeoJson);
       }
 
       for (final friend in List<_Friend>.of(_friends)) {
+        if (stale()) return;
         final id = _mapLibreAvatarId(friend);
         if (_mapLibreAvatarImages.contains(id)) continue;
-        final image = await _renderMapLibreAvatar(friend);
+        final cached = _renderedFriendAvatars[friend.uid];
+        final image = cached?.id == id
+            ? cached!.bytes
+            : await _renderMapLibreAvatar(friend);
         if (stale()) return;
+        final current = _liveFriendWithUid(friend.uid);
+        if (current != null && _mapLibreAvatarId(current) == id) {
+          _renderedFriendAvatars[friend.uid] = (id: id, bytes: image);
+        }
         await controller.addImage(id, image);
         if (stale()) return;
         _mapLibreAvatarImages.add(id);
       }
       final live = _liveMapSnapshot.value;
-      await update('live-source', _liveMapGeoJson(live));
-      await update('track-source', _trackGeoJson(live));
+      final friendRevision = _friendMapRevision;
+      final overlayUid = _selectedFriendMapboxOffset.value == null
+          ? null
+          : _selectedFriendUid;
+      final username = _profileUsername;
+      if (!identical(_lastMapLibreLiveSnapshot, live) ||
+          _lastMapLibreFriendRevision != friendRevision ||
+          _lastMapLibreOverlayUid != overlayUid ||
+          _lastMapLibreUsername != username) {
+        await update('live-source', () => _liveMapGeoJson(live));
+        if (stale()) return;
+        _lastMapLibreLiveSnapshot = live;
+        _lastMapLibreFriendRevision = friendRevision;
+        _lastMapLibreOverlayUid = overlayUid;
+        _lastMapLibreUsername = username;
+      }
+      if (_lastMapLibreTrackRevision != live.trackRevision) {
+        await update('track-source', () => _trackGeoJson(live));
+        if (stale()) return;
+        _lastMapLibreTrackRevision = live.trackRevision;
+      }
+      if ((_friendMarkerFilterOverridden || _friendMarkerFilterRestricted) &&
+          !stale()) {
+        _friendMarkerFilterOverridden = false;
+        _friendMarkerFilterRestricted = false;
+        _queueFriendMarkerFilter(controller, showAll: false);
+      }
       if (stale()) return;
     } on Object catch (error, stackTrace) {
       // Local refresh errors are transient (style/screen transitions); only
@@ -3527,6 +4111,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         unawaited(_refreshMapLibreSources(includeMap: withMap));
       }
     }
+  }
+
+  void _resetMapLibreLiveRevisions() {
+    _lastMapLibreLiveSnapshot = null;
+    _lastMapLibreFriendRevision = null;
+    _lastMapLibreTrackRevision = null;
+    _lastMapLibreOverlayUid = null;
+    _lastMapLibreUsername = null;
   }
 
   Map<String, dynamic> _resortsGeoJson() => _geoJsonFeatureCollection([
@@ -3607,12 +4199,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _fallbackFromMapLibre(String reason) {
     if (_mapLibreFailed || !mounted) return;
+    _friendCameraQueue.cancel();
     _mapboxTerrainDiagnosticTimer?.cancel();
     _mapboxTerrainUpdating = false;
     _mapLibreFailed = true;
     _mapLibreStyleReady = false;
-    unawaited(_mapboxPanSubscription?.cancel());
-    _mapboxPanSubscription = null;
+    _resetMapboxGestures();
     _fallbackMapReady = false;
     _friendSelectionGeneration++;
     _selectedFriendMapboxOffset.value = null;
@@ -3907,7 +4499,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _sessionTimer?.cancel();
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isSessionPaused) return;
-      if (_selectedTab == 1) {
+      if (_isAppInForeground && _selectedTab == 1) {
         setState(_advanceSessionClock);
       } else {
         _advanceSessionClock();
@@ -4229,6 +4821,25 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _locationRefreshInProgress = true;
     _lastLocationAttemptAt = DateTime.now();
     try {
+      final lastFix = _lastAcceptedGpsTimestamp;
+      final fixAge = lastFix == null
+          ? null
+          : DateTime.now().difference(lastFix);
+      if (_positionSubscription != null &&
+          _hasRecentGpsFix &&
+          _currentPosition != null &&
+          fixAge != null &&
+          !fixAge.isNegative &&
+          fixAge <= const Duration(seconds: 5)) {
+        await _publishCloudLocation(
+          point: _currentPosition!,
+          speedKmh: _currentSpeedKmh,
+          altitudeM: _altitudeM,
+          headingDegrees: _currentHeadingDegrees,
+          force: force,
+        );
+        return;
+      }
       var permission = await Geolocator.checkPermission();
       if (_isAppInForeground && permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -4601,6 +5212,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     if (!assessment.accepted) return;
 
+    final mapIndex = _resortIndex;
+    if (mapIndex != null && !_mapResortSelection.manuallyMoved) {
+      final previousMapResort = _mapResortSelection.active?.id;
+      _mapResortSelection.observeGps(mapIndex, point);
+      if (previousMapResort != _mapResortSelection.active?.id) {
+        _scheduleResortViewportUpdate();
+      }
+    }
     _updateGpsResort(point);
     final nearbyResort = _resortIndex?.nearest(point);
     if (_resortIndex != null) {
@@ -5318,12 +5937,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     bool publishMapSnapshot = true,
   }) {
     if (!mounted) return;
-    if (_selectedTab == 0 || _selectedTab == 1) {
+    if (_isAppInForeground && (_selectedTab == 0 || _selectedTab == 1)) {
       setState(update);
     } else {
       update();
     }
-    if (publishMapSnapshot) _publishLiveMapSnapshot();
+    if (publishMapSnapshot && _isAppInForeground) _publishLiveMapSnapshot();
   }
 
   void _publishLiveMapSnapshot() {
@@ -5349,6 +5968,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   @override
   void dispose() {
+    _resetMapFeatureSelection();
     WidgetsBinding.instance.removeObserver(this);
     _strava.dispose();
     _stopWatchingFriend();
@@ -5375,7 +5995,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapLibreLoadTimeout?.cancel();
     _mapboxTerrainDiagnosticTimer?.cancel();
     _mapLibreLiveUpdateTimer?.cancel();
-    unawaited(_mapboxPanSubscription?.cancel());
+    _friendCameraQueue.dispose();
+    _resetMapboxGestures();
+    _mapInteractionGate.dispose();
+    _friendProjectionTimer?.cancel();
     _fallbackFollowAnimation?.dispose();
     _resortViewportTimer?.cancel();
     _resortData.dispose();
@@ -5404,9 +6027,13 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _liveMapSnapshot.dispose();
     _navigationPlanNotifier.dispose();
     _friendMarkersNotifier.dispose();
+    _selectedFriendNotifier.dispose();
+    _selectedFriendPinNotifier.dispose();
+    _watchRequestFailed.dispose();
     _selectedFriendMapboxOffset.dispose();
     _cloudSyncStatusNotifier.dispose();
     _batteryPercentNotifier.dispose();
+    _selectedTabNotifier.dispose();
     _updateController.dispose();
     super.dispose();
   }
@@ -5787,7 +6414,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                           child: child,
                         ),
                       ),
-              ),
+            ),
     );
   }
 
@@ -5817,6 +6444,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _queueSelectedFriendProjection() {
     if (!mounted ||
+        !_isAppInForeground ||
         _selectedTab != 2 ||
         !_useMapLibre ||
         _mapLibreFailed ||
@@ -5825,52 +6453,62 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     _friendProjectionPending = true;
-    if (!_friendProjectionRunning) unawaited(_projectSelectedFriend());
+    if (_friendProjectionRunning || _friendProjectionTimer != null) return;
+    _friendProjectionTimer = Timer(const Duration(milliseconds: 40), () {
+      _friendProjectionTimer = null;
+      if (_friendProjectionPending) unawaited(_projectSelectedFriend());
+    });
   }
 
   Future<void> _projectSelectedFriend() async {
     _friendProjectionRunning = true;
     try {
-      while (_friendProjectionPending && mounted) {
-        _friendProjectionPending = false;
-        final uid = _selectedFriendUid;
-        final friend = uid == null ? null : _liveFriendWithUid(uid);
-        final controller = _mapLibreController;
-        if (friend == null || controller == null || _selectedTab != 2) continue;
-        final generation = _friendSelectionGeneration;
-        try {
-          final screen = await controller.map.pixelForCoordinate(
-            mapbox.Point(
-              coordinates: mapbox.Position(
-                friend.position.longitude,
-                friend.position.latitude,
-              ),
+      _friendProjectionPending = false;
+      final uid = _selectedFriendUid;
+      final friend = uid == null ? null : _liveFriendWithUid(uid);
+      final controller = _mapLibreController;
+      if (!mounted ||
+          !_isAppInForeground ||
+          friend == null ||
+          controller == null ||
+          _selectedTab != 2) {
+        return;
+      }
+      final generation = _friendSelectionGeneration;
+      try {
+        final screen = await controller.map.pixelForCoordinate(
+          mapbox.Point(
+            coordinates: mapbox.Position(
+              friend.position.longitude,
+              friend.position.latitude,
             ),
-          );
-          if (!mounted ||
-              generation != _friendSelectionGeneration ||
-              !identical(controller, _mapLibreController) ||
-              _selectedTab != 2) {
-            continue;
-          }
-          if (!screen.x.isFinite || !screen.y.isFinite) {
-            throw StateError('Mapbox returned an invalid friend position.');
-          }
-          final wasHidden = _selectedFriendMapboxOffset.value == null;
-          _selectedFriendMapboxOffset.value = Offset(screen.x, screen.y);
-          if (wasHidden) {
-            unawaited(_refreshMapLibreSources(includeMap: false));
-          }
-        } on PlatformException catch (error) {
-          _reportFriendProjectionFailure(error, generation, controller);
-        } on MissingPluginException catch (error) {
-          _reportFriendProjectionFailure(error, generation, controller);
-        } on StateError catch (error) {
-          _reportFriendProjectionFailure(error, generation, controller);
+          ),
+        );
+        if (!mounted ||
+            !_isAppInForeground ||
+            generation != _friendSelectionGeneration ||
+            !identical(controller, _mapLibreController) ||
+            _selectedTab != 2) {
+          return;
         }
+        if (!screen.x.isFinite || !screen.y.isFinite) {
+          throw StateError('Mapbox returned an invalid friend position.');
+        }
+        final wasHidden = _selectedFriendMapboxOffset.value == null;
+        _selectedFriendMapboxOffset.value = Offset(screen.x, screen.y);
+        if (wasHidden) {
+          unawaited(_refreshMapLibreSources(includeMap: false));
+        }
+      } on PlatformException catch (error) {
+        _reportFriendProjectionFailure(error, generation, controller);
+      } on MissingPluginException catch (error) {
+        _reportFriendProjectionFailure(error, generation, controller);
+      } on StateError catch (error) {
+        _reportFriendProjectionFailure(error, generation, controller);
       }
     } finally {
       _friendProjectionRunning = false;
+      if (_friendProjectionPending) _queueSelectedFriendProjection();
     }
   }
 
@@ -5895,6 +6533,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _mapboxTapGeneration++;
     if (_selectedFriendUid == null) return;
     _stopWatchingFriend();
+    _friendProjectionTimer?.cancel();
+    _friendProjectionTimer = null;
+    _friendProjectionPending = false;
+    _deferredFriendTarget = null;
+    _friendCameraQueue.cancel();
     _fallbackFollowAnimation?.stop();
     final controller = _mapLibreController;
     if (_useMapLibre && !_mapLibreFailed && controller != null) {
@@ -5904,6 +6547,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _selectedFriendMapboxOffset.value = null;
     setState(() {
       _friendCameraFollow.clear();
+      _selectedFriendNotifier.value = null;
+      _selectedFriendPinNotifier.value = null;
       _friendMarkersNotifier.value = _createFriendMarkers();
     });
     unawaited(_refreshMapLibreSources(includeMap: false));
@@ -5922,6 +6567,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _showFriendDetailsByUid(String uid) {
+    _clearSelectedMapFeature();
     final entry = _buildDailyLeaderboard()
         .where((item) => item.uid == uid)
         .firstOrNull;
@@ -5944,11 +6590,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     _mapboxTapGeneration++;
     if (_selectedFriendUid != uid) {
+      _friendCameraQueue.cancel();
+      final controller = _mapLibreController;
+      if (controller != null) {
+        unawaited(_cancelFriendCameraAnimation(controller));
+      }
       _friendSelectionGeneration++;
       _selectedFriendMapboxOffset.value = null;
       setState(() {
         _friendCameraFollow.select(uid, friend.position, friend.lastSeenAt);
-        _watchRequestFailed = false;
+        _selectedFriendNotifier.value = friend;
+        _selectedFriendPinNotifier.value = friend;
+        _watchRequestFailed.value = false;
         _friendMarkersNotifier.value = _createFriendMarkers();
       });
       unawaited(_refreshMapLibreSources(includeMap: false));
@@ -5978,14 +6631,14 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         }
         _watchRequestThrottle.lastSentAt = DateTime.now();
         _outgoingWatchUid = uid;
-        setState(() => _watchRequestFailed = false);
+        _watchRequestFailed.value = false;
         _watchWriteQueue = _watchWriteQueue.then((_) async {
           try {
             await _repository.requestLocationWatch(uid, widget.user.uid);
           } on FirebaseException catch (error) {
             debugPrint('Location watch request failed: $error');
             if (mounted && _outgoingWatchUid == uid) {
-              setState(() => _watchRequestFailed = true);
+              _watchRequestFailed.value = true;
             }
           }
         });
@@ -6018,21 +6671,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     _followSelectedFriend(friend);
   }
 
-  void _followSelectedFriend(_Friend friend) {
+  void _followSelectedFriend(_Friend friend, {LatLng? cameraTarget}) {
     if (!mounted || _selectedTab != 2 || _selectedFriendUid != friend.uid) {
       return;
     }
-    _mapViewCenter = friend.position;
-    if (_useMapLibre && !_mapLibreFailed) {
-      final controller = _mapLibreController;
-      if (controller != null) {
-        unawaited(_easeCameraToFriend(controller, friend.position));
-      }
+    if (_mapInteractionGate.busy) {
+      _deferredFriendTarget = (uid: friend.uid, target: friend.position);
       return;
     }
-    if (!_fallbackMapReady) return;
+    _friendCameraQueue.request(cameraTarget ?? friend.position);
+  }
+
+  Future<void> _animateFallbackFriendCamera(LatLng target) async {
     _fallbackFollowStart = _mapController.camera.center;
-    _fallbackFollowTarget = friend.position;
+    _fallbackFollowTarget = target;
     var animation = _fallbackFollowAnimation;
     if (animation == null) {
       animation = AnimationController(
@@ -6041,7 +6693,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       )..addListener(_tickFallbackFriendCamera);
       _fallbackFollowAnimation = animation;
     }
-    animation.forward(from: 0);
+    try {
+      await animation.forward(from: 0).orCancel;
+    } on TickerCanceled {
+      // A manual gesture or a screen change cancels the follow animation.
+    }
   }
 
   Future<void> _easeCameraToFriend(
@@ -6326,17 +6982,18 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
-  void _handleMapFeatureTap() {
-    final hits = _mapFeatureHitNotifier.value?.hitValues;
-    if (hits == null || hits.isEmpty) {
+  void _handleMapFeatureTap(_MapFeature? feature) {
+    if (feature == null) {
+      _clearSelectedMapFeature();
       _clearSelectedFriend();
       return;
     }
-    _selectMapFeature(hits.first);
+    _selectMapFeature(feature);
   }
 
   void _selectMapFeature(_MapFeature feature) {
     if (!mounted) return;
+    _mapboxTapGeneration++;
     setState(() {
       _selectedMapFeature = feature;
       _selectedMapPolylines = _selectedFeaturePolylines(
@@ -6348,119 +7005,56 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   Widget _buildSelectedFriendCard() {
-    final uid = _selectedFriendUid;
-    final friend = uid == null ? null : _liveFriendWithUid(uid);
-    if (friend == null) return const SizedBox.shrink();
-    return LiveFriendSelectionCard(
-      username: friend.username,
-      lastSeenAt: friend.lastSeenAt,
-      avatar: _AlpineAvatar(
-        username: friend.username,
-        avatarIndex: friend.avatarIndex,
-        photoBytes: friend.photoBytes,
-        size: 36,
-      ),
-      watchRequestFailed: _watchRequestFailed,
-      onRefresh: () => _requestFriendWatch(friend.uid),
-      onClose: _clearSelectedFriend,
-      onNavigate: () => _navigateToFriend(friend),
+    return ValueListenableBuilder<_Friend?>(
+      valueListenable: _selectedFriendPinNotifier,
+      builder: (context, friend, child) {
+        if (friend == null) return const SizedBox.shrink();
+        return ValueListenableBuilder<bool>(
+          valueListenable: _watchRequestFailed,
+          builder: (context, failed, child) => LiveFriendSelectionCard(
+            username: friend.username,
+            lastSeenAt: friend.lastSeenAt,
+            avatar: _AlpineAvatar(
+              username: friend.username,
+              avatarIndex: friend.avatarIndex,
+              photoBytes: friend.photoBytes,
+              size: 36,
+            ),
+            watchRequestFailed: failed,
+            onRefresh: () => _requestFriendWatch(friend.uid),
+            onClose: _clearSelectedFriend,
+            onNavigate: () => _navigateToFriend(friend),
+          ),
+        );
+      },
     );
+  }
+
+  void _resetMapFeatureSelection() {
+    _mapboxTapGeneration++;
+    _selectedMapFeature = null;
+    _selectedMapPolylines = [];
   }
 
   void _clearSelectedMapFeature() {
-    setState(() {
-      _selectedMapFeature = null;
-      _selectedMapPolylines = [];
-    });
+    if (!mounted) return;
+    if (_selectedMapFeature == null && _selectedMapPolylines.isEmpty) {
+      _resetMapFeatureSelection();
+      return;
+    }
+    setState(_resetMapFeatureSelection);
     unawaited(_refreshMapLibreSources());
   }
 
-  Widget _buildMapFeatureCallout(_MapFeature feature) {
-    final featureColor = feature.isLift
+  Widget _buildMapFeatureCallout(_MapFeature feature) => SkiMapFeatureCallout(
+    feature: feature,
+    region: _selectedZone.id == 'ischgl' ? feature.sector : _selectedZone.name,
+    typeLabel: feature.typeLabel,
+    color: feature.isLift
         ? _champagne
-        : _colorForDifficulty(feature.difficulty);
-    const distance = Distance();
-    var lengthMeters = 0.0;
-    for (final segment in feature.segments) {
-      for (var index = 1; index < segment.length; index++) {
-        lengthMeters += distance(segment[index - 1], segment[index]);
-      }
-    }
-    return Container(
-      padding: const EdgeInsets.fromLTRB(13, 10, 7, 10),
-      decoration: BoxDecoration(
-        color: _obsidian.withValues(alpha: 0.78),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _champagne.withValues(alpha: 0.14)),
-        boxShadow: [
-          BoxShadow(
-            color: _obsidian.withValues(alpha: 0.35),
-            blurRadius: 16,
-            offset: const Offset(0, 5),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          Icon(
-            feature.isLift ? Icons.cable : Icons.downhill_skiing,
-            color: featureColor,
-            size: 20,
-          ),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  '${feature.isLift ? 'Lift' : 'Piste'} ${feature.number}',
-                  style: const TextStyle(
-                    color: _champagne,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '${feature.displayName} · ${_selectedZone.id == 'ischgl' ? feature.sector : _selectedZone.name}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: _ivory,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  feature.typeLabel,
-                  style: const TextStyle(color: _mutedSlate, fontSize: 10),
-                ),
-                if (lengthMeters > 0)
-                  Text(
-                    lengthMeters >= 1000
-                        ? '${(lengthMeters / 1000).toStringAsFixed(2)} km'
-                        : '${lengthMeters.round()} m',
-                    style: const TextStyle(
-                      color: _mutedSlate,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          IconButton(
-            tooltip: 'Clear selection',
-            visualDensity: VisualDensity.compact,
-            onPressed: _clearSelectedMapFeature,
-            icon: const Icon(Icons.close, color: _mutedSlate, size: 18),
-          ),
-        ],
-      ),
-    );
-  }
+        : _colorForDifficulty(feature.difficulty),
+    onClose: _clearSelectedMapFeature,
+  );
 
   void _clearNavigation() {
     _navigationPlanNotifier.value = null;
@@ -6476,9 +7070,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         avatarBuilder: (context, result) => _AlpineAvatar(
           username: result.username,
           avatarIndex: result.avatarIndex,
-          photoBytes: _decodePhotoBytes(
-            _friendPhotos[result.uid]?['photoBytes'],
-          ),
+          photoBytes: _friendPhotoCache.bytes(result.uid),
           size: 52,
         ),
       ),
@@ -6890,44 +7482,42 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             ),
         ],
         const SizedBox(height: 14),
-        _LuxuryScaleButton(
-          onTap: _startSessionFromHome,
-          child: Container(
-            height: 60,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: _isRecording
-                    ? const [Color(0xFF8DBBFF), _alpineBlue]
-                    : const [_champagne, _warmAmber],
-              ),
+        KrvrGlassPressEffect(
+          builder: (context, pressed) => GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              unawaited(HapticFeedback.lightImpact());
+              _startSessionFromHome();
+            },
+            child: KrvrLiquidGlassSurface(
+              variant: KrvrLiquidGlassVariant.button,
               borderRadius: BorderRadius.circular(19),
-              boxShadow: [
-                BoxShadow(
-                  color: _champagne.withValues(alpha: 0.16),
-                  blurRadius: 18,
-                  offset: const Offset(0, 7),
+              blur: true,
+              highContrast: true,
+              pressed: pressed,
+              child: SizedBox(
+                height: 60,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      _isRecording ? Icons.speed : Icons.play_arrow_rounded,
+                      color: _isRecording ? _alpineBlue : _champagne,
+                      size: 24,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      _isRecording ? 'VIEW LIVE TELEMETRY' : 'START SESSION',
+                      style: TextStyle(
+                        color: _ivory,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.7,
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  _isRecording ? Icons.speed : Icons.play_arrow_rounded,
-                  color: _obsidian,
-                  size: 24,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  _isRecording ? 'VIEW LIVE TELEMETRY' : 'START SESSION',
-                  style: TextStyle(
-                    color: _obsidian,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.7,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -7534,6 +8124,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                         },
                         onStyleLoadedListener: (_) {
                           if (_mapStyleGeneration == styleGeneration) {
+                            _resetMapLibreLiveRevisions();
+                            _slopesSourceGuard.reset();
                             _mapboxTerrainDiagnosticTimer?.cancel();
                             _mapLibreStyleEpoch++;
                             _mapLibreStyleLoaded = true;
@@ -7578,24 +8170,29 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       minZoom: 4,
                       maxZoom: 17.5,
                       backgroundColor: Colors.transparent,
-                      onTap: (_, _) => _clearSelectedFriend(),
+                      onTap: (_, _) {
+                        _clearSelectedMapFeature();
+                        _clearSelectedFriend();
+                      },
                       onMapEvent: (event) {
-                        if (isManualLiveFriendPan(event)) _clearSelectedFriend();
+                        if (isManualLiveFriendPan(event)) {
+                          _clearSelectedFriend();
+                        }
                       },
                       onMapReady: () {
-                        if (!mounted || _selectedTab != 2 || _useMapLibre) {
-                          return;
-                        }
+                        if (!mounted || _useMapLibre) return;
                         _fallbackMapReady = true;
+                        if (_selectedTab != 2) return;
                         final selected = _selectedFriendUid;
                         final friend = selected == null
                             ? null
                             : _liveFriendWithUid(selected);
                         if (friend != null) _followSelectedFriend(friend);
                       },
-                      onPositionChanged: (camera, _) {
+                      onPositionChanged: (camera, hasGesture) {
                         _mapViewCenter = camera.center;
                         _mapViewZoom = camera.zoom;
+                        if (hasGesture) _pendingManualResortMove = true;
                         _scheduleResortViewportUpdate();
                       },
                     ),
@@ -7617,18 +8214,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                                 polylines: _mapGlowPolylines,
                                 simplificationTolerance: 0.8,
                               ),
-                              GestureDetector(
+                              SkiMapSelectableLayer(
                                 onTap: _handleMapFeatureTap,
+                                polylines: _mapPolylines,
+                              ),
+                              IgnorePointer(
                                 child: PolylineLayer<_MapFeature>(
-                                  polylines: _mapPolylines,
-                                  hitNotifier: _mapFeatureHitNotifier,
-                                  minimumHitbox: 18,
+                                  polylines: _selectedMapPolylines,
                                   simplificationTolerance: 0.8,
                                 ),
-                              ),
-                              PolylineLayer<_MapFeature>(
-                                polylines: _selectedMapPolylines,
-                                simplificationTolerance: 0.8,
                               ),
                             ],
                           ),
@@ -7737,33 +8331,39 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
             if (_useMapLibre && !_mapLibreFailed && _selectedFriendUid != null)
               Positioned.fill(
-                child: ValueListenableBuilder<Offset?>(
-                  valueListenable: _selectedFriendMapboxOffset,
-                  builder: (context, offset, child) {
-                    final friend = _liveFriendWithUid(_selectedFriendUid!);
-                    if (offset == null || friend == null) {
-                      return const SizedBox.shrink();
-                    }
-                    return Stack(
-                      children: [
-                        Positioned(
-                          left: offset.dx - liveFriendPinExtent / 2,
-                          top: offset.dy - liveFriendPinExtent,
-                          child: LiveFriendMapPin(
-                            key: ValueKey(friend.uid),
+                child: ValueListenableBuilder<_Friend?>(
+                  valueListenable: _selectedFriendNotifier,
+                  builder: (context, friend, child) {
+                    if (friend == null) return const SizedBox.shrink();
+                    return ValueListenableBuilder<Offset?>(
+                      valueListenable: _selectedFriendMapboxOffset,
+                      child: RepaintBoundary(
+                        child: LiveFriendMapPin(
+                          key: ValueKey(friend.uid),
+                          username: friend.username,
+                          avatar: _AlpineAvatar(
                             username: friend.username,
-                            avatar: _AlpineAvatar(
-                              username: friend.username,
-                              avatarIndex: friend.avatarIndex,
-                              photoBytes: friend.photoBytes,
-                              size: 38,
-                            ),
-                            isLive: friend.isLive,
-                            selected: true,
-                            onTap: () => _showFriendDetails(friend),
+                            avatarIndex: friend.avatarIndex,
+                            photoBytes: friend.photoBytes,
+                            size: 38,
                           ),
+                          isLive: friend.isLive,
+                          selected: true,
+                          onTap: () => _showFriendDetailsByUid(friend.uid),
                         ),
-                      ],
+                      ),
+                      builder: (context, offset, child) {
+                        if (offset == null) return const SizedBox.shrink();
+                        return Stack(
+                          children: [
+                            Positioned(
+                              left: offset.dx - liveFriendPinExtent / 2,
+                              top: offset.dy - liveFriendPinExtent,
+                              child: child!,
+                            ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),
@@ -7876,23 +8476,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   ),
                 ),
               ),
-            if (_selectedMapFeature != null)
-              Positioned(
-                bottom: 116,
-                left: 16,
-                right: 16,
-                child: _buildMapFeatureCallout(_selectedMapFeature!),
-              ),
-            if (_selectedFriendUid != null)
-              Positioned(
-                bottom: 116,
-                left: 16,
-                right: 16,
-                child: Align(
-                  alignment: Alignment.bottomCenter,
-                  child: _buildSelectedFriendCard(),
-                ),
-              ),
             Positioned(
               top: _selectedMapFeature == null ? 204 : 294,
               left: 16,
@@ -7904,112 +8487,147 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                 ),
               ),
             ),
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 164,
-              child: ValueListenableBuilder<_NavigationPlan?>(
-                valueListenable: _navigationPlanNotifier,
-                builder: (context, plan, child) => plan == null
-                    ? const SizedBox.shrink()
-                    : _NavigationGuideCard(
-                        plan: plan,
-                        onClear: _clearNavigation,
-                        onStart: () => unawaited(_ensureLocationTracking()),
-                      ),
-              ),
-            ),
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 78,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: _obsidian.withValues(alpha: 0.78),
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
+            MapAttribution(
+              above: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ValueListenableBuilder<_NavigationPlan?>(
+                    valueListenable: _navigationPlanNotifier,
+                    builder: (context, plan, child) => plan == null
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: _NavigationGuideCard(
+                              plan: plan,
+                              onClear: _clearNavigation,
+                              onStart: () =>
+                                  unawaited(_ensureLocationTracking()),
+                            ),
+                          ),
                   ),
-                  child: Text(
-                    '© OpenStreetMap contributors',
-                    style: const TextStyle(color: _ivory, fontSize: 9),
-                  ),
-                ),
-              ),
-            ),
-            if ((!_useMapLibre || _mapLibreFailed) && _mapFailureReason != null)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 116,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: _obsidian.withValues(alpha: 0.9),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: Text(
-                      '${_mapFailureReason!} Showing the fallback map.',
-                      style: const TextStyle(color: _ivory, fontSize: 11),
+                  if (_selectedMapFeature != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: _buildMapFeatureCallout(_selectedMapFeature!),
                     ),
-                  ),
-                ),
+                  if (_selectedFriendUid != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Align(
+                        alignment: Alignment.bottomCenter,
+                        child: _buildSelectedFriendCard(),
+                      ),
+                    ),
+                  if ((!_useMapLibre || _mapLibreFailed) &&
+                      _mapFailureReason != null)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: _obsidian.withValues(alpha: 0.9),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Text(
+                          '${_mapFailureReason!} Showing the fallback map.',
+                          style: const TextStyle(color: _ivory, fontSize: 11),
+                        ),
+                      ),
+                    ),
+                ],
               ),
+            ),
           ],
         ),
       ),
     );
   }
 
+  void _suspendMapTab() {
+    _clearSelectedMapFeature();
+    _stopWatchingFriend();
+    _friendCameraQueue.cancel();
+    _fallbackFollowAnimation?.stop();
+    final controller = _mapLibreController;
+    if (controller != null) unawaited(_cancelFriendCameraAnimation(controller));
+    _cancelMapEntryCentering();
+    _deferredFriendTarget = null;
+    _mapboxTapGeneration++;
+    _friendProjectionTimer?.cancel();
+    _friendProjectionTimer = null;
+    _friendProjectionPending = false;
+    _resortViewportGeneration++;
+    _resortViewportTimer?.cancel();
+    _mapLibreLiveUpdateTimer?.cancel();
+    _mapLibreLoadTimeout?.cancel();
+    _mapboxTerrainDiagnosticTimer?.cancel();
+    _mapInteractionGate.reset();
+    _mapInteractionGate.begin('tab-hidden');
+    if (!_isAppInForeground) _mapInteractionGate.begin('background');
+  }
+
+  void _resumeMapTab(int generation) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _selectedTab != 2 ||
+          generation != _tabTransitionGeneration) {
+        return;
+      }
+      _mapInteractionGate.end('tab-hidden');
+      if (!_isAppInForeground) return;
+      if (_visibleResortsDirty) _applyVisibleResortDatasets();
+      if (_mapLibreStyleReady) {
+        _startMapLibreLiveUpdates();
+        unawaited(_refreshMapLibreSources());
+        final controller = _mapLibreController;
+        if (controller != null) _scheduleTerrainDiagnostic(controller);
+      } else if (_mapLibreController != null) {
+        _startMapLibreLoadTimeout();
+      }
+      _scheduleResortViewportUpdate();
+      // Keep the camera as the user left it; lock-in resumes on the next
+      // friend movement.
+      if (_selectedFriendUid != null) _queueSelectedFriendProjection();
+    });
+  }
+
   void _selectMainTab(int index) {
     if (_accountDeletionInProgress || _accountDeletionBusy) return;
     if (index == _selectedTab) return;
     unawaited(HapticFeedback.selectionClick());
-    if (index == 2) {
+    final initialMapEntry = index == 2 && !_didInitialCameraSetup;
+    if (initialMapEntry) {
       final uid = _selectedFriendUid;
       final friend = uid == null ? null : _liveFriendWithUid(uid);
       _prepareMapEntry(target: friend?.position);
-    } else if (_selectedTab == 2) {
-      _stopWatchingFriend();
-      _fallbackFollowAnimation?.stop();
-      _fallbackMapReady = false;
-      unawaited(_mapboxPanSubscription?.cancel());
-      _mapboxPanSubscription = null;
-      _friendSelectionGeneration++;
-      _selectedFriendMapboxOffset.value = null;
-      _resortViewportGeneration++;
-      _resortViewportTimer?.cancel();
-      _cancelMapEntryCentering();
-      _mapLibreStyleReady = false;
-      _mapboxTerrainUpdating = false;
-      _mapLibreStyleLoaded = false;
-      _mapLibreController = null;
-      _mapLibreLoadTimeout?.cancel();
-      _mapboxTerrainDiagnosticTimer?.cancel();
-      _mapLibreLiveUpdateTimer?.cancel();
     }
-    setState(() => _selectedTab = index);
-    if (index == 2 && _selectedFriendUid != null) {
-      _requestFriendWatch(_selectedFriendUid!);
-    }
-    if (index == 0 && _selectedHomeSection == _HomeSection.home) {
-      _refreshHomeWeather();
-    }
-    if (_shouldTrackLocation) {
-      if (index == 2 &&
-          _selectedFriendUid == null &&
-          !_hasRecentGpsFix) {
-        unawaited(_centerMapOnEntry());
-      } else {
-        unawaited(_ensureLocationTracking());
+    _selectedTab = index;
+    final generation = _tabTransitionGeneration;
+    if (!_shouldTrackLocation) _stopLocationTracking();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _selectedTab != index ||
+          generation != _tabTransitionGeneration) {
+        return;
       }
-    } else {
-      _stopLocationTracking();
-    }
+      if (index == 1) _syncTelemetryResort();
+      if (index == 2 && _selectedFriendUid != null) {
+        _requestFriendWatch(_selectedFriendUid!);
+      }
+      if (index == 0 && _selectedHomeSection == _HomeSection.home) {
+        _refreshHomeWeather();
+      }
+      if (_shouldTrackLocation) {
+        if (initialMapEntry &&
+            _selectedFriendUid == null &&
+            !_hasRecentGpsFix) {
+          unawaited(_centerMapOnEntry());
+        } else {
+          unawaited(_ensureLocationTracking());
+        }
+      } else {
+        _stopLocationTracking();
+      }
+    });
   }
 
   Widget _buildHomeTab() => Column(
@@ -8062,8 +8680,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     ],
   );
 
-  Widget _buildAnimatedNonMapTab() {
-    final tab = switch (_selectedTab) {
+  Widget _buildNonMapTab(int index) {
+    final tab = switch (index) {
       0 => _buildHomeTab(),
       1 => _buildDashboardTab(),
       3 =>
@@ -8133,32 +8751,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
               ),
       _ => const SizedBox.shrink(),
     };
-    return SpaceBackground(
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        transitionBuilder: (child, animation) => FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position:
-                Tween<Offset>(
-                  begin: const Offset(0, 0.018),
-                  end: Offset.zero,
-                ).animate(
-                  CurvedAnimation(
-                    parent: animation,
-                    curve: Curves.easeOutCubic,
-                  ),
-                ),
-            child: child,
-          ),
-        ),
-        child: RepaintBoundary(
-          child: KeyedSubtree(key: ValueKey(_selectedTab), child: tab),
-        ),
-      ),
-    );
+    return SpaceBackground(child: RepaintBoundary(child: tab));
   }
 
   @override
@@ -8236,7 +8829,16 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       body: Stack(
         fit: StackFit.expand,
         children: [
-          _selectedTab == 2 ? _buildMapTab() : _buildAnimatedNonMapTab(),
+          RetainedTabStack(
+            selectedIndex: _selectedTabNotifier,
+            keepOnReselect: const {2},
+            builders: [
+              (_) => _buildNonMapTab(0),
+              (_) => _buildNonMapTab(1),
+              (_) => _buildMapTab(),
+              (_) => _buildNonMapTab(3),
+            ],
+          ),
           const Positioned(
             top: 0,
             left: 0,
@@ -8257,38 +8859,41 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         ],
       ),
       bottomNavigationBar: RepaintBoundary(
-        child: _FloatingPillNavigationBar(
-          selectedIndex: _selectedTab,
-          destinations: const [
-            _PillNavItem(
-              icon: Icons.home_outlined,
-              selectedIcon: Icons.home_outlined,
-              label: 'Home',
-            ),
-            _PillNavItem(
-              icon: Icons.speed_outlined,
-              selectedIcon: Icons.speed_outlined,
-              label: 'Telemetry',
-            ),
-            _PillNavItem(
-              icon: Icons.map_outlined,
-              selectedIcon: Icons.map_outlined,
-              label: 'Map',
-            ),
-            _PillNavItem(
-              icon: Icons.history_outlined,
-              selectedIcon: Icons.history_outlined,
-              label: 'History',
-            ),
-          ],
-          onSelected: _selectMainTab,
+        child: ValueListenableBuilder<int>(
+          valueListenable: _selectedTabNotifier,
+          builder: (context, selected, child) => _FloatingPillNavigationBar(
+            selectedIndex: selected,
+            destinations: const [
+              _PillNavItem(
+                icon: Icons.home_outlined,
+                selectedIcon: Icons.home_outlined,
+                label: 'Home',
+              ),
+              _PillNavItem(
+                icon: Icons.speed_outlined,
+                selectedIcon: Icons.speed_outlined,
+                label: 'Telemetry',
+              ),
+              _PillNavItem(
+                icon: Icons.map_outlined,
+                selectedIcon: Icons.map_outlined,
+                label: 'Map',
+              ),
+              _PillNavItem(
+                icon: Icons.history_outlined,
+                selectedIcon: Icons.history_outlined,
+                label: 'History',
+              ),
+            ],
+            onSelected: _selectMainTab,
+          ),
         ),
       ),
     );
   }
 }
 
-class _FloatingPillNavigationBar extends StatelessWidget {
+class _FloatingPillNavigationBar extends StatefulWidget {
   final int selectedIndex;
   final List<_PillNavItem> destinations;
   final ValueChanged<int> onSelected;
@@ -8300,100 +8905,62 @@ class _FloatingPillNavigationBar extends StatelessWidget {
   });
 
   @override
+  State<_FloatingPillNavigationBar> createState() =>
+      _FloatingPillNavigationBarState();
+}
+
+class _FloatingPillNavigationBarState
+    extends State<_FloatingPillNavigationBar> {
+  int? _pressedIndex;
+
+  @override
   Widget build(BuildContext context) {
     const accent = SpacePalette.orange;
+    final selectedIndex = widget.selectedIndex;
+    final destinations = widget.destinations;
     return SafeArea(
       top: false,
       minimum: const EdgeInsets.only(bottom: 7),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        child: ClipRRect(
+        child: KrvrLiquidGlassSurface(
+          variant: KrvrLiquidGlassVariant.tabBar,
           borderRadius: BorderRadius.circular(36),
-          child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 6, sigmaY: 6),
-            child: Container(
-              height: 74,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    const Color(0xFF11192B).withValues(alpha: 0.82),
-                    _midnight.withValues(alpha: 0.82),
-                    _deepNight.withValues(alpha: 0.82),
-                  ],
-                  stops: const [0, 0.24, 1],
-                ),
-                borderRadius: BorderRadius.circular(36),
-              ),
-              child: AccentReflection(
-                selectedIndex: selectedIndex,
-                itemCount: destinations.length,
-                accent: accent,
-                horizontalInset: 7,
-                child: Padding(
-                  padding: const EdgeInsets.all(7),
-                  child: Stack(
-                    fit: StackFit.expand,
+          blur: true,
+          highContrast: selectedIndex != 2,
+          backgroundGradient: selectedIndex == 2 ? krvrMapTabBarGradient : null,
+          child: SizedBox(
+            height: 74,
+            child: AccentReflection(
+              selectedIndex: selectedIndex,
+              itemCount: destinations.length,
+              accent: accent,
+              horizontalInset: 7,
+              child: Padding(
+                padding: const EdgeInsets.all(7),
+                child: DraggableGlassTabStrip(
+                  selectedIndex: selectedIndex,
+                  itemCount: destinations.length,
+                  onSelected: widget.onSelected,
+                  pressed: _pressedIndex != null,
+                  activeTint: selectedIndex == 2 ? accent : null,
+                  child: Row(
                     children: [
-                      AnimatedAlign(
-                        alignment: Alignment(
-                          -1 + (2 * selectedIndex / (destinations.length - 1)),
-                          0,
-                        ),
-                        duration: const Duration(milliseconds: 260),
-                        curve: Curves.easeOutCubic,
-                        child: FractionallySizedBox(
-                          widthFactor: 1 / destinations.length,
-                          heightFactor: 1,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 3),
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 260),
-                              curve: Curves.easeOutCubic,
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: [
-                                    accent.withValues(alpha: 0.18),
-                                    accent.withValues(alpha: 0.08),
-                                  ],
-                                ),
-                                borderRadius: BorderRadius.circular(26),
-                                border: Border.all(
-                                  color: accent.withValues(alpha: 0.24),
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: accent.withValues(alpha: 0.20),
-                                    blurRadius: 20,
-                                    spreadRadius: -3,
-                                    offset: const Offset(0, 3),
-                                  ),
-                                ],
-                              ),
-                            ),
+                      for (var index = 0; index < destinations.length; index++)
+                        Expanded(
+                          child: _PillNavButton(
+                            item: destinations[index],
+                            selected: index == selectedIndex,
+                            accent: accent,
+                            onTap: () => widget.onSelected(index),
+                            onPressedChanged: (pressed) {
+                              final next = pressed ? index : null;
+                              if (_pressedIndex != next) {
+                                setState(() => _pressedIndex = next);
+                              }
+                            },
                           ),
                         ),
-                      ),
-                      Row(
-                        children: [
-                          for (
-                            var index = 0;
-                            index < destinations.length;
-                            index++
-                          )
-                            Expanded(
-                              child: _PillNavButton(
-                                item: destinations[index],
-                                selected: index == selectedIndex,
-                                accent: accent,
-                                onTap: () => onSelected(index),
-                              ),
-                            ),
-                        ],
-                      ),
                     ],
                   ),
                 ),
@@ -8411,12 +8978,14 @@ class _PillNavButton extends StatelessWidget {
   final bool selected;
   final Color accent;
   final VoidCallback onTap;
+  final ValueChanged<bool> onPressedChanged;
 
   const _PillNavButton({
     required this.item,
     required this.selected,
     required this.accent,
     required this.onTap,
+    required this.onPressedChanged,
   });
 
   @override
@@ -8427,9 +8996,15 @@ class _PillNavButton extends StatelessWidget {
       label: item.label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => onPressedChanged(true),
+        onTapUp: (_) => onPressedChanged(false),
+        onTapCancel: () => onPressedChanged(false),
         onTap: onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
+          duration: krvrGlassMotionDuration(
+            context,
+            const Duration(milliseconds: 180),
+          ),
           curve: Curves.easeOutCubic,
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(29),
@@ -8442,33 +9017,46 @@ class _PillNavButton extends StatelessWidget {
             children: [
               AnimatedScale(
                 scale: selected ? 1.04 : 1,
-                duration: const Duration(milliseconds: 180),
+                duration: krvrGlassMotionDuration(
+                  context,
+                  const Duration(milliseconds: 180),
+                ),
                 curve: Curves.easeOutCubic,
                 child: Icon(
                   selected ? item.selectedIcon : item.icon,
                   size: 20,
-                  color: selected ? _ivory : _mutedSlate,
-                  shadows: selected
-                      ? [
-                          Shadow(
-                            color: accent.withValues(alpha: 0.45),
-                            blurRadius: 8,
-                          ),
-                        ]
-                      : null,
+                  color: selected ? Colors.white : const Color(0xFFE6ECF5),
+                  shadows: [
+                    const Shadow(color: Color(0x8C000000), blurRadius: 4),
+                    if (selected)
+                      Shadow(
+                        color: accent.withValues(alpha: 0.45),
+                        blurRadius: 8,
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(height: 3),
               AnimatedDefaultTextStyle(
-                duration: const Duration(milliseconds: 180),
+                duration: krvrGlassMotionDuration(
+                  context,
+                  const Duration(milliseconds: 180),
+                ),
                 curve: Curves.easeOutCubic,
                 style: TextStyle(
-                  color: selected ? _ivory : _mutedSlate,
+                  color: selected ? Colors.white : const Color(0xFFE6ECF5),
                   fontSize: 9,
-                  fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                   letterSpacing: selected ? 0.2 : 0,
+                  shadows: const [
+                    Shadow(color: Color(0x8C000000), blurRadius: 4),
+                  ],
                 ),
-                child: Text(item.label, maxLines: 1),
+                child: Text(
+                  item.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ],
           ),
@@ -8506,7 +9094,10 @@ class _LuxuryScaleButtonState extends State<_LuxuryScaleButton> {
       },
       child: AnimatedScale(
         scale: _pressed ? 0.96 : 1,
-        duration: const Duration(milliseconds: 160),
+        duration: krvrGlassMotionDuration(
+          context,
+          const Duration(milliseconds: 160),
+        ),
         curve: Curves.easeOutCubic,
         child: widget.child,
       ),
@@ -8529,28 +9120,35 @@ class _MapActionChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _LuxuryScaleButton(
-      onTap: onTap,
-      child: _FrostedGlass(
-        borderRadius: BorderRadius.circular(14),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        tint: active
-            ? _champagne.withValues(alpha: 0.12)
-            : _charcoal.withValues(alpha: 0.76),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 16, color: active ? _champagne : _alpineBlue),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: active ? _ivory : _mutedSlate,
+    return KrvrGlassPressEffect(
+      builder: (context, pressed) => GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          unawaited(HapticFeedback.lightImpact());
+          onTap();
+        },
+        child: _FrostedGlass(
+          borderRadius: BorderRadius.circular(14),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          pressed: pressed,
+          tint: active
+              ? _champagne.withValues(alpha: 0.12)
+              : _charcoal.withValues(alpha: 0.76),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 16, color: active ? _champagne : _alpineBlue),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: active ? _ivory : _mutedSlate,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -10376,46 +10974,25 @@ class _FrostedGlass extends StatelessWidget {
   final BorderRadius borderRadius;
   final EdgeInsetsGeometry padding;
   final Color? tint;
+  final bool pressed;
 
   const _FrostedGlass({
     required this.child,
     this.borderRadius = const BorderRadius.all(Radius.circular(16)),
     this.padding = EdgeInsets.zero,
     this.tint,
+    this.pressed = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return KrvrLiquidGlassSurface(
+      variant: KrvrLiquidGlassVariant.button,
+      borderRadius: borderRadius,
       padding: padding,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Color.alphaBlend(
-              tint ?? Colors.transparent,
-              _slatePanel.withValues(alpha: 0.72),
-            ),
-            _slatePanel.withValues(alpha: 0.72),
-            _charcoal.withValues(alpha: 0.74),
-            _obsidian.withValues(alpha: 0.76),
-          ],
-          stops: const [0, 0.24, 0.68, 1],
-        ),
-        borderRadius: borderRadius,
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.12),
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.22),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
+      highContrast: true,
+      tint: tint,
+      pressed: pressed,
       child: child,
     );
   }

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/space_theme.dart';
+import '../ui/liquid_glass.dart';
 
 class TelemetryDashboard extends StatefulWidget {
   const TelemetryDashboard({
@@ -341,21 +342,19 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
             ),
           ),
           Positioned(
+            key: const ValueKey('session-controls-strip'),
             left: 0,
             right: 0,
             bottom: bottomClearance,
-            child: DecoratedBox(
-              decoration: const BoxDecoration(color: Color(0xFF101629)),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                child: SizedBox(
-                  height: 48,
-                  child: _SessionButtons(
-                    isRecording: widget.isRecording,
-                    isPaused: widget.isPaused,
-                    onStartStop: widget.onStartStop,
-                    onPauseResume: widget.onPauseResume,
-                  ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: SizedBox(
+                height: 48,
+                child: _SessionButtons(
+                  isRecording: widget.isRecording,
+                  isPaused: widget.isPaused,
+                  onStartStop: widget.onStartStop,
+                  onPauseResume: widget.onPauseResume,
                 ),
               ),
             ),
@@ -427,7 +426,7 @@ class _StatDivider extends StatelessWidget {
   );
 }
 
-class _SessionButtons extends StatelessWidget {
+class _SessionButtons extends StatefulWidget {
   const _SessionButtons({
     required this.isRecording,
     required this.isPaused,
@@ -441,47 +440,225 @@ class _SessionButtons extends StatelessWidget {
   final VoidCallback onPauseResume;
 
   @override
+  State<_SessionButtons> createState() => _SessionButtonsState();
+}
+
+class _SessionButtonsState extends State<_SessionButtons>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  late final AnimationController _split;
+  final GlobalKey _leftButtonKey = GlobalKey();
+  final GlobalKey _rightButtonKey = GlobalKey();
+  bool _foreground = true;
+
+  @override
+  void initState() {
+    super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _split = AnimationController(
+      vsync: this,
+      value: widget.isRecording ? 1 : 0,
+    );
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  bool get _animate =>
+      _foreground &&
+      TickerMode.valuesOf(context).enabled &&
+      !MediaQuery.disableAnimationsOf(context);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_animate) _split.value = widget.isRecording ? 1 : 0;
+  }
+
+  @override
+  void didUpdateWidget(covariant _SessionButtons oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isRecording == oldWidget.isRecording) return;
+    final target = widget.isRecording ? 1.0 : 0.0;
+    if (!_animate) {
+      _split.value = target;
+    } else {
+      _split.animateTo(
+        target,
+        duration: Duration(
+          milliseconds: (380 * (target - _split.value).abs()).round(),
+        ),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_foreground) _split.value = widget.isRecording ? 1 : 0;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _split.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final shape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(12),
     );
-    if (!isRecording) {
-      return FilledButton.icon(
-        onPressed: onStartStop,
-        style: FilledButton.styleFrom(shape: shape),
-        icon: const Icon(Icons.play_arrow),
-        label: const Text('Start Session'),
-      );
-    }
-    return Row(
-      children: [
-        Expanded(
-          child: SizedBox(
-            height: double.infinity,
-            child: FilledButton.tonalIcon(
-              onPressed: onPauseResume,
-              style: FilledButton.styleFrom(shape: shape),
-              icon: Icon(isPaused ? Icons.play_arrow : Icons.pause),
-              label: Text(isPaused ? 'Resume' : 'Pause'),
-            ),
-          ),
+    ButtonStyle style() => FilledButton.styleFrom(
+      shape: shape,
+      backgroundColor: Colors.transparent,
+      foregroundColor: SpacePalette.text,
+    );
+    Widget glassButton({
+      required Key key,
+      required GlobalKey pressKey,
+      required Widget child,
+      Color? accent,
+      double strength = 1,
+    }) => KrvrGlassPressEffect(
+      key: pressKey,
+      builder: (context, pressed) => DecoratedBox(
+        key: key,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          boxShadow: accent == null
+              ? null
+              : [
+                  BoxShadow(
+                    color: accent.withValues(alpha: 0.14 * strength),
+                    blurRadius: 8,
+                  ),
+                ],
         ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: SizedBox(
-            height: double.infinity,
-            child: FilledButton.icon(
-              onPressed: onStartStop,
-              style: FilledButton.styleFrom(
-                shape: shape,
-                backgroundColor: const Color(0xFFB84C55),
+        child: KrvrLiquidGlassSurface(
+          variant: KrvrLiquidGlassVariant.button,
+          borderRadius: BorderRadius.circular(12),
+          highContrast: true,
+          pressed: pressed,
+          tint: accent,
+          tintOpacity: 0.18 * strength,
+          specularTint: accent == null
+              ? null
+              : Color.lerp(Colors.white, accent, strength),
+          child: child,
+        ),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => AnimatedBuilder(
+        animation: _split,
+        builder: (context, _) {
+          final progress = _split.value;
+          final gap = 12.0.clamp(0.0, constraints.maxWidth);
+          final width =
+              constraints.maxWidth -
+              (constraints.maxWidth + gap) * progress / 2;
+          final left = glassButton(
+            key: const ValueKey('session-left-surface'),
+            pressKey: _leftButtonKey,
+            accent: SpacePalette.orange,
+            strength: progress,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (progress < 1)
+                  ExcludeSemantics(
+                    key: const ValueKey('session-start-content'),
+                    excluding: widget.isRecording,
+                    child: IgnorePointer(
+                      ignoring: widget.isRecording,
+                      child: Opacity(
+                        opacity: 1 - progress,
+                        child: FilledButton.icon(
+                          onPressed: widget.isRecording
+                              ? null
+                              : widget.onStartStop,
+                          style: style(),
+                          icon: const Icon(
+                            Icons.play_arrow,
+                            color: SpacePalette.orange,
+                          ),
+                          label: const Text('Start Session'),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (progress > 0)
+                  ExcludeSemantics(
+                    key: const ValueKey('session-pause-content'),
+                    excluding: !widget.isRecording,
+                    child: IgnorePointer(
+                      ignoring: !widget.isRecording || progress < 0.7,
+                      child: Opacity(
+                        opacity: progress,
+                        child: FilledButton.tonalIcon(
+                          onPressed: widget.isRecording
+                              ? widget.onPauseResume
+                              : null,
+                          style: style(),
+                          icon: Icon(
+                            widget.isPaused ? Icons.play_arrow : Icons.pause,
+                            color: SpacePalette.orange,
+                          ),
+                          label: Text(widget.isPaused ? 'Resume' : 'Pause'),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+          Widget right() => ExcludeSemantics(
+            excluding: !widget.isRecording,
+            child: IgnorePointer(
+              ignoring: !widget.isRecording || progress < 0.7,
+              child: Opacity(
+                opacity: progress,
+                child: glassButton(
+                  key: const ValueKey('session-right-surface'),
+                  pressKey: _rightButtonKey,
+                  accent: SpacePalette.red,
+                  child: FilledButton.icon(
+                    onPressed: widget.isRecording ? widget.onStartStop : null,
+                    style: style(),
+                    icon: const Icon(Icons.stop, color: SpacePalette.red),
+                    label: const Text('Stop'),
+                  ),
+                ),
               ),
-              icon: const Icon(Icons.stop),
-              label: const Text('Stop'),
             ),
-          ),
-        ),
-      ],
+          );
+          if (progress == 1) {
+            return Row(
+              key: const ValueKey('session-split-row'),
+              children: [
+                Expanded(child: left),
+                SizedBox(width: gap),
+                Expanded(child: right()),
+              ],
+            );
+          }
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(left: 0, top: 0, bottom: 0, width: width, child: left),
+              if (progress > 0)
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: width,
+                  child: right(),
+                ),
+            ],
+          );
+        },
+      ),
     );
   }
 }

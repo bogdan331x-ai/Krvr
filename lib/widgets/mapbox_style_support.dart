@@ -5,6 +5,63 @@ import 'package:flutter/foundation.dart';
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' as mapbox;
 
 const mapboxTerrainSourceId = 'krvr-mapbox-terrain-dem';
+const skiMapTapRadius = 30.0;
+
+mapbox.RenderedQueryGeometry skiMapTapGeometry(
+  mapbox.ScreenCoordinate position,
+) => mapbox.RenderedQueryGeometry.fromScreenBox(
+  mapbox.ScreenBox(
+    min: mapbox.ScreenCoordinate(
+      x: (position.x - skiMapTapRadius).clamp(0, double.infinity),
+      y: (position.y - skiMapTapRadius).clamp(0, double.infinity),
+    ),
+    max: mapbox.ScreenCoordinate(
+      x: position.x + skiMapTapRadius,
+      y: position.y + skiMapTapRadius,
+    ),
+  ),
+);
+
+class SkiMapSourceGuard {
+  Object? _slopesKey;
+  Object? _labelsKey;
+  int _generation = 0;
+
+  void reset() {
+    _generation++;
+    _slopesKey = null;
+    _labelsKey = null;
+  }
+
+  void markInstalled(Object key) {
+    _slopesKey = key;
+    _labelsKey = key;
+  }
+
+  Future<void> update({
+    required Object key,
+    required bool Function() isCurrent,
+    required bool Function() canUpdate,
+    required Future<void> Function() slopes,
+    required Future<void> Function() labels,
+  }) async {
+    final generation = _generation;
+    bool current() => generation == _generation && isCurrent();
+    if (!current()) return;
+    if (_slopesKey != key) {
+      if (!canUpdate()) return;
+      await slopes();
+      if (!current()) return;
+      _slopesKey = key;
+    }
+    if (_labelsKey != key) {
+      if (!canUpdate()) return;
+      await labels();
+      if (!current()) return;
+      _labelsKey = key;
+    }
+  }
+}
 
 Timer scheduleMapboxTerrainDiagnostic(
   mapbox.MapboxMap map, {

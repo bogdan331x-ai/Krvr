@@ -182,6 +182,7 @@ class _Friend {
   final String username;
   final int avatarIndex;
   final Uint8List? photoBytes;
+  final int photoVersion;
   final LatLng position;
   final DateTime lastSeenAt;
   final bool isLive;
@@ -197,6 +198,7 @@ class _Friend {
     required this.username,
     required this.avatarIndex,
     required this.photoBytes,
+    required this.photoVersion,
     required this.position,
     required this.lastSeenAt,
     required this.isLive,

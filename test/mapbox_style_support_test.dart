@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -18,6 +19,7 @@ class _Style implements StylePlatformInterface {
   final terrainReads = <String>[];
   final sourceAdds = <String, Map<String, dynamic>>{};
   final sourceUpdates = <String, Map<String, dynamic>>{};
+  final sourceWrites = <String, int>{};
 
   @override
   Future<bool> styleSourceExists(String sourceId) async =>
@@ -40,6 +42,7 @@ class _Style implements StylePlatformInterface {
   ) async {
     if (!sources.containsKey(sourceId)) throw StateError('Missing source');
     if (property == 'data') {
+      sourceWrites[sourceId] = (sourceWrites[sourceId] ?? 0) + 1;
       sourceUpdates[sourceId] =
           jsonDecode(value as String) as Map<String, dynamic>;
     }
@@ -85,6 +88,137 @@ class _Map implements MapboxMapPlatformInterface {
 }
 
 void main() {
+  test('piste tap query covers a 30 logical pixel radius', () {
+    final geometry = skiMapTapGeometry(mapbox.ScreenCoordinate(x: 100, y: 80));
+    expect(geometry, isA<mapbox.ScreenBoxRenderedQueryGeometry>());
+    final box = (geometry as mapbox.ScreenBoxRenderedQueryGeometry).box;
+    expect((box.min.x, box.min.y, box.max.x, box.max.y), (70, 50, 130, 110));
+    final edge = skiMapTapGeometry(
+      mapbox.ScreenCoordinate(x: 5, y: 10),
+    ) as mapbox.ScreenBoxRenderedQueryGeometry;
+    expect((edge.box.min.x, edge.box.min.y), (0, 0));
+  });
+
+  test('unchanged resort does not rewrite or re-add Mapbox sources', () async {
+    final style = _Style();
+    // ignore: invalid_use_of_internal_member
+    final map = mapbox.MapboxMap(_Map(style));
+    const data = <String, dynamic>{'type': 'FeatureCollection', 'features': []};
+    await upsertMapboxGeoJsonSource(map, 'ski-source', data);
+    await upsertMapboxGeoJsonSource(map, 'ski-label-source', data);
+    final guard = SkiMapSourceGuard()..markInstalled(('solden', null, 1));
+    Future<void> sync(Object key) => guard.update(
+      key: key,
+      isCurrent: () => true,
+      canUpdate: () => true,
+      slopes: () => upsertMapboxGeoJsonSource(map, 'ski-source', data),
+      labels: () => upsertMapboxGeoJsonSource(map, 'ski-label-source', data),
+    );
+    await sync(('solden', null, 1));
+    await sync(('solden', null, 1));
+    expect(style.sourceWrites, {'ski-source': 1, 'ski-label-source': 1});
+    await sync(('ischgl', null, 2));
+    expect(style.sourceWrites, {'ski-source': 2, 'ski-label-source': 2});
+    expect(style.sourceAdds.length, 2);
+  });
+
+  test('slopes sources update only for a new key or style', () async {
+    final guard = SkiMapSourceGuard();
+    var slopes = 0;
+    var labels = 0;
+    Future<void> sync(Object key) => guard.update(
+      key: key,
+      isCurrent: () => true,
+      canUpdate: () => true,
+      slopes: () async => slopes++,
+      labels: () async => labels++,
+    );
+    await sync(('solden', null, 1));
+    await sync(('solden', null, 1));
+    expect((slopes, labels), (1, 1));
+    await sync(('ischgl', null, 2));
+    await sync(('ischgl', 'blue', 2));
+    await sync(('ischgl', 'blue', 3));
+    expect((slopes, labels), (4, 4));
+    guard.reset();
+    await sync(('ischgl', 'blue', 3));
+    expect((slopes, labels), (5, 5));
+    guard.markInstalled(('solden', null, 1));
+    await sync(('solden', null, 1));
+    expect((slopes, labels), (5, 5));
+  });
+
+  test(
+    'slope guard retries failed labels and invalidates in-flight work',
+    () async {
+      final guard = SkiMapSourceGuard();
+      var slopes = 0;
+      var labels = 0;
+      await expectLater(
+        guard.update(
+          key: 'a',
+          isCurrent: () => true,
+          canUpdate: () => true,
+          slopes: () async => slopes++,
+          labels: () async => throw StateError('failed'),
+        ),
+        throwsStateError,
+      );
+      final pending = Completer<void>();
+      final update = guard.update(
+        key: 'a',
+        isCurrent: () => true,
+        canUpdate: () => true,
+        slopes: () async => slopes++,
+        labels: () async {
+          labels++;
+          await pending.future;
+        },
+      );
+      await Future<void>.delayed(Duration.zero);
+      guard.reset();
+      pending.complete();
+      await update;
+      await guard.update(
+        key: 'a',
+        isCurrent: () => true,
+        canUpdate: () => true,
+        slopes: () async => slopes++,
+        labels: () async => labels++,
+      );
+      expect((slopes, labels), (2, 2));
+    },
+  );
+
+  test(
+    'a gesture defers labels without repeating a completed slope update',
+    () async {
+      final guard = SkiMapSourceGuard();
+      final pending = Completer<void>();
+      var allowed = true;
+      var slopes = 0;
+      var labels = 0;
+      Future<void> sync() => guard.update(
+        key: 'resort',
+        isCurrent: () => true,
+        canUpdate: () => allowed,
+        slopes: () async {
+          slopes++;
+          await pending.future;
+        },
+        labels: () async => labels++,
+      );
+      final first = sync();
+      allowed = false;
+      pending.complete();
+      await first;
+      expect((slopes, labels), (1, 0));
+      allowed = true;
+      await sync();
+      expect((slopes, labels), (1, 1));
+    },
+  );
+
   test(
     'installs DEM terrain and atmospheric sky for the loaded style',
     () async {

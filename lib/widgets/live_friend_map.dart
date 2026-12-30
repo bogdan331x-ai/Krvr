@@ -7,6 +7,7 @@ import 'package:maplibre_gl/maplibre_gl.dart' as maplibre;
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/space_theme.dart';
+import '../ui/liquid_glass.dart';
 
 const liveFriendPinExtent = 64.0;
 
@@ -37,6 +38,32 @@ const liveFriendMarkerFilter = [
     '!=',
     ['get', 'overlay'],
     true,
+  ],
+];
+
+const liveFriendAllMarkerFilter = [
+  'all',
+  [
+    '==',
+    ['geometry-type'],
+    'Point',
+  ],
+  [
+    '==',
+    ['get', 'kind'],
+    'friend',
+  ],
+];
+
+List<Object> liveFriendAllowedMarkerFilter(
+  Iterable<String> allowedUids, {
+  required bool showOverlay,
+}) => [
+  ...(showOverlay ? liveFriendAllMarkerFilter : liveFriendMarkerFilter),
+  [
+    'in',
+    ['get', 'uid'],
+    ['literal', allowedUids.toList(growable: false)],
   ],
 ];
 
@@ -103,6 +130,7 @@ class _LiveFriendMapPinState extends State<LiveFriendMapPin>
     ),
   ]).animate(_controller);
   bool _pressed = false;
+  bool _reduceMotion = false;
 
   @override
   void initState() {
@@ -111,11 +139,25 @@ class _LiveFriendMapPinState extends State<LiveFriendMapPin>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        !TickerMode.valuesOf(context).enabled;
+    if (_reduceMotion) {
+      _controller.stop();
+      if (widget.selected) _controller.value = 1;
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant LiveFriendMapPin oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.selected != oldWidget.selected) {
-      if (widget.selected) {
+      if (widget.selected && !_reduceMotion) {
         _controller.forward(from: 0);
+      } else if (widget.selected) {
+        _controller.value = 1;
       } else {
         _controller.reset();
       }
@@ -139,7 +181,7 @@ class _LiveFriendMapPinState extends State<LiveFriendMapPin>
       onTapCancel: () => setState(() => _pressed = false),
       onTap: () {
         setState(() => _pressed = false);
-        if (widget.selected) _controller.forward(from: 0);
+        if (widget.selected && !_reduceMotion) _controller.forward(from: 0);
         widget.onTap();
       },
       child: SizedBox(
@@ -152,7 +194,9 @@ class _LiveFriendMapPinState extends State<LiveFriendMapPin>
             builder: (context, child) => Transform.scale(
               key: const ValueKey('live-friend-pin-scale'),
               alignment: Alignment.bottomCenter,
-              scale: _pressed ? 0.86 : (widget.selected ? _scale.value : 1),
+              scale: _pressed && !_reduceMotion
+                  ? 0.86
+                  : (widget.selected ? _scale.value : 1),
               child: child,
             ),
             child: SizedBox(
@@ -240,7 +284,7 @@ class _PinTipPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-class LiveFriendSelectionCard extends StatefulWidget {
+class LiveFriendSelectionCard extends StatelessWidget {
   const LiveFriendSelectionCard({
     super.key,
     required this.username,
@@ -261,21 +305,164 @@ class LiveFriendSelectionCard extends StatefulWidget {
   final bool watchRequestFailed;
 
   @override
-  State<LiveFriendSelectionCard> createState() =>
-      _LiveFriendSelectionCardState();
+  Widget build(BuildContext context) {
+    Widget action(Widget button) => KrvrGlassPressEffect(
+      builder: (context, pressed) => KrvrLiquidGlassSurface(
+        variant: KrvrLiquidGlassVariant.pill,
+        borderRadius: BorderRadius.circular(12),
+        pressed: pressed,
+        child: button,
+      ),
+    );
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 390),
+      child: KrvrLiquidGlassSurface(
+        variant: KrvrLiquidGlassVariant.pill,
+        borderRadius: BorderRadius.circular(18),
+        blur: true,
+        highContrast: true,
+        padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+        child: Row(
+          children: [
+            avatar,
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          username,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: SpacePalette.text,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      action(
+                        IconButton(
+                          tooltip: 'Navigate to friend',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 36,
+                            height: 36,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: onNavigate,
+                          icon: const Icon(
+                            Icons.navigation,
+                            size: 18,
+                            color: SpacePalette.orange,
+                          ),
+                        ),
+                      ),
+                      action(
+                        IconButton(
+                          tooltip: 'Refresh friend location',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 36,
+                            height: 36,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: onRefresh,
+                          icon: const Icon(
+                            Icons.refresh,
+                            size: 18,
+                            color: SpacePalette.text,
+                          ),
+                        ),
+                      ),
+                      action(
+                        IconButton(
+                          tooltip: 'Close friend card',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 36,
+                            height: 36,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: onClose,
+                          icon: const Icon(
+                            Icons.close,
+                            size: 18,
+                            color: SpacePalette.muted,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  _LastUpdatedText(lastSeenAt: lastSeenAt),
+                  if (watchRequestFailed)
+                    const Text(
+                      'Live update unavailable',
+                      style: TextStyle(color: SpacePalette.muted, fontSize: 10),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
-class _LiveFriendSelectionCardState extends State<LiveFriendSelectionCard> {
+class _LastUpdatedText extends StatefulWidget {
+  const _LastUpdatedText({required this.lastSeenAt});
+
+  final DateTime lastSeenAt;
+
+  @override
+  State<_LastUpdatedText> createState() => _LastUpdatedTextState();
+}
+
+class _LastUpdatedTextState extends State<_LastUpdatedText>
+    with WidgetsBindingObserver {
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTimer();
+  }
+
+  void _syncTimer() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (TickerMode.valuesOf(context).enabled &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      _timer ??= Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => setState(() {}),
+      );
+    } else {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _syncTimer();
+    if (state == AppLifecycleState.resumed &&
+        TickerMode.valuesOf(context).enabled) {
+      setState(() {});
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     super.dispose();
   }
@@ -291,108 +478,11 @@ class _LiveFriendSelectionCardState extends State<LiveFriendSelectionCard> {
         : seconds < 60
         ? '${seconds}s ago'
         : '${seconds ~/ 60}m ago';
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 390),
-      padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFF101629).withValues(alpha: 0.96),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.28),
-            blurRadius: 16,
-            offset: const Offset(0, 5),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          widget.avatar,
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        widget.username,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: SpacePalette.text,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Navigate to friend',
-                      constraints: const BoxConstraints.tightFor(
-                        width: 36,
-                        height: 36,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: widget.onNavigate,
-                      icon: const Icon(
-                        Icons.navigation,
-                        size: 18,
-                        color: SpacePalette.orange,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Refresh friend location',
-                      constraints: const BoxConstraints.tightFor(
-                        width: 36,
-                        height: 36,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: widget.onRefresh,
-                      icon: const Icon(
-                        Icons.refresh,
-                        size: 18,
-                        color: SpacePalette.text,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Close friend card',
-                      constraints: const BoxConstraints.tightFor(
-                        width: 36,
-                        height: 36,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: widget.onClose,
-                      icon: const Icon(
-                        Icons.close,
-                        size: 18,
-                        color: SpacePalette.muted,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  'Last updated · $relative',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: SpacePalette.blue,
-                    fontSize: 10,
-                  ),
-                ),
-                if (widget.watchRequestFailed)
-                  const Text(
-                    'Live update unavailable',
-                    style: TextStyle(color: SpacePalette.muted, fontSize: 10),
-                  ),
-              ],
-            ),
-          ),
-        ],
-      ),
+    return Text(
+      'Last updated · $relative',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(color: SpacePalette.blue, fontSize: 10),
     );
   }
 }

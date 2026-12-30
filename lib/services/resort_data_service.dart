@@ -9,16 +9,32 @@ import '../ski_map_data.dart';
 import 'resort_index.dart';
 
 class ResortDataService {
-  ResortDataService({http.Client? client}) : _client = client ?? http.Client();
+  ResortDataService({
+    http.Client? client,
+    this.onRefreshed,
+    DateTime Function()? clock,
+  }) : _client = client ?? http.Client(),
+       _clock = clock ?? DateTime.now;
 
   final http.Client _client;
+  final DateTime Function() _clock;
+  final void Function(Resort, SkiMapDataset)? onRefreshed;
   final Map<String, Future<SkiMapDataset>> _loading = {};
+  final Map<String, _CachedResort> _memory = {};
+  final Set<String> _refreshing = {};
+  final Map<String, DateTime> _refreshRetryAfter = {};
   Future<void> _cacheWrites = Future.value();
   static const _cacheListKey = 'resort-detail-cache-v2';
   static const _cachePrefix = 'resort-detail-v2-';
   static const _cacheLimit = 12;
+  static const _cacheTtl = Duration(days: 7);
 
   Future<SkiMapDataset> load(Resort resort) {
+    final cached = _memory[resort.id];
+    if (cached != null) {
+      refreshIfExpired(resort);
+      return Future.value(cached.dataset);
+    }
     return _loading.putIfAbsent(resort.id, () async {
       try {
         return await _load(resort);
@@ -26,6 +42,15 @@ class ResortDataService {
         _loading.remove(resort.id);
       }
     });
+  }
+
+  void refreshIfExpired(Resort resort) {
+    final cached = _memory[resort.id];
+    if (cached != null &&
+        (cached.savedAt == null ||
+            _clock().difference(cached.savedAt!) >= _cacheTtl)) {
+      _refreshInBackground(resort, cached.prefs);
+    }
   }
 
   Future<SkiMapDataset> _load(Resort resort) async {
@@ -45,12 +70,49 @@ class ResortDataService {
           'bytes=${cached.length}',
         );
         _logTargetSegments(parsed, resort.id, 'cache');
+        final savedAt = prefs?.getInt('$key-saved-at');
+        _memory[resort.id] = _CachedResort(
+          parsed,
+          cached,
+          savedAt == null ? null : DateTime.fromMillisecondsSinceEpoch(savedAt),
+          prefs,
+        );
+        refreshIfExpired(resort);
         return parsed;
       } on FormatException catch (error) {
         debugPrint('Invalid cached resort ${resort.id}: $error');
         await prefs!.remove(key);
       }
     }
+    return _loadRemote(resort, prefs);
+  }
+
+  void _refreshInBackground(Resort resort, SharedPreferences? prefs) {
+    final retryAfter = _refreshRetryAfter[resort.id];
+    if (retryAfter != null && _clock().isBefore(retryAfter)) return;
+    if (!_refreshing.add(resort.id)) return;
+    final previous = _memory[resort.id]?.dataset;
+    _loadRemote(resort, prefs)
+        .then<void>((dataset) {
+          _refreshRetryAfter.remove(resort.id);
+          if (!identical(previous, dataset)) onRefreshed?.call(resort, dataset);
+        })
+        .catchError((Object error, StackTrace stackTrace) {
+          _refreshRetryAfter[resort.id] = _clock().add(
+            const Duration(seconds: 30),
+          );
+          debugPrint(
+            'Could not refresh cached resort ${resort.id}: $error\n$stackTrace',
+          );
+        })
+        .whenComplete(() => _refreshing.remove(resort.id));
+  }
+
+  Future<SkiMapDataset> _loadRemote(
+    Resort resort,
+    SharedPreferences? prefs,
+  ) async {
+    final key = '$_cachePrefix${resort.id}';
     final uri = Uri.https(
       'raw.githubusercontent.com',
       '/bogdan331x-ai/krvr-resorts-data/refs/heads/main/output/resorts/${resort.id}.json',
@@ -62,7 +124,12 @@ class ResortDataService {
       throw StateError('Resort data request failed (${response.statusCode})');
     }
     final raw = utf8.decode(response.bodyBytes);
-    final parsed = await _parseResortDetail(raw, resort.id);
+    final previous = _memory[resort.id];
+    final parsed = previous != null && previous.raw == raw
+        ? previous.dataset
+        : await _parseResortDetail(raw, resort.id);
+    final savedAt = _clock();
+    _memory[resort.id] = _CachedResort(parsed, raw, savedAt, prefs);
     debugPrint(
       'Resort detail source=remote url=$uri resort=${resort.id} '
       'bytes=${raw.length} status=${response.statusCode}',
@@ -76,9 +143,15 @@ class ResortDataService {
             ids.remove(resort.id);
             ids.add(resort.id);
             while (ids.length > _cacheLimit) {
-              await cachePrefs.remove('$_cachePrefix${ids.removeAt(0)}');
+              final oldKey = '$_cachePrefix${ids.removeAt(0)}';
+              await cachePrefs.remove(oldKey);
+              await cachePrefs.remove('$oldKey-saved-at');
             }
             if (!await cachePrefs.setString(key, raw) ||
+                !await cachePrefs.setInt(
+                  '$key-saved-at',
+                  savedAt.millisecondsSinceEpoch,
+                ) ||
                 !await cachePrefs.setStringList(_cacheListKey, ids)) {
               throw StateError('Cache write failed');
             }
@@ -94,6 +167,15 @@ class ResortDataService {
   }
 
   void dispose() => _client.close();
+}
+
+class _CachedResort {
+  const _CachedResort(this.dataset, this.raw, this.savedAt, this.prefs);
+
+  final SkiMapDataset dataset;
+  final String raw;
+  final DateTime? savedAt;
+  final SharedPreferences? prefs;
 }
 
 Future<SkiMapDataset> _parseResortDetail(String raw, String resortId) =>
@@ -163,7 +245,8 @@ String resortDetailAsGeoJson(String raw, String resortId) {
         'properties': {
           'name': entry['name'],
           if (kind == 'runs') ...{
-            'piste:type': entry['pisteType'] ??
+            'piste:type':
+                entry['pisteType'] ??
                 entry['piste_type'] ??
                 entry['type'] ??
                 'downhill',
