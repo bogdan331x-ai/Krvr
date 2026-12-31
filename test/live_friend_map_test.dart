@@ -10,6 +10,7 @@ import 'package:flutter_application_ski/services/friend_camera_follow.dart';
 import 'package:flutter_application_ski/services/friend_photo_cache.dart';
 import 'package:flutter_application_ski/services/map_interaction_gate.dart';
 import 'package:flutter_application_ski/theme/space_theme.dart';
+import 'package:flutter_application_ski/ui/liquid_glass.dart';
 import 'package:flutter_application_ski/widgets/live_friend_map.dart';
 
 import 'helpers/space_test_fonts.dart';
@@ -628,6 +629,9 @@ void main() {
         ),
       ),
     );
+    // The action buttons must not stack their own glass on the card's blur.
+    expect(find.byType(KrvrLiquidGlassSurface), findsOneWidget);
+    expect(find.byType(BackdropFilter), findsOneWidget);
     final label = find.textContaining('Last updated');
     visible.value = false;
     await tester.pump();

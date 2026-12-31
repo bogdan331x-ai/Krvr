@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_application_ski/services/location_watch_policy.dart';
+import 'package:latlong2/latlong.dart';
 
 void main() {
   test('idle publication changes to live and returns to idle on expiry', () {
@@ -24,6 +25,40 @@ void main() {
     expect(policy.isWatchedAt(expiry), isFalse);
     expect(policy.isDueAt(expiry), isFalse);
     expect(policy.isDueAt(expiry.add(const Duration(minutes: 10))), isTrue);
+  });
+
+  test('an unchanged position is only republished to keep it fresh', () {
+    final policy = LocationWatchPolicy();
+    final now = DateTime.utc(2026, 1, 1);
+    const here = LatLng(46, 10);
+    expect(policy.isWorthPublishing(here, now), isTrue);
+    policy
+      ..lastPublishedAt = now
+      ..lastPublishedPoint = here;
+    final soon = now.add(const Duration(seconds: 15));
+    expect(policy.isWorthPublishing(here, soon), isFalse);
+    expect(policy.isWorthPublishing(const LatLng(46.001, 10), soon), isTrue);
+    expect(
+      policy.isWorthPublishing(
+        here,
+        now.add(LocationWatchPolicy.keepAliveInterval),
+      ),
+      isFalse,
+    );
+    expect(
+      policy.isWorthPublishing(here, now.add(LocationWatchPolicy.idleInterval)),
+      isTrue,
+    );
+    policy.updateWatches({
+      'viewer': now.add(LocationWatchPolicy.watchDuration),
+    });
+    expect(
+      policy.isWorthPublishing(
+        here,
+        now.add(LocationWatchPolicy.keepAliveInterval),
+      ),
+      isTrue,
+    );
   });
 
   test(

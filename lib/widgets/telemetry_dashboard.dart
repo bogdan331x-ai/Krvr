@@ -23,6 +23,8 @@ class TelemetryDashboard extends StatefulWidget {
     required this.onPauseResume,
     this.mapDataError,
     this.isSatellite = false,
+    this.gpsWarning,
+    this.onGpsWarningTap,
   });
 
   final bool isRecording;
@@ -42,6 +44,8 @@ class TelemetryDashboard extends StatefulWidget {
   final VoidCallback onPauseResume;
   final String? mapDataError;
   final bool isSatellite;
+  final String? gpsWarning;
+  final VoidCallback? onGpsWarningTap;
 
   @override
   State<TelemetryDashboard> createState() => _TelemetryDashboardState();
@@ -51,6 +55,7 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
   final DraggableScrollableController _sheet = DraggableScrollableController();
   bool _expanded = false;
   double _collapsedSize = 0.5;
+  double _expandedSize = 0.82;
 
   @override
   void initState() {
@@ -66,7 +71,7 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
   void _toggleSheet() {
     if (!_sheet.isAttached) return;
     _sheet.animateTo(
-      _expanded ? _collapsedSize : 0.82,
+      _expanded ? _collapsedSize : _expandedSize,
       duration: const Duration(milliseconds: 260),
       curve: Curves.easeOutCubic,
     );
@@ -95,7 +100,17 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
           (textScaler.scale(11) - 11).clamp(0.0, double.infinity) +
           (textScaler.scale(14) - 14).clamp(0.0, double.infinity);
       final collapsedHeight = 120 + textGrowth * 1.5;
-      _collapsedSize = (collapsedHeight / sheetHeight).clamp(0.0, 0.70);
+      // The sheet reaches the screen edge, but its content stays above the
+      // session buttons, so sizes are measured over that upper area.
+      double sheetSize(double contentHeight) =>
+          ((sheetBottom + contentHeight) / constraints.maxHeight).clamp(
+            0.0,
+            1.0,
+          );
+      _collapsedSize = sheetSize(
+        collapsedHeight.clamp(0.0, sheetHeight * 0.70),
+      );
+      _expandedSize = sheetSize(sheetHeight * 0.82);
       return Stack(
         fit: StackFit.expand,
         children: [
@@ -112,12 +127,8 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: const [
-                      Color(0x00101629),
-                      Color(0xFF101629),
-                      Color(0xFF101629),
-                    ],
-                    stops: [0, 132 / (sheetBottom + 132), 1],
+                    colors: const [Color(0x00101629), Color(0xFF101629)],
+                    stops: [0, 132 / (sheetBottom + 132)],
                   ),
                 ),
               ),
@@ -151,6 +162,42 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
               ),
             ),
           ),
+          if (widget.gpsWarning != null)
+            Positioned(
+              left: 172,
+              right: 16,
+              top: 16,
+              child: Align(
+                alignment: Alignment.topRight,
+                child: GestureDetector(
+                  onTap: widget.onGpsWarningTap,
+                  child: DecoratedBox(
+                    key: const ValueKey('telemetry-gps-warning'),
+                    decoration: BoxDecoration(
+                      color: const Color(0xDD101629),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0x99FFB74D)),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      child: Text(
+                        widget.gpsWarning!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFFFFB74D),
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           Positioned(
             left: 16,
             right: 16,
@@ -193,146 +240,164 @@ class _TelemetryDashboardState extends State<TelemetryDashboard> {
               ),
             ),
           Positioned.fill(
-            bottom: sheetBottom,
             child: DraggableScrollableSheet(
               controller: _sheet,
               initialChildSize: _collapsedSize,
               minChildSize: _collapsedSize,
-              maxChildSize: 0.82,
+              maxChildSize: _expandedSize,
               snap: true,
-              builder: (context, scrollController) => DecoratedBox(
-                key: const ValueKey('telemetry-stats-sheet'),
-                decoration: const BoxDecoration(
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Color(0x33101629),
-                      Color(0xF5101629),
-                      Color(0xFF101629),
-                      Color(0xDD101629),
-                    ],
-                    stops: [0, 0.11, 0.86, 1],
+              builder: (context, scrollController) => LayoutBuilder(
+                builder: (context, sheetConstraints) => DecoratedBox(
+                  key: const ValueKey('telemetry-stats-sheet'),
+                  decoration: BoxDecoration(
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(24),
+                    ),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: const [
+                        Color(0x33101629),
+                        Color(0xF5101629),
+                        Color(0xFF101629),
+                      ],
+                      stops: [
+                        0,
+                        // The fade depends only on the visible upper area.
+                        (0.11 *
+                                (sheetConstraints.maxHeight - sheetBottom) /
+                                sheetConstraints.maxHeight)
+                            .clamp(0.0, 1.0),
+                        1,
+                      ],
+                    ),
                   ),
-                ),
-                child: LayoutBuilder(
-                  builder: (context, sheetConstraints) => SingleChildScrollView(
-                    controller: scrollController,
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minHeight: sheetConstraints.maxHeight,
-                      ),
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          16,
-                          8,
-                          16,
-                          _expanded ? 24 : 8,
-                        ),
-                        child: Column(
-                          mainAxisAlignment: _expanded
-                              ? MainAxisAlignment.start
-                              : MainAxisAlignment.end,
-                          children: [
-                            InkWell(
-                              key: const ValueKey('telemetry-sheet-handle'),
-                              onTap: _toggleSheet,
-                              borderRadius: BorderRadius.circular(12),
-                              child: SizedBox(
-                                height: 35,
-                                width: double.infinity,
-                                child: Column(
-                                  children: [
-                                    Container(
-                                      width: 42,
-                                      height: 4,
-                                      decoration: BoxDecoration(
-                                        color: Colors.white70,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
+                  child: Padding(
+                    padding: EdgeInsets.only(bottom: sheetBottom),
+                    child: LayoutBuilder(
+                      builder: (context, contentConstraints) => SingleChildScrollView(
+                        controller: scrollController,
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: contentConstraints.maxHeight,
+                          ),
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              16,
+                              8,
+                              16,
+                              _expanded ? 24 : 8,
+                            ),
+                            child: Column(
+                              mainAxisAlignment: _expanded
+                                  ? MainAxisAlignment.start
+                                  : MainAxisAlignment.end,
+                              children: [
+                                InkWell(
+                                  key: const ValueKey('telemetry-sheet-handle'),
+                                  onTap: _toggleSheet,
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: SizedBox(
+                                    height: 35,
+                                    width: double.infinity,
+                                    child: Column(
+                                      children: [
+                                        Container(
+                                          width: 42,
+                                          height: 4,
+                                          decoration: BoxDecoration(
+                                            color: Colors.white70,
+                                            borderRadius: BorderRadius.circular(
+                                              4,
+                                            ),
+                                          ),
+                                        ),
+                                        Icon(
+                                          _expanded
+                                              ? Icons.expand_more
+                                              : Icons.expand_less,
+                                          color: Colors.white70,
+                                          size: 23,
+                                          semanticLabel: _expanded
+                                              ? 'Collapse stats'
+                                              : 'Expand stats',
+                                        ),
+                                      ],
                                     ),
-                                    Icon(
-                                      _expanded
-                                          ? Icons.expand_more
-                                          : Icons.expand_less,
-                                      color: Colors.white70,
-                                      size: 23,
-                                      semanticLabel: _expanded
-                                          ? 'Collapse stats'
-                                          : 'Expand stats',
+                                  ),
+                                ),
+                                Row(
+                                  key: const ValueKey(
+                                    'telemetry-primary-stats',
+                                  ),
+                                  children: [
+                                    _Stat(
+                                      label: 'Max speed',
+                                      value:
+                                          '${widget.maxSpeedKmh.toStringAsFixed(1)} km/h',
+                                      boxed: false,
+                                    ),
+                                    const _StatDivider(),
+                                    _Stat(
+                                      label: 'Duration',
+                                      value: widget.duration,
+                                      boxed: false,
+                                    ),
+                                    const _StatDivider(),
+                                    _Stat(
+                                      label: 'Distance',
+                                      value:
+                                          '${widget.distanceKm.toStringAsFixed(2)} km',
+                                      boxed: false,
                                     ),
                                   ],
                                 ),
-                              ),
-                            ),
-                            Row(
-                              key: const ValueKey('telemetry-primary-stats'),
-                              children: [
-                                _Stat(
-                                  label: 'Max speed',
-                                  value:
-                                      '${widget.maxSpeedKmh.toStringAsFixed(1)} km/h',
-                                  boxed: false,
-                                ),
-                                const _StatDivider(),
-                                _Stat(
-                                  label: 'Duration',
-                                  value: widget.duration,
-                                  boxed: false,
-                                ),
-                                const _StatDivider(),
-                                _Stat(
-                                  label: 'Distance',
-                                  value:
-                                      '${widget.distanceKm.toStringAsFixed(2)} km',
-                                  boxed: false,
-                                ),
+                                if (_expanded) ...[
+                                  const SizedBox(height: 12),
+                                  if (widget.pisteCount > 0 ||
+                                      widget.liftCount > 0)
+                                    Text(
+                                      '${widget.pisteCount} pistes · ${widget.liftCount} lifts mapped',
+                                      style: const TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  Row(
+                                    children: [
+                                      _Stat(
+                                        label: 'Speed',
+                                        value:
+                                            '${widget.speedKmh.toStringAsFixed(1)} km/h',
+                                      ),
+                                      _Stat(
+                                        label: 'Vertical drop',
+                                        value: '${widget.verticalM} m',
+                                      ),
+                                      _Stat(
+                                        label: 'Lifts taken',
+                                        value: '${widget.lifts}',
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: [
+                                      _Stat(
+                                        label: 'Downhill dist.',
+                                        value:
+                                            '${widget.downhillKm.toStringAsFixed(2)} km',
+                                      ),
+                                      _Stat(
+                                        label: 'Altitude',
+                                        value: '${widget.altitudeM} m',
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ],
                             ),
-                            if (_expanded) ...[
-                              const SizedBox(height: 12),
-                              if (widget.pisteCount > 0 || widget.liftCount > 0)
-                                Text(
-                                  '${widget.pisteCount} pistes · ${widget.liftCount} lifts mapped',
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              Row(
-                                children: [
-                                  _Stat(
-                                    label: 'Speed',
-                                    value:
-                                        '${widget.speedKmh.toStringAsFixed(1)} km/h',
-                                  ),
-                                  _Stat(
-                                    label: 'Vertical drop',
-                                    value: '${widget.verticalM} m',
-                                  ),
-                                  _Stat(
-                                    label: 'Lifts taken',
-                                    value: '${widget.lifts}',
-                                  ),
-                                ],
-                              ),
-                              Row(
-                                children: [
-                                  _Stat(
-                                    label: 'Downhill dist.',
-                                    value:
-                                        '${widget.downhillKm.toStringAsFixed(2)} km',
-                                  ),
-                                  _Stat(
-                                    label: 'Altitude',
-                                    value: '${widget.altitudeM} m',
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -522,30 +587,33 @@ class _SessionButtonsState extends State<_SessionButtons>
       double strength = 1,
     }) => KrvrGlassPressEffect(
       key: pressKey,
-      builder: (context, pressed) => DecoratedBox(
-        key: key,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          boxShadow: accent == null
-              ? null
-              : [
-                  BoxShadow(
-                    color: accent.withValues(alpha: 0.14 * strength),
-                    blurRadius: 8,
-                  ),
-                ],
-        ),
-        child: KrvrLiquidGlassSurface(
-          variant: KrvrLiquidGlassVariant.button,
-          borderRadius: BorderRadius.circular(12),
-          highContrast: true,
-          pressed: pressed,
-          tint: accent,
-          tintOpacity: 0.18 * strength,
-          specularTint: accent == null
-              ? null
-              : Color.lerp(Colors.white, accent, strength),
-          child: child,
+      builder: (context, pressed) => ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: DecoratedBox(
+          key: key,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: accent == null
+                ? null
+                : [
+                    BoxShadow(
+                      color: accent.withValues(alpha: 0.14 * strength),
+                      blurRadius: 8,
+                    ),
+                  ],
+          ),
+          child: KrvrLiquidGlassSurface(
+            variant: KrvrLiquidGlassVariant.button,
+            borderRadius: BorderRadius.circular(12),
+            highContrast: true,
+            pressed: pressed,
+            tint: accent,
+            tintOpacity: 0.18 * strength,
+            specularTint: accent == null
+                ? null
+                : Color.lerp(Colors.white, accent, strength),
+            child: child,
+          ),
         ),
       ),
     );
@@ -623,11 +691,14 @@ class _SessionButtonsState extends State<_SessionButtons>
                   key: const ValueKey('session-right-surface'),
                   pressKey: _rightButtonKey,
                   accent: SpacePalette.red,
-                  child: FilledButton.icon(
-                    onPressed: widget.isRecording ? widget.onStartStop : null,
-                    style: style(),
-                    icon: const Icon(Icons.stop, color: SpacePalette.red),
-                    label: const Text('Stop'),
+                  // The glass shrink-wraps its child; fill the whole half.
+                  child: SizedBox.expand(
+                    child: FilledButton.icon(
+                      onPressed: widget.isRecording ? widget.onStartStop : null,
+                      style: style(),
+                      icon: const Icon(Icons.stop, color: SpacePalette.red),
+                      label: const Text('Stop'),
+                    ),
                   ),
                 ),
               ),
@@ -643,18 +714,18 @@ class _SessionButtonsState extends State<_SessionButtons>
               ],
             );
           }
+          if (progress == 0) return left;
           return Stack(
             fit: StackFit.expand,
             children: [
               Positioned(left: 0, top: 0, bottom: 0, width: width, child: left),
-              if (progress > 0)
-                Positioned(
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: width,
-                  child: right(),
-                ),
+              Positioned(
+                right: 0,
+                top: 0,
+                bottom: 0,
+                width: width,
+                child: right(),
+              ),
             ],
           );
         },

@@ -12,6 +12,7 @@ import 'package:flutter_application_ski/services/session_estimates.dart';
 import 'package:flutter_application_ski/services/gps_fix_filter.dart';
 import 'package:flutter_application_ski/services/ski_account_storage.dart';
 import 'package:flutter_application_ski/services/weather_service.dart';
+import 'package:flutter_application_ski/services/session_clock.dart';
 import 'package:flutter_application_ski/models/history_models.dart';
 import 'package:flutter_application_ski/services/gpx_exporter.dart';
 import 'package:flutter_application_ski/services/ski_activity_analyzer.dart';
@@ -82,6 +83,50 @@ void main() {
     );
   });
 
+  test('recording samples densely, relaxes when paused, and never at zero', () {
+    ({Duration interval, int distanceFilter}) sampling({
+      required bool recording,
+      bool paused = false,
+    }) => locationSampling(
+      locationStreamProfile(
+        recording: recording,
+        paused: paused,
+        highAccuracyWhenIdle: false,
+      ),
+    );
+    final active = sampling(recording: true);
+    final paused = sampling(recording: true, paused: true);
+    expect(active.distanceFilter, greaterThan(0));
+    expect(paused.interval, greaterThan(active.interval));
+    expect(paused.distanceFilter, greaterThan(active.distanceFilter));
+  });
+
+  test('a silent stop does not split the track, a jump after silence does', () {
+    final start = DateTime.utc(2026);
+    HistoryPoint point(int second, double meters) => HistoryPoint(
+      position: LatLng(46 + meters / 111000, 10),
+      time: start.add(Duration(seconds: second)),
+      altitude: 1000,
+      speed: 5,
+    );
+    final points = [point(0, 0), point(1, 3), point(300, 8), point(360, 500)];
+    expect(splitHistoryTrack(points).map((segment) => segment.length), [3, 1]);
+    // The five-minute stop is not counted as moving time.
+    expect(SessionEstimates.fromPoints(points).movingSeconds, 1);
+  });
+
+  test('session clock follows wall time while the processor sleeps', () {
+    var now = DateTime.utc(2026);
+    final clock = SessionClock(now: () => now)..start();
+    now = now.add(const Duration(minutes: 10));
+    clock.stop();
+    now = now.add(const Duration(minutes: 5));
+    expect(clock.elapsed, const Duration(minutes: 10));
+    clock.start();
+    now = now.add(const Duration(minutes: 1));
+    expect(clock.elapsed, const Duration(minutes: 11));
+  });
+
   test('location stream retries back off and are capped at one minute', () {
     expect(locationRetryDelay(0), const Duration(seconds: 5));
     expect(locationRetryDelay(1), const Duration(seconds: 10));
@@ -126,12 +171,82 @@ void main() {
     expect(moving.speedKmh, inInclusiveRange(20, 35));
   });
 
+  test('a run sampled every second counts once, even with a short stop', () {
+    final start = DateTime.utc(2026);
+    final estimates = SessionEstimates.fromPoints([
+      for (var second = 0; second <= 30; second++)
+        HistoryPoint(
+          position: const LatLng(46, 10),
+          time: start.add(Duration(seconds: second)),
+          // 2 m per second down, with metre-level jitter and a pause halfway.
+          altitude: 1000 - 2.0 * second + (second.isEven ? 1 : -1),
+          speed: second == 15 ? 0 : 20,
+        ),
+    ]);
+    expect(estimates.runs, 1);
+  });
+
+  test('GPS spikes are rejected and drift does not count as movement', () {
+    final time = DateTime.utc(2026);
+    GpsFixAssessment assess(
+      double offsetMeters, {
+      double doppler = 0,
+      double speedAccuracy = 0,
+      double? previousSpeed,
+      int seconds = 1,
+    }) => assessGpsFix(
+      point: LatLng(46 + offsetMeters / 111000, 10),
+      timestamp: time.add(Duration(seconds: seconds)),
+      accuracyMeters: 5,
+      previousPoint: const LatLng(46, 10),
+      previousTimestamp: time,
+      previousFixTimestamp: time,
+      previousAnchorAccuracyMeters: 5,
+      dopplerSpeedMps: doppler,
+      speedAccuracyMps: speedAccuracy,
+      previousSpeedKmh: previousSpeed,
+    );
+
+    // A 24 m jump in one second while walking is 87 km/h.
+    expect(assess(24, previousSpeed: 5).accepted, isFalse);
+    expect(assess(24, doppler: 1.4, speedAccuracy: 0.5).accepted, isFalse);
+    // The same jump is real if the receiver measured that speed too.
+    final fast = assess(24, doppler: 24, speedAccuracy: 0.5, previousSpeed: 5);
+    expect(fast.accepted, isTrue);
+    expect(fast.speedKmh, closeTo(86.4, 0.1));
+    expect(assess(8, doppler: 0.2, speedAccuracy: 0.5).isStationary, isTrue);
+    expect(assess(24, previousSpeed: 5, seconds: 4).accepted, isTrue);
+  });
+
+  test('top speed needs two consecutive samples of the same segment', () {
+    final start = DateTime.utc(2026);
+    HistoryPoint point(int second, double speed, {bool breaks = false}) =>
+        HistoryPoint(
+          position: const LatLng(46, 10),
+          time: start.add(Duration(seconds: second)),
+          speed: speed,
+          startsNewSegment: breaks,
+        );
+    expect(
+      confirmedMaxSpeedKmh([
+        point(0, 10),
+        point(1, 88),
+        point(2, 12),
+        point(3, 30),
+        point(4, 34),
+        point(30, 90),
+        point(31, 90, breaks: true),
+      ]),
+      30,
+    );
+  });
+
   test('history samples split into separate segments after GPS gaps', () {
     final start = DateTime.utc(2026, 1, 1);
     final points = [
       for (final second in [0, 5, 26])
         HistoryPoint(
-          position: LatLng(46 + second / 111000, 10),
+          position: LatLng(46 + second * 2 / 111000, 10),
           time: start.add(Duration(seconds: second)),
           altitude: 1000,
           speed: 10,
@@ -232,15 +347,15 @@ void main() {
 
     service.start(start);
     add(0, 0, 1000);
-    add(5, 15, 995);
+    add(5, 15, 980);
     service.pause();
     expect(service.isPaused, isTrue);
     add(7, 100, 970);
     service.resume(start.add(const Duration(seconds: 8)));
     add(7, 100, 970);
     expect(service.needsResumeAnchor, isTrue);
-    add(9, 120, 965);
-    add(14, 135, 960);
+    add(9, 120, 950);
+    add(14, 135, 930);
 
     final points = service.snapshot();
     expect(points, hasLength(4));
@@ -346,11 +461,11 @@ void main() {
         );
     final estimates = SessionEstimates.fromPoints([
       point(0, 1000, 10),
-      point(10, 996, 10),
-      point(20, 992, 10),
-      point(30, 996, 10),
-      point(40, 992, 10),
-      point(100, 988, 10),
+      point(10, 980, 10),
+      point(20, 960, 10),
+      point(30, 980, 10),
+      point(40, 960, 10),
+      point(100, 940, 10),
     ]);
     expect(estimates.runs, 2);
     expect(estimates.downhillSeconds, 30);

@@ -19,13 +19,7 @@ class TelemetryTrackSegments {
 
   void add(HistoryPoint point) {
     final previous = _previous;
-    final elapsed = previous == null
-        ? null
-        : point.time.difference(previous.time);
-    if (previous == null ||
-        point.startsNewSegment ||
-        elapsed! <= Duration.zero ||
-        elapsed > historyTrackSegmentGap) {
+    if (previous == null || isHistoryTrackGap(previous, point)) {
       segments.add([point.position]);
       _direction = 0;
       _extremeAltitude = point.altitude;

@@ -43,6 +43,7 @@ import 'services/resort_data_service.dart';
 import 'services/resort_index.dart';
 import 'services/resort_map_selection.dart';
 import 'services/recording_notification_permission.dart';
+import 'services/session_clock.dart';
 import 'services/session_estimates.dart';
 import 'services/session_recording_service.dart';
 import 'services/ski_account_storage.dart';
@@ -438,8 +439,6 @@ extension _MapFeaturePresentation on SkiMapFeature {
   String get typeLabel => isLift
       ? _liftTypeLabel(aerialway)
       : '${_difficultyLabel(difficulty)} · ${_pisteTypeLabel(pisteType)}';
-
-  String get statusLabel => _featureStatusLabel(status);
 }
 
 String _liftTypeLabel(String? aerialway) {
@@ -489,17 +488,6 @@ String _difficultyLabel(String? difficulty) {
     default:
       return 'Difficulty unknown';
   }
-}
-
-String _featureStatusLabel(String? status) {
-  final normalized = status?.trim().toLowerCase();
-  if (normalized == 'open') return 'Open';
-  if (normalized == 'closed' ||
-      normalized == 'disused' ||
-      normalized == 'abandoned') {
-    return 'Closed';
-  }
-  return 'Not reported';
 }
 
 Color _colorForDifficulty(String? diff) => skiMapDifficultyColor(diff);
@@ -648,7 +636,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       ValueNotifier<_NavigationPlan?>(null);
   bool _isRecording = false;
   bool get _isSessionPaused => _isRecording && _sessionRecording.isPaused;
-  final Stopwatch _sessionStopwatch = Stopwatch();
+  final SessionClock _sessionStopwatch = SessionClock();
   DateTime? _sessionStartedAt;
   late Future<WeatherSnapshot> _homeWeatherFuture;
   Timer? _homeWeatherTimer;
@@ -705,6 +693,11 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   bool _hasBackgroundLocationPermission = false;
   bool _backgroundLocationPermissionPrompted = false;
   bool _recordingBackgroundNoticeShown = false;
+  bool _batteryUnrestricted = true;
+  bool _locationRestartPending = false;
+  DateTime? _lastGpsFixReceivedAt;
+  double? _lastGpsSpeedKmh;
+  int _gpsGapCount = 0;
   final GitHubUpdateService _githubUpdateService = GitHubUpdateService();
   final GitHubUpdateController _updateController = GitHubUpdateController();
   DateTime? _lastUpdateCheckAt;
@@ -778,6 +771,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int? _mapboxViewportGeneration;
   mapbox.CameraViewportState? _mapboxInitialViewport;
   bool _is3DEnabled = true;
+  bool _isFollowingMyLocation = false;
   final MapController _mapController = MapController();
   _MapboxStyleAdapter? _mapLibreController;
   final List<StreamSubscription<mapbox.MapContentGestureContext>>
@@ -824,9 +818,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   int _uphillSegmentMeters = 0;
   bool _isUphill = false;
 
-  String _osmStatus = 'Loading Ischgl GeoJSON...';
-  int _pisteCount = 0;
-  int _liftCount = 0;
   List<Polyline> _mapGlowPolylines = [];
   List<Polyline<_MapFeature>> _mapPolylines = [];
   List<Polyline<_MapFeature>> _selectedMapPolylines = [];
@@ -902,12 +893,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       var distanceKm = 0.0;
       var downhillKm = 0.0;
       var verticalM = 0;
-      var maxSpeed = 0.0;
       for (final segment in segments) {
-        for (var i = 0; i < segment.length; i++) {
+        for (var i = 1; i < segment.length; i++) {
           final point = segment[i];
-          maxSpeed = math.max(maxSpeed, point.speed ?? 0);
-          if (i == 0) continue;
           final previous = segment[i - 1];
           final distance =
               const Distance().as(
@@ -940,7 +928,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _totalDistanceKm = distanceKm;
         _downhillDistanceKm = downhillKm;
         _verticalDropM = verticalM;
-        _maxSpeedKmh = maxSpeed;
+        _maxSpeedKmh = confirmedMaxSpeedKmh(recording.points);
         _currentTrackSegments
           ..clear()
           ..addAll(
@@ -962,6 +950,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       });
       _publishLiveMapSnapshot();
       unawaited(_ensureLocationTracking());
+      unawaited(_refreshBatteryRestriction());
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -996,6 +985,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _sessionStopwatch.stop();
         _advanceSessionClock();
       });
+      unawaited(_ensureLocationTracking());
     }
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -1020,9 +1010,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _startDeferredServices() {
     unawaited(_refreshBattery());
-    _batteryTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (_isAppInForeground) unawaited(_refreshBattery());
-    });
     _batterySubscription = _battery.onBatteryStateChanged.listen(
       (_) => unawaited(_refreshBattery()),
       onError: (Object error) =>
@@ -1046,10 +1033,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         debugPrint('Firebase auth state stream failed: $error\n$stackTrace');
       },
     );
-    _homeWeatherTimer = Timer.periodic(const Duration(minutes: 5), (_) {
-      if (_isAppInForeground) _refreshHomeWeather();
-    });
     _startCloudSubscriptions();
+    _startPeriodicUiTimers();
   }
 
   Future<void> _finishStartup(Future<void> resortIndexFuture) async {
@@ -1388,7 +1373,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       final analyzedRuns = session.activitySegments
           .where((segment) => segment.type == SkiActivityType.downhill)
           .length;
-      runs += analyzedRuns > 0 ? analyzedRuns : session.runs ?? 0;
+      runs += session.runs ?? analyzedRuns;
     }
     return (verticalMeters: verticalMeters, runs: runs);
   }
@@ -1397,6 +1382,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (_isRecording) {
       setState(() => _selectedTab = 1);
       _syncTelemetryResort();
+      _publishLiveMapSnapshot();
       return;
     }
     unawaited(_toggleRecording());
@@ -1461,11 +1447,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             _reportStreamError('location watch update', error);
           },
         );
-    _friendPresenceExpiryTimer = Timer.periodic(const Duration(seconds: 10), (
-      _,
-    ) {
-      if (_isAppInForeground) _refreshAllFriendsFromCloud();
-    });
     _friendLinksSubscription = _repository
         .watchFriendIds(widget.user.uid)
         .listen(
@@ -1835,7 +1816,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     final timestamp = _lastAcceptedGpsTimestamp;
     if (!_hasRealGpsFix || timestamp == null) return false;
     final ageMilliseconds = DateTime.now().difference(timestamp).inMilliseconds;
-    return ageMilliseconds <= _friendPresenceFreshDuration.inMilliseconds &&
+    // The recording stream is silent while the skier stands still.
+    final standing =
+        _isRecording &&
+        _positionSubscription != null &&
+        (_lastGpsSpeedKmh ?? 0) <= _movingSignalLossKmh;
+    final limit = standing
+        ? const Duration(minutes: 5)
+        : _friendPresenceFreshDuration;
+    return ageMilliseconds <= limit.inMilliseconds &&
         ageMilliseconds >= -_friendPresenceFreshDuration.inMilliseconds;
   }
 
@@ -1879,6 +1868,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _resortViewportTimer?.cancel();
       _resortViewportGeneration++;
     }
+    _setForegroundTimers();
+    if (state == AppLifecycleState.paused &&
+        _isRecording &&
+        !_isSessionPaused) {
+      _advanceSessionClock();
+      final id = _recordingBufferId;
+      final elapsed = _elapsedSeconds;
+      if (id != null) {
+        _queueRecordingWrite((store) => store.checkpoint(id, elapsed));
+      }
+    }
     if (_isAppInForeground) unawaited(_strava.processQueue());
     if (!_isAppInForeground) _stopWatchingFriend();
     if (_isAppInForeground && _selectedTab == 2 && _selectedFriendUid != null) {
@@ -1895,12 +1895,52 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (_isAppInForeground) _refreshHomeWeather();
     if (_isAppInForeground && defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_refreshBackgroundLocationPermission());
+      unawaited(_refreshBatteryRestriction());
+    }
+    // A foreground service can only be restarted safely while visible.
+    final lastFix = _lastGpsFixReceivedAt ?? _sessionStartedAt;
+    if (_isAppInForeground &&
+        _isRecording &&
+        (_locationRestartPending ||
+            (lastFix != null &&
+                DateTime.now().difference(lastFix) >
+                    const Duration(minutes: 1)))) {
+      _locationRestartPending = false;
+      _stopLocationTracking();
     }
     if (_shouldTrackLocation) {
       unawaited(_ensureLocationTracking());
     } else {
       _stopLocationTracking();
     }
+    if (_isAppInForeground && _isRecording) _syncTelemetryResort();
+  }
+
+  /// Nothing periodic runs while the screen is off or the app is hidden.
+  void _setForegroundTimers() {
+    _strava.setForeground(_isAppInForeground);
+    _startPeriodicUiTimers();
+    if (_isRecording) _startSessionTimer();
+    if (_shareLiveLocationEnabled) _scheduleLiveLocationHeartbeat();
+  }
+
+  void _startPeriodicUiTimers() {
+    _batteryTimer?.cancel();
+    _homeWeatherTimer?.cancel();
+    _friendPresenceExpiryTimer?.cancel();
+    if (!_isAppInForeground) return;
+    _batteryTimer = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => unawaited(_refreshBattery()),
+    );
+    _homeWeatherTimer = Timer.periodic(
+      const Duration(minutes: 5),
+      (_) => _refreshHomeWeather(),
+    );
+    _friendPresenceExpiryTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _refreshAllFriendsFromCloud(),
+    );
   }
 
   List<Marker> _createFriendMarkers() {
@@ -2044,13 +2084,10 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       if (asset == null) {
         if (!mounted) return;
         setState(() {
-          _pisteCount = 0;
-          _liftCount = 0;
           _setMapFeatures([]);
           _mapGlowPolylines = [];
           _mapPolylines = [];
           _resetMapFeatureSelection();
-          _osmStatus = '${zone.name} · GPS test zone';
         });
         unawaited(_refreshMapLibreSources());
         return;
@@ -2068,30 +2105,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
       if (!mounted || zone.id != _selectedZone.id) return;
       setState(() {
-        _pisteCount = parsed.pisteCount;
-        _liftCount = parsed.liftCount;
         _setMapFeatures(mapFeatures);
         _mapGlowPolylines = polylines.glow;
         _mapPolylines = polylines.lines;
         _resetMapFeatureSelection();
-        final hasSamnaunFeatures = mapFeatures.any(
-          (feature) => feature.sector.contains('Samnaun'),
-        );
-        _osmStatus =
-            '${zone.id == 'ischgl' && hasSamnaunFeatures ? 'Ischgl + Samnaun' : zone.name} map loaded: '
-            '${parsed.pisteCount} piste routes · ${parsed.liftCount} lifts';
       });
       unawaited(_refreshMapLibreSources());
     } catch (e) {
       if (!mounted || zone.id != _selectedZone.id) return;
       setState(() {
-        _pisteCount = 0;
-        _liftCount = 0;
         _setMapFeatures([]);
         _mapGlowPolylines = [];
         _mapPolylines = [];
         _resetMapFeatureSelection();
-        _osmStatus = 'GeoJSON check: $e';
       });
       unawaited(_refreshMapLibreSources());
     }
@@ -2275,7 +2301,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         _clearTelemetryPistes();
         _telemetryMapError = 'Piste data unavailable for ${resort.name}';
         _telemetryRetryAfter = DateTime.now().add(const Duration(seconds: 30));
-        _osmStatus = 'Could not load ${resort.name} map data';
       });
     }
   }
@@ -2424,11 +2449,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           }
         } on Object catch (error, stackTrace) {
           debugPrint('Could not load ${resort.name}: $error\n$stackTrace');
-          if (mounted && generation == _resortViewportGeneration) {
-            setState(
-              () => _osmStatus = 'Some resort map data could not be loaded',
-            );
-          }
         }
       }
     }
@@ -2518,12 +2538,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     setState(() {
       _setMapFeatures(features);
-      _pisteCount = features.where((feature) => !feature.isLift).length;
-      _liftCount = features.where((feature) => feature.isLift).length;
       _mapGlowPolylines = polylines.glow;
       _mapPolylines = polylines.lines;
       _resetMapFeatureSelection();
-      _osmStatus = '$_pisteCount piste routes · $_liftCount lifts';
     });
     unawaited(_refreshMapLibreSources());
   }
@@ -2711,15 +2728,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
   }
 
-  void _centerOnActiveZone() {
+  void _centerOnMyLocation() {
     _cancelMapEntryCentering();
-    final target = _hasRecentGpsFix
-        ? _currentPosition ?? _selectedZone.center
-        : _selectedZone.center;
-    if (_useMapLibre && !_mapLibreFailed) {
-      _moveMapLibreCamera(target, _selectedZone.zoom);
+    if (_selectedFriendUid != null) _clearSelectedFriend();
+    setState(() => _isFollowingMyLocation = true);
+    final position = _hasRecentGpsFix ? _currentPosition : null;
+    if (position != null) {
+      _moveCameraToMyLocation(position);
     } else {
-      _mapController.move(target, _selectedZone.zoom);
+      _retryLiveGps();
+    }
+  }
+
+  void _moveCameraToMyLocation(LatLng position) {
+    final zoom = _mapViewZoom ?? _selectedZone.zoom;
+    if (_useMapLibre && !_mapLibreFailed) {
+      _moveMapLibreCamera(position, zoom, duration: Duration.zero);
+    } else {
+      _mapController.move(position, zoom.clamp(4.0, 17.5));
     }
   }
 
@@ -3253,6 +3279,15 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
     final firstForGesture = !_mapInteractionGate.isActive(gesture);
     final startedInteraction = _mapInteractionGate.begin(gesture);
+    if (firstForGesture &&
+        _isFollowingMyLocation &&
+        (gesture == 'pan' ||
+            gesture == 'zoom' ||
+            gesture == 'rotate' ||
+            gesture == 'pitch' ||
+            gesture == 'keyboard')) {
+      setState(() => _isFollowingMyLocation = false);
+    }
     if (startedInteraction) {
       _resortViewportTimer?.cancel();
       _resortViewportGeneration++;
@@ -4296,9 +4331,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             simplifiedRouteSegments: historyRouteSegments(points)
                 .map((segment) => simplifySkiPolyline(segment))
                 .toList(),
-            runs: hasAnalyzedDownhill
-                ? downhillSegments.length
-                : estimates.runs,
+            runs: estimates.runs,
             downhillSeconds: estimates.downhillSeconds,
             movingSeconds: estimates.movingSeconds,
             weather: _recordingWeather,
@@ -4385,6 +4418,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             .toString();
       }
       _recordingBackgroundNoticeShown = false;
+      _gpsGapCount = 0;
+      unawaited(_refreshBatteryRestriction());
       _stopWatchingFriend();
       final initialResort = _hasRecentGpsFix && _currentPosition != null
           ? _resortIndex?.nearest(_currentPosition!)
@@ -4497,9 +4532,17 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
   void _startSessionTimer() {
     _sessionTimer?.cancel();
+    if (!_isAppInForeground) return;
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_isSessionPaused) return;
-      if (_isAppInForeground && _selectedTab == 1) {
+      // A distance-filtered receiver says nothing once the skier stops.
+      final lastFix = _lastGpsFixReceivedAt;
+      if (_currentSpeedKmh > 0 &&
+          lastFix != null &&
+          DateTime.now().difference(lastFix) > const Duration(seconds: 6)) {
+        _currentSpeedKmh = 0;
+      }
+      if (_selectedTab == 1) {
         setState(_advanceSessionClock);
       } else {
         _advanceSessionClock();
@@ -4602,6 +4645,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           _uphillSegmentMeters = 0;
         }
       });
+      // Sample slower while paused; only safe to resubscribe while visible.
+      unawaited(_ensureLocationTracking());
       if (_isSessionPaused) {
         final id = _recordingBufferId;
         final elapsed = _elapsedSeconds;
@@ -4756,16 +4801,33 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _startLiveLocationHeartbeat() {
-    _liveLocationHeartbeatTimer?.cancel();
     unawaited(_refreshSharedLocation());
-    _liveLocationHeartbeatTimer = Timer.periodic(const Duration(seconds: 5), (
-      _,
-    ) {
-      if (_shareLiveLocationEnabled &&
-          _locationWatchPolicy.isDueAt(DateTime.now())) {
-        unawaited(_refreshSharedLocation());
-      }
-    });
+    _scheduleLiveLocationHeartbeat();
+  }
+
+  void _scheduleLiveLocationHeartbeat() {
+    _liveLocationHeartbeatTimer?.cancel();
+    _liveLocationHeartbeatTimer = null;
+    if (!_shareLiveLocationEnabled) return;
+    // Hidden and unwatched, uploads ride along with GPS fixes instead.
+    if (!_isAppInForeground &&
+        !_locationWatchPolicy.isWatchedAt(DateTime.now())) {
+      return;
+    }
+    _liveLocationHeartbeatTimer = Timer.periodic(
+      Duration(seconds: _isAppInForeground ? 5 : 10),
+      (timer) {
+        if (!_isAppInForeground &&
+            !_locationWatchPolicy.isWatchedAt(DateTime.now())) {
+          timer.cancel();
+          return;
+        }
+        if (_shareLiveLocationEnabled &&
+            _locationWatchPolicy.isDueAt(DateTime.now())) {
+          unawaited(_refreshSharedLocation());
+        }
+      },
+    );
   }
 
   void _updateIncomingWatches(Map<String, DateTime> watches) {
@@ -4784,6 +4846,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     );
     _authorizedWatches = authorized;
     _locationWatchPolicy.updateWatches(authorized);
+    if (!_isAppInForeground && _shareLiveLocationEnabled) {
+      _scheduleLiveLocationHeartbeat();
+    }
     if (newRequest && _shareLiveLocationEnabled) {
       final elapsed = _lastIncomingBumpAt == null
           ? LocationWatchPolicy.requestCooldown
@@ -4812,6 +4877,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       return;
     }
     if (!force && !_locationWatchPolicy.isDueAt(DateTime.now())) return;
+    final position = _currentPosition;
+    if (!force &&
+        position != null &&
+        !_locationWatchPolicy.isWorthPublishing(position, DateTime.now())) {
+      return;
+    }
     if (!force &&
         _lastLocationAttemptAt != null &&
         DateTime.now().difference(_lastLocationAttemptAt!) <
@@ -4825,15 +4896,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       final fixAge = lastFix == null
           ? null
           : DateTime.now().difference(lastFix);
+      final freshFix =
+          fixAge != null &&
+          !fixAge.isNegative &&
+          fixAge <= const Duration(seconds: 5);
+      // While recording, an older fix from the running stream means the skier
+      // has not moved; there is no reason to wake the receiver for another.
       if (_positionSubscription != null &&
           _hasRecentGpsFix &&
           _currentPosition != null &&
-          fixAge != null &&
-          !fixAge.isNegative &&
-          fixAge <= const Duration(seconds: 5)) {
+          (freshFix || _isRecording)) {
         await _publishCloudLocation(
           point: _currentPosition!,
-          speedKmh: _currentSpeedKmh,
+          speedKmh: freshFix ? _currentSpeedKmh : 0,
           altitudeM: _altitudeM,
           headingDegrees: _currentHeadingDegrees,
           force: force,
@@ -4979,10 +5054,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
 
     final profile = locationStreamProfile(
       recording: _isRecording,
+      paused: _isSessionPaused,
       highAccuracyWhenIdle: _selectedZone.id == 'bucharest_test',
     );
     final shouldRequestBackgroundPermission =
         defaultTargetPlatform == TargetPlatform.android &&
+        _isAppInForeground &&
         _shareLiveLocationEnabled &&
         !_hasBackgroundLocationPermission &&
         !_backgroundLocationPermissionPrompted;
@@ -5085,9 +5162,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       });
       _positionSubscription =
           Geolocator.getPositionStream(
-            locationSettings: _locationSettings(
-              highAccuracy: profile.highAccuracy,
-            ),
+            locationSettings: _locationSettings(profile),
           ).listen(
             (position) {
               if (generation == _locationRequestGeneration &&
@@ -5106,6 +5181,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   _shouldTrackLocation) {
                 _handleLocationStreamError(
                   StateError('Location stream ended unexpectedly.'),
+                  streamEnded: true,
                 );
               }
             },
@@ -5125,26 +5201,28 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  LocationSettings _locationSettings({required bool highAccuracy}) {
-    final accuracy = _isRecording
+  LocationSettings _locationSettings(LocationStreamProfile profile) {
+    final highAccuracy = profile.highAccuracy;
+    final accuracy = profile.recording && !profile.paused
         ? LocationAccuracy.bestForNavigation
         : highAccuracy
         ? LocationAccuracy.high
         : LocationAccuracy.low;
-    final distanceFilter = highAccuracy ? 4 : 25;
+    final (:interval, :distanceFilter) = locationSampling(profile);
 
     if (defaultTargetPlatform == TargetPlatform.android) {
       return AndroidSettings(
         accuracy: accuracy,
         distanceFilter: distanceFilter,
-        intervalDuration: Duration(seconds: highAccuracy ? 1 : 20),
-        foregroundNotificationConfig: _isRecording
+        intervalDuration: interval,
+        foregroundNotificationConfig: profile.recording
             ? const ForegroundNotificationConfig(
                 notificationTitle: 'Ski location tracking active',
                 notificationText:
                     'Location updates continue while the screen is locked.',
                 notificationChannelName: 'Live Location Sharing',
-                enableWakeLock: true,
+                // The location foreground service wakes the app per fix.
+                enableWakeLock: false,
                 setOngoing: true,
                 color: _champagne,
               )
@@ -5209,22 +5287,33 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       previousTimestamp: _lastTrackAnchorTimestamp,
       previousFixTimestamp: previousTimestamp,
       previousAnchorAccuracyMeters: _lastTrackAnchorAccuracyM,
+      dopplerSpeedMps: position.speed,
+      speedAccuracyMps: position.speedAccuracy,
+      previousSpeedKmh: _lastGpsSpeedKmh,
     );
     if (!assessment.accepted) return;
+    _lastGpsFixReceivedAt = DateTime.now();
+    // Nothing to compare the next speed with right after a break.
+    _lastGpsSpeedKmh = previousPosition == null || assessment.startsNewSegment
+        ? null
+        : assessment.speedKmh;
 
-    final mapIndex = _resortIndex;
-    if (mapIndex != null && !_mapResortSelection.manuallyMoved) {
-      final previousMapResort = _mapResortSelection.active?.id;
-      _mapResortSelection.observeGps(mapIndex, point);
-      if (previousMapResort != _mapResortSelection.active?.id) {
-        _scheduleResortViewportUpdate();
+    // Map, resort and weather work waits until the app is visible again.
+    if (_isAppInForeground) {
+      final mapIndex = _resortIndex;
+      if (mapIndex != null && !_mapResortSelection.manuallyMoved) {
+        final previousMapResort = _mapResortSelection.active?.id;
+        _mapResortSelection.observeGps(mapIndex, point);
+        if (previousMapResort != _mapResortSelection.active?.id) {
+          _scheduleResortViewportUpdate();
+        }
       }
+      _updateGpsResort(point);
     }
-    _updateGpsResort(point);
     final nearbyResort = _resortIndex?.nearest(point);
     if (_resortIndex != null) {
       _telemetrySelection.observeGps(nearbyResort);
-      _syncTelemetryResort();
+      if (_isAppInForeground) _syncTelemetryResort();
     }
 
     final recordSample =
@@ -5233,6 +5322,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _considerRecordingResort(nearbyResort);
     }
     final resumeAnchor = recordSample && _sessionRecording.needsResumeAnchor;
+    if (recordSample &&
+        !resumeAnchor &&
+        assessment.startsNewSegment &&
+        _sessionRecording.lastPoint != null) {
+      _gpsGapCount++;
+    }
     _gpsFallbackTimer?.cancel();
     final altitudeM = position.altitude.isFinite ? position.altitude : null;
     final headingDegrees = position.heading.isFinite
@@ -5253,6 +5348,20 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           speedKmh: 0,
           startsNewSegment: true,
         );
+      } else if (recordSample) {
+        // A sparse sample times the stop without drawing the drift.
+        final last = _sessionRecording.lastPoint;
+        if (last == null ||
+            position.timestamp.difference(last.time) >=
+                const Duration(seconds: 10)) {
+          _recordPosition(
+            isRecording: true,
+            position: position,
+            altitudeM: last?.altitude ?? altitudeM,
+            speedKmh: 0,
+            anchor: previousPosition,
+          );
+        }
       }
       _applyLiveLocationSample(
         point: previousPosition!,
@@ -5293,15 +5402,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     required double? altitudeM,
     required double speedKmh,
     bool startsNewSegment = false,
+    LatLng? anchor,
   }) {
+    final previous = _sessionRecording.lastPoint;
     final point = _sessionRecording.record(
       isRecording: isRecording,
       position: position,
       altitudeM: altitudeM,
       speedKmh: speedKmh,
       startsNewSegment: startsNewSegment,
+      anchor: anchor,
     );
-    if (point != null) _telemetryTrack.add(point);
+    if (point != null) {
+      _telemetryTrack.add(point);
+      _maxSpeedKmh = math.max(
+        _maxSpeedKmh,
+        sustainedSpeedKmh(previous, point),
+      );
+    }
     final id = _recordingBufferId;
     if (point != null && id != null) {
       final elapsed =
@@ -5310,7 +5428,53 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     }
   }
 
-  void _handleLocationStreamError(Object error) {
+  // Silence after a fix this fast is lost signal, not a stop.
+  static const _movingSignalLossKmh = 10.0;
+
+  bool get _isGpsSilent {
+    final received = _lastGpsFixReceivedAt ?? _sessionStartedAt;
+    return received != null &&
+        DateTime.now().difference(received) > historyTrackSegmentGap &&
+        (!_hasRealGpsFix || (_lastGpsSpeedKmh ?? 0) > _movingSignalLossKmh);
+  }
+
+  String? get _recordingGpsWarning {
+    if (!_isRecording) return null;
+    final android =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    if (!_isSessionPaused && _isGpsSilent) return 'GPS signal lost';
+    if (android && !_batteryUnrestricted) {
+      return 'Set Battery to Unrestricted ›';
+    }
+    if (android && !_hasBackgroundLocationPermission) {
+      return 'Background location off ›';
+    }
+    return _gpsGapCount == 0 ? null : 'GPS gaps: $_gpsGapCount';
+  }
+
+  Future<void> _refreshBatteryRestriction() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      final unrestricted = await const RecordingNotificationPermission()
+          .isBatteryUnrestricted();
+      if (mounted && unrestricted != _batteryUnrestricted) {
+        setState(() => _batteryUnrestricted = unrestricted);
+      }
+    } on PlatformException catch (error) {
+      debugPrint('Battery restriction unavailable: $error');
+    } on MissingPluginException catch (error) {
+      debugPrint('Battery restriction unavailable: $error');
+    }
+  }
+
+  void _handleLocationStreamError(Object error, {bool streamEnded = false}) {
+    // Cancelling would drop the foreground service, which Android may refuse
+    // to start again from the background. Errors leave the stream listening.
+    if (!streamEnded && _isRecording && !_isAppInForeground) {
+      debugPrint('Location stream error while in background: $error');
+      _locationRestartPending = true;
+      return;
+    }
     final subscription = _positionSubscription;
     _positionSubscription = null;
     if (subscription != null) unawaited(subscription.cancel());
@@ -5392,14 +5556,19 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
           _currentTrackPoints.add(point);
           _trackRevision++;
         }
-
-        if (_currentSpeedKmh > _maxSpeedKmh) {
-          _maxSpeedKmh = _currentSpeedKmh;
-        }
       }
 
       if (altitudeM != null) _lastAltitudeM = altitudeM;
     });
+    if (_isAppInForeground &&
+        _isFollowingMyLocation &&
+        _selectedTab == 2 &&
+        _selectedFriendUid == null) {
+      _moveCameraToMyLocation(point);
+    }
+    if (!_isAppInForeground && _shareLiveLocationEnabled) {
+      unawaited(_refreshSharedLocation());
+    }
   }
 
   Future<void> _publishCloudLocation({
@@ -5441,6 +5610,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         if (generation == _liveLocationChangeGeneration &&
             _shareLiveLocationEnabled) {
           _locationWatchPolicy.lastPublishedAt = DateTime.now();
+          _locationWatchPolicy.lastPublishedPoint = point;
           _lastLocationAttemptAt = null;
           if (mounted && _liveLocationSyncError) {
             setState(() => _liveLocationSyncError = false);
@@ -5946,6 +6116,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
   }
 
   void _publishLiveMapSnapshot() {
+    // Only the telemetry and map tabs draw it.
+    if (_selectedTab != 1 && _selectedTab != 2) return;
     final previous = _liveMapSnapshot.value;
     final accuracyM = _hasRealGpsFix ? _lastAcceptedGpsAccuracyM : null;
     if (previous.position == _currentPosition &&
@@ -6598,6 +6770,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
       _friendSelectionGeneration++;
       _selectedFriendMapboxOffset.value = null;
       setState(() {
+        _isFollowingMyLocation = false;
         _friendCameraFollow.select(uid, friend.position, friend.lastSeenAt);
         _selectedFriendNotifier.value = friend;
         _selectedFriendPinNotifier.value = friend;
@@ -6666,6 +6839,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (changingTab) {
       _prepareMapEntry(target: friend.position);
       setState(() => _selectedTab = 2);
+      _publishLiveMapSnapshot();
       unawaited(_ensureLocationTracking());
     }
     _followSelectedFriend(friend);
@@ -6748,6 +6922,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     if (_selectedTab != 2) {
       _prepareMapEntry();
       setState(() => _selectedTab = 2);
+      _publishLiveMapSnapshot();
       unawaited(_ensureLocationTracking());
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _startNavigation(friend.position, friend.username);
@@ -6960,28 +7135,6 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
     return nearest;
   }
 
-  void _showPisteLiftStatus() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => _PisteLiftStatusSheet(
-        features: _mapFeatures,
-        isLoading: _osmStatus.startsWith('Loading'),
-        onNavigate: (feature) {
-          Navigator.of(sheetContext).pop();
-          final start = _currentPosition ?? _mapViewCenter;
-          final approach = _nearestPointOnFeature(start, feature);
-          _startNavigation(
-            approach?.point ?? start,
-            feature.displayName,
-            targetFeature: feature,
-          );
-        },
-      ),
-    );
-  }
-
   void _handleMapFeatureTap(_MapFeature? feature) {
     if (feature == null) {
       _clearSelectedMapFeature();
@@ -7182,6 +7335,8 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         altitudeM: _altitudeM,
         onStartStop: _toggleRecording,
         onPauseResume: _toggleSessionPause,
+        gpsWarning: _recordingGpsWarning,
+        onGpsWarningTap: () => unawaited(_openBackgroundLocationSettings()),
       ),
     );
   }
@@ -8115,6 +8270,12 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                   ? RepaintBoundary(
                       child: mapbox.MapWidget(
                         key: ValueKey(styleGeneration),
+                        // A texture-backed map is part of the Flutter scene, so
+                        // the glass above it can blur it.
+                        textureView: true,
+                        androidHostingMode:
+                            // ignore: experimental_member_use
+                            mapbox.AndroidPlatformViewHostingMode.TLHC_VD,
                         viewport: _mapboxInitialViewport,
                         styleUri: styleUri,
                         onMapCreated: (controller) {
@@ -8192,6 +8353,9 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
                       onPositionChanged: (camera, hasGesture) {
                         _mapViewCenter = camera.center;
                         _mapViewZoom = camera.zoom;
+                        if (hasGesture && _isFollowingMyLocation) {
+                          setState(() => _isFollowingMyLocation = false);
+                        }
                         if (hasGesture) _pendingManualResortMove = true;
                         _scheduleResortViewportUpdate();
                       },
@@ -8430,37 +8594,24 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
             ),
             Positioned(
               top: 112,
-              left: 16,
+              right: 16,
               child: ValueListenableBuilder<_LiveMapSnapshot>(
                 valueListenable: _liveMapSnapshot,
-                builder: (context, live, child) => _MapActionChip(
-                  icon: live.hasRealGpsFix
-                      ? Icons.gps_fixed
-                      : Icons.gps_not_fixed,
-                  label: live.locationStatus,
-                  active: live.hasRealGpsFix,
-                  onTap: _retryLiveGps,
-                ),
-              ),
-            ),
-            Positioned(
-              top: 112,
-              right: 16,
-              child: _MapActionChip(
-                icon: Icons.my_location,
-                label: 'My location',
-                active: false,
-                onTap: _centerOnActiveZone,
-              ),
-            ),
-            Positioned(
-              top: 160,
-              left: 16,
-              child: _MapActionChip(
-                icon: Icons.list_alt,
-                label: 'Pistes & Lifts',
-                active: false,
-                onTap: _showPisteLiftStatus,
+                builder: (context, live, child) {
+                  final waiting =
+                      !live.hasRealGpsFix &&
+                      live.locationStatus.toLowerCase().contains('wait');
+                  final label = live.hasRealGpsFix
+                      ? 'LIVE GPS'
+                      : live.locationStatus.toUpperCase();
+                  return _MapActionChip(
+                    icon: Icons.my_location,
+                    label: label,
+                    active: _isFollowingMyLocation && live.hasRealGpsFix,
+                    waiting: waiting,
+                    onTap: _centerOnMyLocation,
+                  );
+                },
               ),
             ),
             if (!_useMapLibre || _mapLibreFailed)
@@ -8610,6 +8761,7 @@ class _LiveDashboardScreenState extends State<LiveDashboardScreen>
         return;
       }
       if (index == 1) _syncTelemetryResort();
+      if (index == 1 || index == 2) _publishLiveMapSnapshot();
       if (index == 2 && _selectedFriendUid != null) {
         _requestFriendWatch(_selectedFriendUid!);
       }
@@ -8923,12 +9075,8 @@ class _FloatingPillNavigationBarState
       minimum: const EdgeInsets.only(bottom: 7),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        child: KrvrLiquidGlassSurface(
-          variant: KrvrLiquidGlassVariant.tabBar,
+        child: KrvrLiquidGlassSurface.clear(
           borderRadius: BorderRadius.circular(36),
-          blur: true,
-          highContrast: selectedIndex != 2,
-          backgroundGradient: selectedIndex == 2 ? krvrMapTabBarGradient : null,
           child: SizedBox(
             height: 74,
             child: AccentReflection(
@@ -8943,7 +9091,6 @@ class _FloatingPillNavigationBarState
                   itemCount: destinations.length,
                   onSelected: widget.onSelected,
                   pressed: _pressedIndex != null,
-                  activeTint: selectedIndex == 2 ? accent : null,
                   child: Row(
                     children: [
                       for (var index = 0; index < destinations.length; index++)
@@ -9012,53 +9159,28 @@ class _PillNavButton extends StatelessWidget {
                 ? Colors.transparent
                 : Colors.white.withValues(alpha: 0.001),
           ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              AnimatedScale(
-                scale: selected ? 1.04 : 1,
-                duration: krvrGlassMotionDuration(
-                  context,
-                  const Duration(milliseconds: 180),
-                ),
-                curve: Curves.easeOutCubic,
-                child: Icon(
-                  selected ? item.selectedIcon : item.icon,
-                  size: 20,
-                  color: selected ? Colors.white : const Color(0xFFE6ECF5),
-                  shadows: [
-                    const Shadow(color: Color(0x8C000000), blurRadius: 4),
-                    if (selected)
-                      Shadow(
-                        color: accent.withValues(alpha: 0.45),
-                        blurRadius: 8,
-                      ),
-                  ],
-                ),
+          child: Center(
+            child: AnimatedScale(
+              scale: selected ? 1.04 : 1,
+              duration: krvrGlassMotionDuration(
+                context,
+                const Duration(milliseconds: 180),
               ),
-              const SizedBox(height: 3),
-              AnimatedDefaultTextStyle(
-                duration: krvrGlassMotionDuration(
-                  context,
-                  const Duration(milliseconds: 180),
-                ),
-                curve: Curves.easeOutCubic,
-                style: TextStyle(
-                  color: selected ? Colors.white : const Color(0xFFE6ECF5),
-                  fontSize: 9,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                  letterSpacing: selected ? 0.2 : 0,
-                  shadows: const [
-                    Shadow(color: Color(0x8C000000), blurRadius: 4),
-                  ],
-                ),
-                child: Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
+              curve: Curves.easeOutCubic,
+              child: Icon(
+                selected ? item.selectedIcon : item.icon,
+                size: 25,
+                color: selected ? Colors.white : const Color(0xFFE6ECF5),
+                shadows: [
+                  ...krvrTabLabelShadows,
+                  if (selected)
+                    Shadow(
+                      color: accent.withValues(alpha: 0.45),
+                      blurRadius: 8,
+                    ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -9109,12 +9231,14 @@ class _MapActionChip extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool active;
+  final bool waiting;
   final VoidCallback onTap;
 
   const _MapActionChip({
     required this.icon,
     required this.label,
     required this.active,
+    this.waiting = false,
     required this.onTap,
   });
 
@@ -9127,24 +9251,51 @@ class _MapActionChip extends StatelessWidget {
           unawaited(HapticFeedback.lightImpact());
           onTap();
         },
-        child: _FrostedGlass(
-          borderRadius: BorderRadius.circular(14),
+        child: KrvrLiquidGlassSurface.clear(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           pressed: pressed,
-          tint: active
-              ? _champagne.withValues(alpha: 0.12)
-              : _charcoal.withValues(alpha: 0.76),
+          specularTint: active ? _champagne : null,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 16, color: active ? _champagne : _alpineBlue),
+              SizedBox(
+                width: 16,
+                height: 16,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Center(
+                      child: Icon(
+                        icon,
+                        size: 16,
+                        color: active ? _champagne : krvrGlassForeground,
+                        shadows: krvrTabLabelShadows,
+                      ),
+                    ),
+                    if (waiting)
+                      const Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: SizedBox(
+                          width: 8,
+                          height: 8,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.4,
+                            valueColor: AlwaysStoppedAnimation(_champagne),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
               const SizedBox(width: 6),
               Text(
                 label,
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
-                  color: active ? _ivory : _mutedSlate,
+                  color: active ? _champagne : krvrGlassForeground,
+                  shadows: krvrTabLabelShadows,
                 ),
               ),
             ],
@@ -9502,210 +9653,6 @@ class _NavigationGuideCard extends StatelessWidget {
             ],
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _PisteLiftStatusSheet extends StatelessWidget {
-  final List<_MapFeature> features;
-  final bool isLoading;
-  final ValueChanged<_MapFeature> onNavigate;
-
-  const _PisteLiftStatusSheet({
-    required this.features,
-    required this.isLoading,
-    required this.onNavigate,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final orderedFeatures = sortSkiMapFeatures(features);
-    final pistes = orderedFeatures.where((feature) => !feature.isLift).length;
-    final lifts = orderedFeatures.length - pistes;
-    return SafeArea(
-      top: false,
-      child: Container(
-        height: size.height * 0.84,
-        margin: const EdgeInsets.fromLTRB(8, 24, 8, 8),
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [_charcoal, _obsidian],
-          ),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
-        ),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 12, 12),
-              child: Row(
-                children: [
-                  const Icon(Icons.terrain, color: _champagne),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Pistes & Lifts',
-                          style: TextStyle(
-                            color: _ivory,
-                            fontSize: 18,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        SizedBox(height: 3),
-                        Text(
-                          'GeoJSON map data · operational status may change',
-                          style: TextStyle(color: _mutedSlate, fontSize: 10),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Close',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close, color: _mutedSlate),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  isLoading
-                      ? 'Loading piste and lift data…'
-                      : '${orderedFeatures.any((feature) => feature.sector.contains('Samnaun')) ? 'Ischgl + Samnaun' : 'Ischgl'}  ·  $pistes piste routes  ·  $lifts lifts  ·  Status is not live',
-                  style: const TextStyle(
-                    color: _alpineBlue,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Divider(height: 1, color: Colors.white.withValues(alpha: 0.10)),
-            Expanded(
-              child: isLoading
-                  ? const Center(
-                      child: CircularProgressIndicator(color: _champagne),
-                    )
-                  : orderedFeatures.isEmpty
-                  ? const Center(
-                      child: Text(
-                        'No piste or lift features were found.',
-                        style: TextStyle(color: _mutedSlate),
-                      ),
-                    )
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(12),
-                      itemCount: orderedFeatures.length,
-                      itemBuilder: (context, index) {
-                        final feature = orderedFeatures[index];
-                        return Container(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-                          decoration: BoxDecoration(
-                            color: _slatePanel.withValues(alpha: 0.75),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.09),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                feature.isLift
-                                    ? Icons.cable
-                                    : Icons.downhill_skiing,
-                                color: feature.isLift
-                                    ? _champagne
-                                    : _colorForDifficulty(feature.difficulty),
-                                size: 20,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      '${feature.number} · ${feature.displayName}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: _ivory,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      '${feature.sector}  ·  ${feature.typeLabel}  ·  Status: ${feature.statusLabel}',
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: _mutedSlate,
-                                        fontSize: 10,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              _LuxuryScaleButton(
-                                onTap: () => onNavigate(feature),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 9,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    gradient: const LinearGradient(
-                                      colors: [_champagne, _warmAmber],
-                                    ),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: Colors.white.withValues(
-                                        alpha: 0.25,
-                                      ),
-                                    ),
-                                  ),
-                                  child: const Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.navigation,
-                                        size: 14,
-                                        color: _obsidian,
-                                      ),
-                                      SizedBox(width: 4),
-                                      Text(
-                                        'Navigate',
-                                        style: TextStyle(
-                                          color: _obsidian,
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -10974,14 +10921,12 @@ class _FrostedGlass extends StatelessWidget {
   final BorderRadius borderRadius;
   final EdgeInsetsGeometry padding;
   final Color? tint;
-  final bool pressed;
 
   const _FrostedGlass({
     required this.child,
     this.borderRadius = const BorderRadius.all(Radius.circular(16)),
     this.padding = EdgeInsets.zero,
     this.tint,
-    this.pressed = false,
   });
 
   @override
@@ -10992,7 +10937,7 @@ class _FrostedGlass extends StatelessWidget {
       padding: padding,
       highContrast: true,
       tint: tint,
-      pressed: pressed,
+      interactive: false,
       child: child,
     );
   }

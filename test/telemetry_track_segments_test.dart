@@ -80,8 +80,8 @@ void main() {
       point(1),
       point(2, newSegment: true),
       point(3),
-      point(30),
-      point(31),
+      point(40),
+      point(41),
     ]) {
       track.add(sample);
     }
@@ -90,7 +90,7 @@ void main() {
     expect(track.segments[1].last, isNot(track.segments[2].first));
     track.clear();
     expect(track.segments, isEmpty);
-    track.add(point(32));
-    expect(track.segments.single, [point(32).position]);
+    track.add(point(42));
+    expect(track.segments.single, [point(42).position]);
   });
 }

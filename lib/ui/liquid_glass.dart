@@ -1,21 +1,34 @@
-import 'dart:ui' as ui;
-
+import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'liquid_glass_lens.dart';
 
 enum KrvrLiquidGlassVariant { button, tabBar, pill, sliderThumb, track }
 
-const krvrMapTabBarGradient = LinearGradient(
+const krvrGlassForeground = Color(0xFFF2F5F9);
+
+/// Slight overshoot used for magnetic snapping.
+const krvrGlassSnapCurve = Cubic(0.3, 1.22, 0.45, 1);
+
+/// Clear glass fill: what is behind stays recognisable through it.
+const krvrTabBarGradient = LinearGradient(
   begin: Alignment.topCenter,
   end: Alignment.bottomCenter,
-  colors: [Color(0xBD1B2635), Color(0xB8202B39), Color(0xBD111925)],
+  colors: [Color(0x381B2635), Color(0x1F202B39), Color(0x2E111925)],
   stops: [0, 0.30, 1],
 );
 
-const krvrMapActiveTabGradient = LinearGradient(
+const krvrTabPillGradient = LinearGradient(
   begin: Alignment.topCenter,
   end: Alignment.bottomCenter,
-  colors: [Color(0xA64D3D31), Color(0xA6423731), Color(0xA6342D29)],
+  colors: [Color(0x38B9C1CB), Color(0x1F8A96A3), Color(0x24667080)],
 );
+
+/// Text and icons on clear glass carry their own contrast.
+const krvrTabLabelShadows = [
+  Shadow(color: Color(0xCC000000), blurRadius: 3, offset: Offset(0, 1)),
+  Shadow(color: Color(0x80000000), blurRadius: 8),
+];
 
 Duration krvrGlassMotionDuration(BuildContext context, Duration duration) =>
     MediaQuery.disableAnimationsOf(context) ||
@@ -23,7 +36,9 @@ Duration krvrGlassMotionDuration(BuildContext context, Duration duration) =>
     ? Duration.zero
     : duration;
 
-class KrvrLiquidGlassSurface extends StatelessWidget {
+/// Interactive water-drop lens shared by every glass control. It animates only
+/// in response to touch, so nothing runs while idle, hidden or backgrounded.
+class KrvrLiquidGlassSurface extends StatefulWidget {
   const KrvrLiquidGlassSurface({
     super.key,
     required this.variant,
@@ -38,8 +53,29 @@ class KrvrLiquidGlassSurface extends StatelessWidget {
     this.tintOpacity = 0.08,
     this.specularTint,
     this.backgroundGradient,
+    this.interactive = true,
+    this.light = const Alignment(-0.5, -1),
   }) : assert(blurSigma >= 10 && blurSigma <= 14),
        assert(tintOpacity >= 0 && tintOpacity <= 1);
+
+  /// The tab bar recipe, shared by every control floating over content: one
+  /// bounded blur, a faint fill and a rim, with no refraction or resting light.
+  const KrvrLiquidGlassSurface.clear({
+    super.key,
+    required this.child,
+    this.borderRadius = const BorderRadius.all(Radius.circular(14)),
+    this.padding = EdgeInsets.zero,
+    this.pressed = false,
+    this.specularTint,
+  }) : variant = KrvrLiquidGlassVariant.tabBar,
+       blur = true,
+       blurSigma = 10,
+       backgroundGradient = krvrTabBarGradient,
+       highContrast = false,
+       tint = null,
+       tintOpacity = 0.08,
+       interactive = true,
+       light = const Alignment(-0.5, -1);
 
   final KrvrLiquidGlassVariant variant;
   final Widget child;
@@ -53,9 +89,122 @@ class KrvrLiquidGlassSurface extends StatelessWidget {
   final double tintOpacity;
   final Color? specularTint;
   final Gradient? backgroundGradient;
+  final bool interactive;
+
+  /// Where the specular light rests when the surface is not touched.
+  final Alignment light;
+
+  @override
+  State<KrvrLiquidGlassSurface> createState() => _KrvrLiquidGlassSurfaceState();
+}
+
+class _KrvrLiquidGlassSurfaceState extends State<KrvrLiquidGlassSurface>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
+  late final AnimationController _press = AnimationController.unbounded(
+    vsync: this,
+    value: 0,
+  );
+  late final AnimationController _ripple = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 480),
+  );
+  late final KrvrLensMotion _motion = KrvrLensMotion(
+    press: _press,
+    ripple: _ripple,
+  );
+  int? _pointer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  bool get _animate =>
+      krvrGlassMotionDuration(context, const Duration(seconds: 1)) !=
+      Duration.zero;
+
+  void _rest() {
+    _pointer = null;
+    _press
+      ..stop()
+      ..value = 0;
+    _ripple
+      ..stop()
+      ..value = 0;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_animate) _rest();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _rest();
+  }
+
+  void _touch(Offset position) {
+    final size = context.size;
+    if (size == null || size.isEmpty) return;
+    _motion.touch.value = Offset(
+      (position.dx / size.width).clamp(0.0, 1.0),
+      (position.dy / size.height).clamp(0.0, 1.0),
+    );
+  }
+
+  void _down(PointerDownEvent event) {
+    if (!widget.interactive || _pointer != null || !_animate) return;
+    _pointer = event.pointer;
+    _touch(event.localPosition);
+    _press.animateTo(1, duration: const Duration(milliseconds: 90));
+    _ripple.forward(from: 0);
+  }
+
+  void _release(PointerEvent event) {
+    if (event.pointer != _pointer) return;
+    _pointer = null;
+    _press.animateWith(
+      SpringSimulation(
+        const SpringDescription(mass: 1, stiffness: 420, damping: 19),
+        _press.value,
+        0,
+        0,
+        snapToEnd: true,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _press.dispose();
+    _ripple.dispose();
+    _motion.touch.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
+    final KrvrLiquidGlassSurface(
+      :variant,
+      :child,
+      :borderRadius,
+      :padding,
+      :blur,
+      :blurSigma,
+      :highContrast,
+      :pressed,
+      :tint,
+      :tintOpacity,
+      :specularTint,
+      :backgroundGradient,
+    ) = widget;
+    final restLight = Offset(
+      (widget.light.x + 1) / 2,
+      (widget.light.y + 1) / 2,
+    );
     final inheritedBlur = _GlassBlurScope.maybeOf(context);
     final useBlur = blur && !inheritedBlur;
     final topOpacity = switch (variant) {
@@ -67,50 +216,68 @@ class KrvrLiquidGlassSurface extends StatelessWidget {
     };
     return _GlassBlurScope(
       active: inheritedBlur || useBlur,
-      child: ClipRRect(
-        borderRadius: borderRadius,
-        child: Stack(
-          children: [
-            if (useBlur)
-              Positioned.fill(
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(
-                    sigmaX: blurSigma,
-                    sigmaY: blurSigma,
+      child: Listener(
+        onPointerDown: _down,
+        onPointerMove: (event) {
+          if (event.pointer == _pointer) _touch(event.localPosition);
+        },
+        onPointerUp: _release,
+        onPointerCancel: _release,
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: Stack(
+            children: [
+              if (useBlur)
+                Positioned.fill(
+                  child: KrvrLensBackdrop(
+                    motion: _motion,
+                    borderRadius: borderRadius,
+                    blurSigma: blurSigma,
+                    refract: variant != KrvrLiquidGlassVariant.tabBar,
                   ),
-                  child: const ColoredBox(color: Color(0x00000000)),
+                ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: highContrast ? const Color(0xC0090D16) : null,
+                  gradient:
+                      backgroundGradient ??
+                      LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color.alphaBlend(
+                            tint?.withValues(alpha: tintOpacity) ??
+                                const Color(0x00000000),
+                            const Color(0xFFB9C1CB)
+                                .withValues(alpha: topOpacity),
+                          ),
+                          const Color(0xFF64707D).withValues(alpha: 0.21),
+                          const Color(0xFF414B57).withValues(alpha: 0.23),
+                        ],
+                        stops: const [0, 0.30, 1],
+                      ),
+                ),
+                child: CustomPaint(
+                  painter: KrvrLensCausticPainter(
+                    motion: _motion,
+                    restLight: restLight,
+                    tint: specularTint,
+                    restSpots:
+                        variant != KrvrLiquidGlassVariant.tabBar &&
+                        variant != KrvrLiquidGlassVariant.pill,
+                  ),
+                  foregroundPainter: KrvrLensRimPainter(
+                    motion: _motion,
+                    restLight: restLight,
+                    borderRadius: borderRadius,
+                    pressed: pressed,
+                    tint: specularTint,
+                  ),
+                  child: Padding(padding: padding, child: child),
                 ),
               ),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: highContrast ? const Color(0xC0090D16) : null,
-                gradient:
-                    backgroundGradient ??
-                    LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Color.alphaBlend(
-                          tint?.withValues(alpha: tintOpacity) ??
-                              const Color(0x00000000),
-                          const Color(0xFFB9C1CB).withValues(alpha: topOpacity),
-                        ),
-                        const Color(0xFF64707D).withValues(alpha: 0.21),
-                        const Color(0xFF414B57).withValues(alpha: 0.23),
-                      ],
-                      stops: const [0, 0.30, 1],
-                    ),
-              ),
-              child: CustomPaint(
-                foregroundPainter: _GlassSpecularPainter(
-                  borderRadius: borderRadius,
-                  pressed: pressed,
-                  tint: specularTint,
-                ),
-                child: Padding(padding: padding, child: child),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -131,68 +298,19 @@ class _GlassBlurScope extends InheritedWidget {
       active != oldWidget.active;
 }
 
-class _GlassSpecularPainter extends CustomPainter {
-  const _GlassSpecularPainter({
-    required this.borderRadius,
-    required this.pressed,
-    required this.tint,
-  });
-
-  final BorderRadius borderRadius;
-  final bool pressed;
-  final Color? tint;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width <= 1 || size.height <= 1) return;
-    final rect = Offset.zero & size;
-    final border = borderRadius.toRRect(rect.deflate(0.5));
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          (tint == null ? Colors.white : Color.lerp(Colors.white, tint, 0.35)!)
-              .withValues(alpha: pressed ? 0.65 : 0.40),
-          (tint ?? const Color(0xFFCBD3DA)).withValues(
-            alpha: pressed ? 0.28 : 0.18,
-          ),
-          const Color(0xFF9BA5B0).withValues(alpha: 0.06),
-        ],
-      ).createShader(rect);
-    canvas.drawRRect(border, paint);
-    final highlight = Paint()
-      ..shader = LinearGradient(
-        colors: [
-          Colors.white.withValues(alpha: 0),
-          Colors.white.withValues(alpha: pressed ? 0.32 : 0.18),
-          Colors.white.withValues(alpha: 0),
-        ],
-      ).createShader(Rect.fromLTWH(0, 1, size.width, 1));
-    canvas.drawRect(
-      Rect.fromLTWH(size.width * 0.14, 1, size.width * 0.72, 1),
-      highlight,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_GlassSpecularPainter oldDelegate) =>
-      borderRadius != oldDelegate.borderRadius ||
-      pressed != oldDelegate.pressed ||
-      tint != oldDelegate.tint;
-}
-
 class KrvrGlassPressEffect extends StatefulWidget {
   const KrvrGlassPressEffect({
     super.key,
     required this.builder,
     this.enabled = true,
+    this.pressedScale = 0.96,
   });
 
   final Widget Function(BuildContext context, bool pressed) builder;
   final bool enabled;
+
+  /// Below 1 compresses like a drop; above 1 lets the lens swell.
+  final double pressedScale;
 
   @override
   State<KrvrGlassPressEffect> createState() => _KrvrGlassPressEffectState();
@@ -211,12 +329,13 @@ class _KrvrGlassPressEffectState extends State<KrvrGlassPressEffect> {
     onPointerUp: (_) => _setPressed(false),
     onPointerCancel: (_) => _setPressed(false),
     child: AnimatedScale(
-      scale: _pressed && widget.enabled ? 0.96 : 1,
+      scale: _pressed && widget.enabled ? widget.pressedScale : 1,
       duration: krvrGlassMotionDuration(
         context,
-        const Duration(milliseconds: 150),
+        Duration(milliseconds: _pressed ? 150 : 380),
       ),
-      curve: Curves.easeOutCubic,
+      // Elastic rebound on release.
+      curve: _pressed ? Curves.easeOutCubic : const ElasticOutCurve(0.6),
       child: widget.builder(context, _pressed && widget.enabled),
     ),
   );
@@ -367,12 +486,15 @@ class _GlassSliderThumb extends SliderComponentShape {
     required double textScaleFactor,
     required Size sizeWithOverflow,
   }) {
-    final radius =
-        10.5 * (1 + (reduceMotion ? 0 : 0.16 * activationAnimation.value));
-    final rect = Rect.fromCircle(center: center, radius: radius);
-    context.canvas.drawCircle(
-      center,
-      radius,
+    final activation = reduceMotion ? 0.0 : activationAnimation.value;
+    // The drop stretches along the track while it is being dragged.
+    final rect = Rect.fromCenter(
+      center: center,
+      width: 21 * (1 + 0.32 * activation),
+      height: 21 * (1 + 0.04 * activation),
+    );
+    context.canvas.drawOval(
+      rect,
       Paint()
         ..shader = const LinearGradient(
           begin: Alignment.topLeft,
@@ -380,9 +502,8 @@ class _GlassSliderThumb extends SliderComponentShape {
           colors: [Color(0xFFE0E5EA), Color(0xFF929EA9), Color(0xFF586470)],
         ).createShader(rect),
     );
-    context.canvas.drawCircle(
-      center,
-      radius - 0.5,
+    context.canvas.drawOval(
+      rect.deflate(0.5),
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1

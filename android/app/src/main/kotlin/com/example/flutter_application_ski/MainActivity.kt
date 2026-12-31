@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -29,7 +30,13 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             "krvr/recording_notification_permission",
         ).setMethodCallHandler { call, result ->
-            if (call.method != "requestPermission") {
+            if (call.method == "isBatteryUnrestricted") {
+                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                result.success(
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                        power.isIgnoringBatteryOptimizations(packageName),
+                )
+            } else if (call.method != "requestPermission") {
                 result.notImplemented()
             } else if (notificationPermissionResult != null) {
                 result.error("request_in_progress", "Notification permission is already being requested.", null)

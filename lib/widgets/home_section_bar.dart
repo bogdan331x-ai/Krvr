@@ -43,7 +43,7 @@ class HomeSectionBar extends StatelessWidget {
                   context,
                   const Duration(milliseconds: 220),
                 ),
-                curve: Curves.easeOutCubic,
+                curve: krvrGlassSnapCurve,
                 child: FractionallySizedBox(
                   widthFactor: 0.25,
                   heightFactor: 1,

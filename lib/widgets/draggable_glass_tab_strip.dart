@@ -1,7 +1,6 @@
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:material_ui/material_ui.dart';
 
-import '../theme/space_theme.dart';
 import '../ui/liquid_glass.dart';
 
 class DraggableGlassTabStrip extends StatefulWidget {
@@ -12,7 +11,6 @@ class DraggableGlassTabStrip extends StatefulWidget {
     required this.onSelected,
     required this.child,
     this.pressed = false,
-    this.activeTint,
   }) : assert(itemCount > 1),
        assert(selectedIndex >= 0 && selectedIndex < itemCount);
 
@@ -21,7 +19,6 @@ class DraggableGlassTabStrip extends StatefulWidget {
   final ValueChanged<int> onSelected;
   final Widget child;
   final bool pressed;
-  final Color? activeTint;
 
   @override
   State<DraggableGlassTabStrip> createState() => _DraggableGlassTabStripState();
@@ -38,6 +35,9 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
   double _dragStartPosition = 0;
   int _snapGeneration = 0;
   int? _pointer;
+
+  /// Smoothed finger travel in slots per update, signed by direction.
+  double _dragVelocity = 0;
 
   @override
   void initState() {
@@ -67,7 +67,7 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
       _position.animateTo(
         target,
         duration: duration,
-        curve: Curves.easeOutCubic,
+        curve: krvrGlassSnapCurve,
       );
     }
   }
@@ -75,6 +75,7 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
   void _startDrag(DragStartDetails details) {
     _snapGeneration++;
     _position.stop();
+    _dragVelocity = 0;
     _dragStartX = details.localPosition.dx;
     _dragStartPosition = _position.value;
     setState(() => _dragging = true);
@@ -82,6 +83,7 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
 
   void _updateDrag(DragUpdateDetails details, double slotWidth) {
     if (!_dragging || slotWidth <= 0) return;
+    _dragVelocity = _dragVelocity * 0.6 + (details.delta.dx / slotWidth) * 0.4;
     _position.value =
         (_dragStartPosition +
                 (details.localPosition.dx - _dragStartX) / slotWidth)
@@ -93,7 +95,10 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
     final target = cancelled
         ? widget.selectedIndex
         : _position.value.round().clamp(0, widget.itemCount - 1);
-    setState(() => _dragging = false);
+    setState(() {
+      _dragging = false;
+      _dragVelocity = 0;
+    });
     _moveTo(target);
     if (cancelled || target == widget.selectedIndex) return;
     final generation = ++_snapGeneration;
@@ -114,7 +119,20 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
     _snapGeneration++;
     _position.stop();
     _position.value = widget.selectedIndex.toDouble();
+    _dragVelocity = 0;
     if (_dragging) setState(() => _dragging = false);
+  }
+
+  /// Signed stretch along the direction of travel, symmetric about the center.
+  double get _stretch {
+    if (krvrGlassMotionDuration(context, const Duration(seconds: 1)) ==
+        Duration.zero) {
+      return 0;
+    }
+    final velocity = _dragging
+        ? _dragVelocity * 2.2
+        : (_position.isAnimating ? _position.velocity / 16 : 0.0);
+    return velocity.clamp(-0.18, 0.18);
   }
 
   @override
@@ -167,28 +185,18 @@ class _DraggableGlassTabStripState extends State<DraggableGlassTabStrip>
                         const Duration(milliseconds: 150),
                       ),
                       curve: Curves.easeOutCubic,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(26),
-                          boxShadow: [
-                            BoxShadow(
-                              color: SpacePalette.orange.withValues(
-                                alpha: _dragging ? 0.20 : 0.10,
-                              ),
-                              blurRadius: 10,
-                            ),
-                          ],
-                        ),
+                      child: Transform.scale(
+                        scaleX: 1 + _stretch.abs(),
+                        scaleY: 1 - _stretch.abs() * 0.45,
                         child: KrvrLiquidGlassSurface(
                           variant: KrvrLiquidGlassVariant.pill,
                           borderRadius: BorderRadius.circular(26),
                           pressed: _dragging || widget.pressed,
-                          tint: widget.activeTint,
-                          tintOpacity: 0.18,
-                          specularTint: widget.activeTint,
-                          backgroundGradient: widget.activeTint == null
-                              ? null
-                              : krvrMapActiveTabGradient,
+                          backgroundGradient: krvrTabPillGradient,
+                          light: Alignment(
+                            (-0.5 + _stretch * 8).clamp(-1.0, 1.0),
+                            -1,
+                          ),
                           child: const SizedBox.expand(),
                         ),
                       ),

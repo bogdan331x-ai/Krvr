@@ -80,6 +80,24 @@ class StravaService extends ChangeNotifier {
   StreamSubscription<Uri>? _linksSubscription;
   StreamSubscription<List<ConnectivityResult>>? _networkSubscription;
   Timer? _timer;
+  bool _foreground = true;
+
+  /// The retry queue only polls while the app is visible.
+  void setForeground(bool foreground) {
+    if (_foreground == foreground) return;
+    _foreground = foreground;
+    if (initialized) _scheduleQueueTimer();
+  }
+
+  void _scheduleQueueTimer() {
+    _timer?.cancel();
+    _timer = null;
+    if (!_foreground || _disposed) return;
+    _timer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(processQueue()),
+    );
+  }
   Future<String>? _refreshFuture;
   Future<void> _queueWrites = Future.value();
   bool _processing = false;
@@ -271,10 +289,7 @@ class StravaService extends ChangeNotifier {
           unawaited(processQueue());
         }
       }, onError: (Object e) => _setError('Network monitoring failed: $e'));
-      _timer = Timer.periodic(
-        const Duration(seconds: 30),
-        (_) => unawaited(processQueue()),
-      );
+      _scheduleQueueTimer();
       initialized = true;
       _changed();
       unawaited(processQueue());

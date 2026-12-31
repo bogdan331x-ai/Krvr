@@ -306,21 +306,21 @@ class LiveFriendSelectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Flat buttons: the card's glass is the only blur and reflection.
     Widget action(Widget button) => KrvrGlassPressEffect(
-      builder: (context, pressed) => KrvrLiquidGlassSurface(
-        variant: KrvrLiquidGlassVariant.pill,
-        borderRadius: BorderRadius.circular(12),
-        pressed: pressed,
+      builder: (context, pressed) => DecoratedBox(
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: pressed ? 0.22 : 0.10),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.38)),
+        ),
         child: button,
       ),
     );
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 390),
-      child: KrvrLiquidGlassSurface(
-        variant: KrvrLiquidGlassVariant.pill,
+      child: KrvrLiquidGlassSurface.clear(
         borderRadius: BorderRadius.circular(18),
-        blur: true,
-        highContrast: true,
         padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
         child: Row(
           children: [
@@ -339,9 +339,10 @@ class LiveFriendSelectionCard extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            color: SpacePalette.text,
+                            color: krvrGlassForeground,
                             fontSize: 13,
                             fontWeight: FontWeight.w800,
+                            shadows: krvrTabLabelShadows,
                           ),
                         ),
                       ),
@@ -358,6 +359,7 @@ class LiveFriendSelectionCard extends StatelessWidget {
                             Icons.navigation,
                             size: 18,
                             color: SpacePalette.orange,
+                            shadows: krvrTabLabelShadows,
                           ),
                         ),
                       ),
@@ -373,7 +375,8 @@ class LiveFriendSelectionCard extends StatelessWidget {
                           icon: const Icon(
                             Icons.refresh,
                             size: 18,
-                            color: SpacePalette.text,
+                            color: krvrGlassForeground,
+                            shadows: krvrTabLabelShadows,
                           ),
                         ),
                       ),
@@ -389,7 +392,8 @@ class LiveFriendSelectionCard extends StatelessWidget {
                           icon: const Icon(
                             Icons.close,
                             size: 18,
-                            color: SpacePalette.muted,
+                            color: krvrGlassForeground,
+                            shadows: krvrTabLabelShadows,
                           ),
                         ),
                       ),
@@ -400,7 +404,11 @@ class LiveFriendSelectionCard extends StatelessWidget {
                   if (watchRequestFailed)
                     const Text(
                       'Live update unavailable',
-                      style: TextStyle(color: SpacePalette.muted, fontSize: 10),
+                      style: TextStyle(
+                        color: krvrGlassForeground,
+                        fontSize: 10,
+                        shadows: krvrTabLabelShadows,
+                      ),
                     ),
                 ],
               ),
@@ -482,7 +490,12 @@ class _LastUpdatedTextState extends State<_LastUpdatedText>
       'Last updated · $relative',
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: const TextStyle(color: SpacePalette.blue, fontSize: 10),
+      style: const TextStyle(
+        color: krvrGlassForeground,
+        fontSize: 10,
+        fontWeight: FontWeight.w600,
+        shadows: krvrTabLabelShadows,
+      ),
     );
   }
 }

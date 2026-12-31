@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../services/resort_index.dart';
+import '../ui/liquid_glass.dart';
 
 class ResortSearch extends StatelessWidget {
   const ResortSearch({
@@ -15,38 +16,53 @@ class ResortSearch extends StatelessWidget {
   final String? error;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: const Color(0xEE101629),
-    borderRadius: BorderRadius.circular(14),
-    child: InkWell(
-      borderRadius: BorderRadius.circular(14),
-      onTap: index == null
-          ? null
-          : () async {
-              final selected = await showSearch<Resort?>(
-                context: context,
-                delegate: _ResortSearchDelegate(index!),
-              );
-              if (context.mounted && selected != null) onSelected(selected);
-            },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: Row(
-          children: [
-            const Icon(Icons.search, size: 20),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                error ??
-                    (index == null
-                        ? 'Loading resorts…'
-                        : 'Search resort or country'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13),
-              ),
+  Widget build(BuildContext context) => KrvrGlassPressEffect(
+    enabled: index != null,
+    pressedScale: 1.025,
+    builder: (context, pressed) => KrvrLiquidGlassSurface.clear(
+      pressed: pressed,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: index == null
+              ? null
+              : () async {
+                  final selected = await showSearch<Resort?>(
+                    context: context,
+                    delegate: _ResortSearchDelegate(index!),
+                  );
+                  if (context.mounted && selected != null) onSelected(selected);
+                },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.search,
+                  size: 20,
+                  color: krvrGlassForeground,
+                  shadows: krvrTabLabelShadows,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    error ??
+                        (index == null
+                            ? 'Loading resorts…'
+                            : 'Search resort or country'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: krvrGlassForeground,
+                      shadows: krvrTabLabelShadows,
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     ),

@@ -45,6 +45,7 @@ class AccentReflection extends StatelessWidget {
             builder: (context, animatedAccent, child) => CustomPaint(
               painter: _AccentReflectionPainter(
                 position: animatedPosition,
+                slotFraction: 1 / itemCount,
                 accent: animatedAccent!,
                 horizontalInset: horizontalInset,
               ),
@@ -58,11 +59,13 @@ class AccentReflection extends StatelessWidget {
 class _AccentReflectionPainter extends CustomPainter {
   const _AccentReflectionPainter({
     required this.position,
+    required this.slotFraction,
     required this.accent,
     required this.horizontalInset,
   });
 
   final double position;
+  final double slotFraction;
   final Color accent;
   final double horizontalInset;
 
@@ -70,22 +73,37 @@ class _AccentReflectionPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.width <= 1.2 || size.height <= 1.2) return;
     final inset = horizontalInset.clamp(0.0, size.width / 2);
+    final slot = (size.width - 2 * inset) * slotFraction;
     final centerX = inset + (size.width - 2 * inset) * position;
-    final edgePosition = (centerX / size.width).clamp(0.002, 0.998);
-    final center = Offset(centerX, size.height * 0.82);
-    final glow = Paint()
-      ..shader = ui.Gradient.radial(
-        center,
-        size.width * 0.33,
-        [
-          accent.withValues(alpha: 0.20),
-          accent.withValues(alpha: 0.06),
-          accent.withValues(alpha: 0),
-        ],
-        [0, 0.5, 1],
+    // A soft oval that fades out inside the selected capsule, never reaching
+    // the rounded ends of the bar.
+    final halfWidth = slot / 2 - 4;
+    final halfHeight = size.height / 2 - 6;
+    if (halfWidth > 0 && halfHeight > 0) {
+      canvas.save();
+      canvas.translate(centerX, size.height / 2);
+      canvas.scale(halfWidth, halfHeight);
+      canvas.drawCircle(
+        Offset.zero,
+        1,
+        Paint()
+          ..shader = ui.Gradient.radial(
+            Offset.zero,
+            1,
+            [
+              accent.withValues(alpha: 0.16),
+              accent.withValues(alpha: 0.10),
+              accent.withValues(alpha: 0),
+            ],
+            [0, 0.5, 1],
+          ),
       );
-    canvas.drawRect(Offset.zero & size, glow);
+      canvas.restore();
+    }
 
+    // The edge reflection stays on the straight runs, clear of the corners.
+    final corner = (35.4 / size.width).clamp(0.0, 0.49);
+    final peak = (centerX / size.width).clamp(corner + 0.002, 0.998 - corner);
     final edge = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2
@@ -93,17 +111,17 @@ class _AccentReflectionPainter extends CustomPainter {
         Offset.zero,
         Offset(size.width, 0),
         [
-          accent.withValues(alpha: 0.06),
-          accent.withValues(alpha: 0.14),
-          accent.withValues(alpha: 0.45),
-          accent.withValues(alpha: 0.14),
-          accent.withValues(alpha: 0.06),
+          accent.withValues(alpha: 0),
+          accent.withValues(alpha: 0),
+          accent.withValues(alpha: 0.32),
+          accent.withValues(alpha: 0),
+          accent.withValues(alpha: 0),
         ],
         [
           0,
-          (edgePosition - 0.22).clamp(0.001, 0.997),
-          edgePosition,
-          (edgePosition + 0.22).clamp(0.003, 0.999),
+          (peak - 0.16).clamp(corner, peak),
+          peak,
+          (peak + 0.16).clamp(peak, 1 - corner),
           1,
         ],
       );
@@ -119,6 +137,7 @@ class _AccentReflectionPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AccentReflectionPainter oldDelegate) =>
       oldDelegate.position != position ||
+      oldDelegate.slotFraction != slotFraction ||
       oldDelegate.accent != accent ||
       oldDelegate.horizontalInset != horizontalInset;
 }

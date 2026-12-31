@@ -1,8 +1,10 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/ui/liquid_glass.dart';
+import 'package:flutter_application_ski/ui/liquid_glass_lens.dart';
 
 void main() {
   testWidgets('nested glass shares one bounded backdrop blur', (tester) async {
@@ -28,8 +30,8 @@ void main() {
     expect(find.byType(BackdropFilter), findsOneWidget);
     final filter = tester.widget<BackdropFilter>(find.byType(BackdropFilter));
     expect(
-      filter.filter.toString(),
-      ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12).toString(),
+      filter.filterConfig,
+      const ImageFilterConfig.blur(sigmaX: 12, sigmaY: 12, bounded: true),
     );
     expect(tester.getSize(find.byType(ClipRRect).first), const Size(180, 60));
     expect(find.text('Glass'), findsOneWidget);
@@ -77,45 +79,39 @@ void main() {
     );
   });
 
-  testWidgets('map glass keeps both tab states readable over bright maps', (
+  testWidgets('tab bar glass lets the content behind show through', (
     tester,
   ) async {
     await tester.pumpWidget(
       const MaterialApp(
-        home: KrvrLiquidGlassSurface(
-          variant: KrvrLiquidGlassVariant.tabBar,
-          blur: true,
-          backgroundGradient: krvrMapTabBarGradient,
-          child: KrvrLiquidGlassSurface(
-            variant: KrvrLiquidGlassVariant.pill,
-            backgroundGradient: krvrMapActiveTabGradient,
-            child: SizedBox(width: 100, height: 60),
+        home: RepaintBoundary(
+          key: ValueKey('scene'),
+          child: ColoredBox(
+            color: Color(0xFF00FF00),
+            child: Center(
+              child: KrvrLiquidGlassSurface(
+                variant: KrvrLiquidGlassVariant.tabBar,
+                blur: true,
+                blurSigma: 10,
+                backgroundGradient: krvrTabBarGradient,
+                child: SizedBox(width: 200, height: 74),
+              ),
+            ),
           ),
         ),
       ),
     );
-    expect(find.byType(BackdropFilter), findsOneWidget);
-    final surfaces = tester
-        .widgetList<KrvrLiquidGlassSurface>(find.byType(KrvrLiquidGlassSurface))
-        .toList();
-    final bar = surfaces.first.backgroundGradient! as LinearGradient;
-    final pill = surfaces.last.backgroundGradient! as LinearGradient;
-    const inactive = Color(0xFFE6ECF5);
-    for (final mapColor in [Colors.white, const Color(0xFFFFEBA0)]) {
-      for (final barColor in bar.colors) {
-        final background = Color.alphaBlend(barColor, mapColor);
-        final inactiveContrast =
-            (inactive.computeLuminance() + 0.05) /
-            (background.computeLuminance() + 0.05);
-        expect(inactiveContrast, greaterThanOrEqualTo(4.5));
-        for (final pillColor in pill.colors) {
-          final activeBackground = Color.alphaBlend(pillColor, background);
-          final activeContrast =
-              1.05 / (activeBackground.computeLuminance() + 0.05);
-          expect(activeContrast, greaterThanOrEqualTo(4.5));
-        }
-      }
-    }
+    await tester.runAsync(() async {
+      final scene = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(const ValueKey('scene')),
+      );
+      final image = await scene.toImage();
+      final pixels = (await image.toByteData())!;
+      final center = (image.height ~/ 2 * image.width + image.width ~/ 2) * 4;
+      // Most of the green behind the bar still comes through.
+      expect(pixels.getUint8(center + 1), greaterThan(180));
+      image.dispose();
+    });
   });
 
   testWidgets('press feedback respects reduced motion and retains taps', (
@@ -164,6 +160,73 @@ void main() {
     await tester.pump();
     expect(taps, 1);
     expect(tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale, 1);
+  });
+
+  testWidgets('lens shader compiles with the expected uniform layout', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      final program = await ui.FragmentProgram.fromAsset(krvrLensShaderAsset);
+      final shader = program.fragmentShader();
+      // Two engine-provided size floats followed by ten set by the lens.
+      shader.setFloat(11, 1);
+      expect(() => shader.setFloat(12, 1), throwsA(anything));
+      shader.dispose();
+    });
+  });
+
+  testWidgets('lens light follows the finger and rests when idle', (
+    tester,
+  ) async {
+    Widget app({bool disableAnimations = false}) => MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(disableAnimations: disableAnimations),
+        child: child!,
+      ),
+      home: const Center(
+        child: KrvrLiquidGlassSurface(
+          variant: KrvrLiquidGlassVariant.button,
+          child: SizedBox(width: 200, height: 100),
+        ),
+      ),
+    );
+    KrvrLensMotion motion() => tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((paint) => paint.painter)
+        .whereType<KrvrLensCausticPainter>()
+        .single
+        .motion;
+
+    await tester.pumpWidget(app());
+    final surface = find.byType(KrvrLiquidGlassSurface);
+    final gesture = await tester.startGesture(tester.getCenter(surface));
+    await gesture.moveTo(tester.getBottomRight(surface) - const Offset(20, 10));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(motion().press.value, closeTo(1, 0.01));
+    expect(motion().touch.value.dx, closeTo(0.9, 0.01));
+    expect(motion().touch.value.dy, closeTo(0.9, 0.01));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(motion().press.value, closeTo(0, 0.01));
+
+    final held = await tester.startGesture(tester.getCenter(surface));
+    await tester.pump(const Duration(milliseconds: 50));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(motion().press.value, 0);
+    expect(motion().ripple.value, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await held.up();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+
+    await tester.pumpWidget(app(disableAnimations: true));
+    final still = await tester.startGesture(tester.getCenter(surface));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(motion().press.value, 0);
+    expect(motion().ripple.value, 0);
+    await still.up();
   });
 
   testWidgets('slider updates locally and supports disabled state', (

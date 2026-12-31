@@ -4,15 +4,27 @@ import 'package:latlong2/latlong.dart';
 import '../services/weather_service.dart';
 
 const historyTrackSegmentGap = Duration(seconds: 20);
+const historyStationaryGapMeters = 30.0;
+
+/// Location is filtered by distance while recording, so standing still is
+/// silent. A long silence only breaks the track if the position also jumped.
+bool isHistoryTrackGap(HistoryPoint previous, HistoryPoint current) {
+  final elapsed = current.time.difference(previous.time);
+  return current.startsNewSegment ||
+      elapsed <= Duration.zero ||
+      (elapsed > historyTrackSegmentGap &&
+          const Distance().as(
+                LengthUnit.Meter,
+                previous.position,
+                current.position,
+              ) >
+              historyStationaryGapMeters);
+}
 
 List<List<HistoryPoint>> splitHistoryTrack(List<HistoryPoint> points) {
   final segments = <List<HistoryPoint>>[];
   for (final point in points) {
-    if (segments.isEmpty ||
-        point.startsNewSegment ||
-        point.time.difference(segments.last.last.time) <= Duration.zero ||
-        point.time.difference(segments.last.last.time) >
-            historyTrackSegmentGap) {
+    if (segments.isEmpty || isHistoryTrackGap(segments.last.last, point)) {
       segments.add([point]);
     } else {
       segments.last.add(point);

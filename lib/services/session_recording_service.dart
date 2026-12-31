@@ -4,12 +4,37 @@ import 'package:latlong2/latlong.dart';
 import '../models/history_models.dart';
 import 'gps_fix_filter.dart';
 
-typedef LocationStreamProfile = ({bool highAccuracy, bool recording});
+typedef LocationStreamProfile = ({
+  bool highAccuracy,
+  bool recording,
+  bool paused,
+});
 
 LocationStreamProfile locationStreamProfile({
   required bool recording,
   required bool highAccuracyWhenIdle,
-}) => (highAccuracy: recording || highAccuracyWhenIdle, recording: recording);
+  bool paused = false,
+}) => (
+  highAccuracy: recording || highAccuracyWhenIdle,
+  recording: recording,
+  paused: recording && paused,
+);
+
+/// How often the receiver may report. The distance filter lets Android stay
+/// quiet while the skier stands still.
+({Duration interval, int distanceFilter}) locationSampling(
+  LocationStreamProfile profile,
+) {
+  if (profile.paused) {
+    return (interval: const Duration(seconds: 10), distanceFilter: 10);
+  }
+  if (profile.recording) {
+    return (interval: const Duration(seconds: 1), distanceFilter: 3);
+  }
+  return profile.highAccuracy
+      ? (interval: const Duration(seconds: 1), distanceFilter: 4)
+      : (interval: const Duration(seconds: 20), distanceFilter: 25);
+}
 
 Duration locationRetryDelay(int failures) => Duration(
   seconds: switch (failures) {
@@ -54,6 +79,7 @@ class SessionRecordingService {
 
   bool get isPaused => _isPaused;
   bool get needsResumeAnchor => _resumeAnchorPending;
+  HistoryPoint? get lastPoint => _points.isEmpty ? null : _points.last;
 
   bool acceptsSample(DateTime timestamp) =>
       !_isPaused && _activeSince != null && !timestamp.isBefore(_activeSince!);
@@ -94,6 +120,7 @@ class SessionRecordingService {
     required double? altitudeM,
     required double speedKmh,
     bool startsNewSegment = false,
+    LatLng? anchor,
   }) {
     final startedAt = _startedAt;
     if (!isRecording ||
@@ -117,7 +144,7 @@ class SessionRecordingService {
       return null;
     }
     final point = HistoryPoint(
-      position: LatLng(position.latitude, position.longitude),
+      position: anchor ?? LatLng(position.latitude, position.longitude),
       time: position.timestamp,
       altitude: altitudeM,
       speed: speedKmh,

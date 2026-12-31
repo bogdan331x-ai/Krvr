@@ -4,9 +4,7 @@ import 'package:flutter_application_ski/widgets/draggable_glass_tab_strip.dart';
 import 'package:flutter_application_ski/ui/liquid_glass.dart';
 
 void main() {
-  testWidgets('map tint stays on the draggable indicator without extra blur', (
-    tester,
-  ) async {
+  testWidgets('draggable indicator adds no extra blur', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: SizedBox(
@@ -19,7 +17,6 @@ void main() {
               selectedIndex: 2,
               itemCount: 4,
               onSelected: (_) {},
-              activeTint: Colors.orange,
               child: const SizedBox.expand(),
             ),
           ),
@@ -27,14 +24,6 @@ void main() {
       ),
     );
     expect(find.byType(BackdropFilter), findsOneWidget);
-    final indicator = tester.widget<KrvrLiquidGlassSurface>(
-      find.descendant(
-        of: find.byKey(const ValueKey('glass-tab-indicator')),
-        matching: find.byType(KrvrLiquidGlassSurface),
-      ),
-    );
-    expect(indicator.backgroundGradient, krvrMapActiveTabGradient);
-    expect(indicator.specularTint, Colors.orange);
   });
 
   testWidgets('drag follows the finger, clamps, and selects only on release', (

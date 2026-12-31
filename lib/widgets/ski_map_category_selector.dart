@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/space_theme.dart';
+import '../ui/liquid_glass.dart';
 import 'ski_map_category.dart';
 import 'ski_map_style.dart';
 
@@ -28,41 +29,42 @@ class SkiMapCategorySelector extends StatelessWidget {
       SkiMapCategory.hard: skiMapHardColor,
       SkiMapCategory.lifts: SpacePalette.orange,
     };
-    return Material(
-      color: const Color(0xE6101629),
-      borderRadius: BorderRadius.circular(14),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final category in SkiMapCategory.values)
-            Tooltip(
-              message: labels[category]!,
-              child: Semantics(
-                button: true,
-                selected: selected == category,
-                label: labels[category],
-                child: InkWell(
-                  onTap: () => onSelected(category),
-                  borderRadius: BorderRadius.circular(12),
-                  child: Ink(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: selected == category
-                          ? SpacePalette.orange.withValues(alpha: 0.18)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Center(
-                      child: Container(
-                        width: 14,
-                        height: 14,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: colors[category],
-                          border: Border.all(
-                            color: Colors.white,
-                            width: selected == category ? 2 : 1,
+    return KrvrLiquidGlassSurface.clear(
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final category in SkiMapCategory.values)
+              Tooltip(
+                message: labels[category]!,
+                child: Semantics(
+                  button: true,
+                  selected: selected == category,
+                  label: labels[category],
+                  child: InkWell(
+                    onTap: () => onSelected(category),
+                    borderRadius: BorderRadius.circular(12),
+                    child: Ink(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: selected == category
+                            ? SpacePalette.orange.withValues(alpha: 0.18)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 14,
+                          height: 14,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: colors[category],
+                            border: Border.all(
+                              color: Colors.white,
+                              width: selected == category ? 2 : 1,
+                            ),
                           ),
                         ),
                       ),
@@ -70,8 +72,8 @@ class SkiMapCategorySelector extends StatelessWidget {
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -972,6 +972,10 @@ class _TelemetryRouteMapState extends State<TelemetryRouteMap> {
         else if (!_checkingToken)
           mapbox.MapWidget(
             key: ValueKey(generation),
+            // Lets the glass tab bar blur the map behind it.
+            textureView: true,
+            // ignore: experimental_member_use
+            androidHostingMode: mapbox.AndroidPlatformViewHostingMode.TLHC_VD,
             styleUri: _styleUri,
             viewport: _initialViewport,
             onMapCreated: (controller) {

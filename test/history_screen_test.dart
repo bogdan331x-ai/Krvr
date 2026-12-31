@@ -116,7 +116,7 @@ void main() {
     final points = [
       for (final second in [0, 5, 26])
         HistoryPoint(
-          position: LatLng(46 + second / 111000, 10),
+          position: LatLng(46 + second * 2 / 111000, 10),
           time: start.add(Duration(seconds: second)),
         ),
     ];

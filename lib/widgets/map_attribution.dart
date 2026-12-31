@@ -19,7 +19,15 @@ class MapAttribution extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (above != null) ...[
-          Flexible(child: SingleChildScrollView(reverse: true, child: above)),
+          // The scroll edge fade is a ShaderMask, which would cut the glass
+          // cards in here off from the map they have to blur.
+          Flexible(
+            child: ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context)
+                  .copyWith(overscroll: false),
+              child: SingleChildScrollView(reverse: true, child: above),
+            ),
+          ),
           const SizedBox(height: 8),
         ],
         DecoratedBox(

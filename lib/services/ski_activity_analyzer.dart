@@ -26,9 +26,7 @@ class SkiActivityAnalyzer {
       final previous = points[index - 1];
       final point = points[index];
       final elapsed = point.time.difference(previous.time);
-      if (point.startsNewSegment ||
-          elapsed <= Duration.zero ||
-          elapsed > historyTrackSegmentGap) {
+      if (isHistoryTrackGap(previous, point)) {
         finishActive();
         continue;
       }

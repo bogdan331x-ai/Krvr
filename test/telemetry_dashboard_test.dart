@@ -84,7 +84,14 @@ void main() {
               (background.decoration as BoxDecoration).gradient
                   as LinearGradient;
           expect(gradient.colors.first.a, 0);
-          expect(gradient.colors.last, const Color(0xFF101629));
+          // The panel continues behind the tab bar, down to the screen edge.
+          expect(gradient.colors.last.a, 1);
+          expect(
+            tester
+                .getRect(find.byKey(const ValueKey('telemetry-stats-sheet')))
+                .bottom,
+            dashboardRect.bottom,
+          );
 
           void expectAboveNavigation(String label) {
             final barTop = tester
@@ -469,6 +476,11 @@ void main() {
     expect(find.byKey(const ValueKey('session-split-row')), findsOneWidget);
     final leftFinal = tester.getRect(leftSurface);
     final rightFinal = tester.getRect(rightSurface);
+    // The Stop glass fills its half instead of hugging the label.
+    expect(
+      tester.getSize(find.widgetWithText(FilledButton, 'Stop')),
+      rightFinal.size,
+    );
     expect(leftFinal.left, closeTo(initialSurface.left, 0.01));
     expect(rightFinal.right, closeTo(initialSurface.right, 0.01));
     expect(rightFinal.left - leftFinal.right, closeTo(12, 0.01));

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_application_ski/widgets/map_attribution.dart';
+import 'package:flutter_application_ski/widgets/scroll_edge_fade.dart';
 
 void main() {
   testWidgets('map attribution clears the navigation bar and map cards', (
@@ -60,6 +61,37 @@ void main() {
         expect(tester.takeException(), isNull);
       }
     }
+  });
+
+  testWidgets('map cards are not masked away from the map behind them', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        scrollBehavior: EdgeFadeScrollBehavior(),
+        home: Scaffold(
+          body: Stack(
+            children: [
+              MapAttribution(
+                above: SizedBox(
+                  key: ValueKey('map-card'),
+                  width: 100,
+                  height: 40,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    // A ShaderMask ancestor would leave a card's BackdropFilter nothing to blur.
+    expect(
+      find.ancestor(
+        of: find.byKey(const ValueKey('map-card')),
+        matching: find.byType(ShaderMask),
+      ),
+      findsNothing,
+    );
   });
 
   testWidgets('tall map cards leave attribution visible on small screens', (
